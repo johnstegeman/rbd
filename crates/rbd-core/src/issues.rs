@@ -11,7 +11,7 @@ use relate::{Connection, QueryResult, Value};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::ids::{child_id, generate_id, random_nonce, validate_id};
+use crate::ids::{child_id, generate_id, hash_part, id_shape_reason, random_nonce};
 use crate::store::map_relate_error;
 
 /// Every issue status the data model knows (section 4). `blocked` is kept for
@@ -289,6 +289,94 @@ fn check_priority(priority: i64) -> Result<()> {
     }
 }
 
+// --- id resolution ---------------------------------------------------------
+
+/// How strictly an issue-id argument resolves (spec section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdMode {
+    /// Read commands (`show`; later `dep list`, `comment list`): the full id,
+    /// a bare hash without the prefix, or a unique leading prefix of the hash
+    /// (an abbreviation).
+    Read,
+    /// Write commands (`update`, `close`, `reopen`, `create --parent`; later
+    /// `claim`, `dep add`/`dep rm`): the full id, or a bare hash that matches
+    /// exactly one issue. An abbreviation is never accepted, so a mistyped
+    /// argument cannot modify an unrelated issue.
+    Write,
+}
+
+/// Resolve an issue-id argument through the one helper every command uses.
+///
+/// The input is lowercased before matching. A well-formed full-id-shaped
+/// argument (`<prefix>-<hash>` or a child id) matches exactly or not at all.
+/// Without a `-` the argument is a bare hash: an exact hash match wins, and
+/// otherwise (reads only) a leading prefix of a hash must be unique. No match
+/// is exit 3; several matches are exit 6 with the candidate ids in the
+/// message; an abbreviation given to a write is exit 3 telling the caller to
+/// use the full id; an argument that is not a valid id shape is exit 6.
+pub fn resolve_issue_id(conn: &mut Connection, input: &str, mode: IdMode) -> Result<String> {
+    let needle = input.to_ascii_lowercase();
+    if let Some(why) = id_shape_reason(&needle) {
+        return Err(Error::Validation(format!("invalid id {input:?}: {why}")));
+    }
+    let rows = run(conn, "MATCH (i:Issue) RETURN i.name", BTreeMap::new())?;
+    let mut ids: Vec<String> = rows
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(opt_str))
+        .collect();
+    ids.sort();
+    resolve_id_in(&ids, input, &needle, mode)
+}
+
+fn resolve_id_in(ids: &[String], input: &str, needle: &str, mode: IdMode) -> Result<String> {
+    if ids.iter().any(|id| id == needle) {
+        return Ok(needle.to_string());
+    }
+    if needle.contains('-') {
+        // A full-id-shaped argument matches exactly or not at all.
+        return Err(Error::NotFound(format!("issue {input} not found")));
+    }
+    // A bare hash: an exact hash match wins over any abbreviation.
+    let bare: Vec<&String> = ids.iter().filter(|id| hash_part(id) == needle).collect();
+    match bare.len() {
+        1 => return Ok(bare[0].clone()),
+        0 => {}
+        _ => return Err(ambiguous_id(input, &bare)),
+    }
+    let abbreviations: Vec<&String> = ids
+        .iter()
+        .filter(|id| hash_part(id).starts_with(needle))
+        .collect();
+    if abbreviations.is_empty() {
+        return Err(Error::NotFound(format!("issue {input} not found")));
+    }
+    match mode {
+        IdMode::Read => match abbreviations.len() {
+            1 => Ok(abbreviations[0].clone()),
+            _ => Err(ambiguous_id(input, &abbreviations)),
+        },
+        IdMode::Write => Err(Error::NotFound(format!(
+            "no issue has id {input}; write commands need the full id ({})",
+            join_ids(&abbreviations)
+        ))),
+    }
+}
+
+fn ambiguous_id(input: &str, candidates: &[&String]) -> Error {
+    Error::Validation(format!(
+        "id {input:?} is ambiguous; it matches {}",
+        join_ids(candidates)
+    ))
+}
+
+fn join_ids(ids: &[&String]) -> String {
+    ids.iter()
+        .map(|id| id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // --- create ----------------------------------------------------------------
 
 /// Create a new issue and return its digest. All reads (existence of the
@@ -312,33 +400,27 @@ pub fn create_issue(
     check_type(&type_)?;
     let priority = new.priority.unwrap_or(DEFAULT_PRIORITY);
     check_priority(priority)?;
-    if let Some(parent) = &new.parent {
-        validate_id(parent)?;
-    }
     let labels = normalise_labels(new.labels.iter())?;
 
+    let mut resolved_parent: Option<String> = None;
     let id = match &new.parent {
         Some(parent) => {
-            // The parent must exist before any write (exit 3).
-            let found = run(
-                conn,
-                "MATCH (p:Issue {name: $id}) RETURN p.name",
-                params(&[("id", text(parent))]),
-            )?;
-            if found.rows.is_empty() {
-                return Err(Error::NotFound(format!("issue {parent} not found")));
-            }
+            // The parent resolves like any write-command id (exact full id or a
+            // bare hash that matches one issue), and must exist (exit 3).
+            let parent_id = resolve_issue_id(conn, parent, IdMode::Write)?;
             let children = run(
                 conn,
                 "MATCH (p:Issue {name: $parent})-[:PARENT_OF]->(c:Issue) RETURN c.name",
-                params(&[("parent", text(parent))]),
+                params(&[("parent", text(&parent_id))]),
             )?;
             let existing: Vec<String> = children
                 .rows
                 .iter()
                 .filter_map(|row| row.first().and_then(opt_str))
                 .collect();
-            child_id(parent, &existing)?
+            let child = child_id(&parent_id, &existing)?;
+            resolved_parent = Some(parent_id);
+            child
         }
         None => {
             let rows = run(conn, "MATCH (i:Issue) RETURN i.name", BTreeMap::new())?;
@@ -400,7 +482,7 @@ pub fn create_issue(
     let cypher = format!("CREATE (i:Issue {{{}}})", props.join(", "));
     run(conn, &cypher, bound)?;
 
-    if let Some(parent) = &new.parent {
+    if let Some(parent) = &resolved_parent {
         run(
             conn,
             "MATCH (p:Issue {name: $parent}), (c:Issue {name: $child}) \
@@ -421,7 +503,7 @@ pub fn create_issue(
         priority,
         type_,
         assignee: None,
-        parent: new.parent.clone(),
+        parent: resolved_parent,
         blocked_by: Vec::new(),
     })
 }
@@ -431,14 +513,14 @@ pub fn create_issue(
 /// Read one issue in full: every property, the digest fields, all edges in
 /// both directions, and the comment count.
 pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
-    validate_id(id)?;
+    let id = resolve_issue_id(conn, id, IdMode::Read)?;
     let rows = run(
         conn,
         "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, \
          i.assignee, i.labels, i.created_at, i.updated_at, i.created_by, i.closed_at, \
          i.close_reason, i.description, i.design, i.acceptance, i.notes, i.external_ref, \
          i.claimed_by, i.claimed_at",
-        params(&[("id", text(id))]),
+        params(&[("id", text(&id))]),
     )?;
     let row = rows
         .rows
@@ -446,7 +528,7 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
         .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
     let cell = |index: usize| -> &Value { row.get(index).unwrap_or(&Value::Null) };
 
-    let edges = read_edges(conn, id)?;
+    let edges = read_edges(conn, &id)?;
     let parent = edges.parent_of.inbound.first().map(|edge| edge.id.clone());
 
     Ok(FullIssue {
@@ -647,7 +729,6 @@ fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
 /// reopens: `--status closed` is a usage error (exit 2, pointing at
 /// `rbd close`), and any update of a closed issue is a conflict (exit 4).
 pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> Result<Digest> {
-    validate_id(&update.id)?;
     if let Some(title) = &update.title {
         validate_title(title)?;
     }
@@ -686,28 +767,29 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
     if !any_change {
         return Err(Error::Usage("no changes given to update".to_string()));
     }
+    let id = resolve_issue_id(conn, &update.id, IdMode::Write)?;
 
     let current = run(
         conn,
         "MATCH (i:Issue {name: $id}) RETURN i.status, i.labels",
-        params(&[("id", text(&update.id))]),
+        params(&[("id", text(&id))]),
     )?;
     let row = current
         .rows
         .first()
-        .ok_or_else(|| Error::NotFound(format!("issue {} not found", update.id)))?;
+        .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
     let current_status = row.first().and_then(opt_str).unwrap_or_default();
     if current_status == "closed" {
         return Err(Error::Conflict(format!(
             "issue {} is closed; run `rbd reopen {}` first",
-            update.id, update.id
+            id, id
         )));
     }
     let current_labels = row.get(1).map(list_of_strings).unwrap_or_default();
 
     let mut clauses: Vec<&str> = Vec::new();
     let mut bound: BTreeMap<String, Value> = BTreeMap::new();
-    bound.insert("id".to_string(), text(&update.id));
+    bound.insert("id".to_string(), text(&id));
     bound.insert("updated_at".to_string(), text(now));
 
     if let Some(title) = &update.title {
@@ -776,7 +858,7 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         clauses.join(", ")
     );
     run(conn, &cypher, bound)?;
-    read_digest(conn, &update.id)
+    read_digest(conn, &id)
 }
 
 // --- close / reopen --------------------------------------------------------
@@ -790,13 +872,13 @@ pub fn close_issue(
     reason: Option<&str>,
     now: &str,
 ) -> Result<Digest> {
-    validate_id(id)?;
-    let status = read_status(conn, id)?;
+    let id = resolve_issue_id(conn, id, IdMode::Write)?;
+    let status = read_status(conn, &id)?;
     if status == "closed" {
-        return read_digest(conn, id);
+        return read_digest(conn, &id);
     }
     let mut bound = params(&[
-        ("id", text(id)),
+        ("id", text(&id)),
         ("closed_at", text(now)),
         ("updated_at", text(now)),
     ]);
@@ -811,15 +893,15 @@ pub fn close_issue(
     }
     let cypher = format!("MATCH (i:Issue {{name: $id}}) SET {}", set.join(", "));
     run(conn, &cypher, bound)?;
-    read_digest(conn, id)
+    read_digest(conn, &id)
 }
 
 /// Reopen a closed issue: status back to `open`, and clear `closed_at`,
 /// `close_reason` and the claim fields. Reopening a non-closed issue is a
 /// conflict (exit 4).
 pub fn reopen_issue(conn: &mut Connection, id: &str, now: &str) -> Result<Digest> {
-    validate_id(id)?;
-    let status = read_status(conn, id)?;
+    let id = resolve_issue_id(conn, id, IdMode::Write)?;
+    let status = read_status(conn, &id)?;
     if status != "closed" {
         return Err(Error::Conflict(format!("issue {id} is not closed")));
     }
@@ -828,9 +910,9 @@ pub fn reopen_issue(conn: &mut Connection, id: &str, now: &str) -> Result<Digest
         "MATCH (i:Issue {name: $id}) SET i.status = 'open', i.closed_at = null, \
          i.close_reason = null, i.claimed_by = null, i.claimed_at = null, \
          i.updated_at = $updated_at",
-        params(&[("id", text(id)), ("updated_at", text(now))]),
+        params(&[("id", text(&id)), ("updated_at", text(now))]),
     )?;
-    read_digest(conn, id)
+    read_digest(conn, &id)
 }
 
 // --- shared reads ----------------------------------------------------------
@@ -930,6 +1012,61 @@ mod tests {
         assert!(edges.sides_mut("NOPE").is_none());
     }
 
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn reads_accept_full_ids_bare_hashes_and_unique_abbreviations() {
+        let list = ids(&["rbd-aa11", "rbd-aa11.1", "rbd-bb22"]);
+        let read = |input: &str| resolve_id_in(&list, input, input, IdMode::Read);
+        assert_eq!(read("rbd-aa11").unwrap(), "rbd-aa11");
+        assert_eq!(read("rbd-aa11.1").unwrap(), "rbd-aa11.1");
+        // A bare hash matches the hash exactly, so the parent wins over its child.
+        assert_eq!(read("aa11").unwrap(), "rbd-aa11");
+        assert_eq!(read("aa11.1").unwrap(), "rbd-aa11.1");
+        // A unique leading prefix of a hash is an abbreviation.
+        assert_eq!(read("bb").unwrap(), "rbd-bb22");
+        assert_eq!(read("b").unwrap(), "rbd-bb22");
+        // A full-id-shaped argument never abbreviates.
+        assert_eq!(read("rbd-aa").unwrap_err().exit_code(), 3);
+        assert_eq!(read("rbd-zzzz").unwrap_err().exit_code(), 3);
+        assert_eq!(read("zz").unwrap_err().exit_code(), 3);
+    }
+
+    #[test]
+    fn an_ambiguous_abbreviation_is_validation_with_the_candidate_ids() {
+        let list = ids(&["rbd-cc11", "rbd-cc22", "rbd-dd33"]);
+        let err = resolve_id_in(&list, "c", "c", IdMode::Read).unwrap_err();
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+        assert!(err.message().contains("rbd-cc11"), "{}", err.message());
+        assert!(err.message().contains("rbd-cc22"), "{}", err.message());
+        assert!(!err.message().contains("rbd-dd33"), "{}", err.message());
+    }
+
+    #[test]
+    fn writes_take_full_ids_and_exact_bare_hashes_but_never_abbreviations() {
+        let list = ids(&["rbd-aa11", "rbd-bb22"]);
+        let write = |input: &str| resolve_id_in(&list, input, input, IdMode::Write);
+        assert_eq!(write("rbd-aa11").unwrap(), "rbd-aa11");
+        assert_eq!(write("bb22").unwrap(), "rbd-bb22");
+        // An abbreviation that would resolve for a read is refused for a write,
+        // telling the caller to use the full id.
+        let err = write("b").unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        assert!(err.message().contains("full id"), "{}", err.message());
+        assert!(err.message().contains("rbd-bb22"), "{}", err.message());
+        // An abbreviation that matches several issues is still only exit 3 for a write.
+        let list = ids(&["rbd-cc11", "rbd-cc22"]);
+        let err = resolve_id_in(&list, "cc", "cc", IdMode::Write).unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        assert!(err.message().contains("full id"), "{}", err.message());
+        // A bare hash shared by two issues is ambiguous (exit 6), not an abbreviation.
+        let shared = ids(&["one-aa11", "two-aa11"]);
+        let err = resolve_id_in(&shared, "aa11", "aa11", IdMode::Read).unwrap_err();
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+        assert!(err.message().contains("one-aa11") && err.message().contains("two-aa11"));
+    }
     #[test]
     fn digest_serializes_with_type_and_parent_and_blocked_by() {
         let digest = Digest {

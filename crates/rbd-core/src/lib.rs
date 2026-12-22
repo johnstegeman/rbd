@@ -19,16 +19,18 @@ pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use git::git_user_name;
 pub use ids::{
-    child_id, generate_id, hash_length, random_nonce, validate_id, MAX_ID_LEN, MIN_HASH_LEN,
+    child_id, generate_id, hash_length, hash_part, id_shape_reason, random_nonce, validate_id,
+    MAX_ID_LEN, MIN_HASH_LEN,
 };
 pub use init::{
     init_store, init_store_with, merge_driver_command, InitOptions, InitOutcome, PrefixSource,
     COMMIT_MESSAGE, DATA_GITATTRIBUTES, DATA_GITIGNORE, STORE_GITIGNORE,
 };
 pub use issues::{
-    close_issue, create_issue, list_issues, reopen_issue, resolve_actor, show_issue, update_issue,
-    Digest, EdgeRef, EdgeSides, Edges, FullIssue, IssueUpdate, ListFilter, NewIssue,
-    DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
+    close_issue, create_issue, list_issues, reopen_issue, resolve_actor, resolve_issue_id,
+    show_issue, update_issue, Digest, EdgeRef, EdgeSides, Edges, FullIssue, IdMode, IssueUpdate,
+    ListFilter, NewIssue, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES,
+    UPDATABLE_STATUSES,
 };
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,

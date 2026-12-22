@@ -264,14 +264,19 @@ fn not_found_is_exit_3_and_bad_id_is_exit_6() {
     assert_eq!(value["error"]["code"], "not_found");
     assert_eq!(value["error"]["retryable"], false);
 
-    for bad in ["RBD-1234", "rbd/1234", ".rbd", "rbd 1234"] {
+    // Uppercase is lowered before matching, so a well-formed but unknown id is
+    // not found (exit 3), not a validation error.
+    let (code, value) = project.fail_json(&["show", "RBD-1234"]);
+    assert_eq!(code, 3, "{value}");
+
+    for bad in ["rbd/1234", ".rbd", "rbd 1234"] {
         let (code, value) = project.fail_json(&["show", bad]);
         assert_eq!(code, 6, "{bad}: {value}");
         assert_eq!(value["error"]["code"], "validation", "{bad}: {value}");
     }
 
     let (code, value) = project.fail_json(&[
-        "--actor", "tester", "create", "Child", "--parent", "RBD-1234",
+        "--actor", "tester", "create", "Child", "--parent", "RBD/BAD",
     ]);
     assert_eq!(code, 6, "{value}");
     assert_eq!(value["error"]["code"], "validation");
@@ -291,6 +296,112 @@ fn not_found_is_exit_3_and_bad_id_is_exit_6() {
         project.fail_json(&["--actor", "tester", "create", "Bad priority", "-p", "9"]);
     assert_eq!(code, 2, "{value}");
     assert_eq!(value["error"]["code"], "usage");
+}
+
+/// Seed issues with controlled ids, for exercising id resolution.
+fn seed_issues(data: &std::path::Path, ids: &[&str]) {
+    rbd_core::with_store_write(data, |conn| {
+        for id in ids {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("name".to_string(), relate::Value::String((*id).into()));
+            params.insert(
+                "title".to_string(),
+                relate::Value::String(format!("Issue {id}").into()),
+            );
+            params.insert(
+                "at".to_string(),
+                relate::Value::String("2026-12-22T17:52:01.123Z".into()),
+            );
+            conn.query_with_params(
+                "CREATE (:Issue {name: $name, title: $title, status: 'open', priority: 2, \
+                 type: 'task', created_at: $at, updated_at: $at, created_by: 'seed'})",
+                params,
+            )
+            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        }
+        Ok(())
+    })
+    .expect("seed issues");
+}
+
+#[test]
+fn id_resolution_follows_the_read_and_write_rules() {
+    let project = Project::new("resolve");
+    seed_issues(
+        &project.data_dir(),
+        &["rbd-aa11", "rbd-bb22", "rbd-cc11", "rbd-cc22"],
+    );
+
+    // Reads: full id, bare hash without the prefix, a unique abbreviation, any case.
+    for input in ["rbd-aa11", "aa11", "a", "AA11", "RBD-AA11"] {
+        let value = project.ok_json(&["show", input]);
+        assert_eq!(value["data"]["id"], "rbd-aa11", "{input}");
+    }
+    // A full-id-shaped argument never abbreviates.
+    let (code, value) = project.fail_json(&["show", "rbd-aa"]);
+    assert_eq!(code, 3, "{value}");
+    // No match is exit 3.
+    let (code, value) = project.fail_json(&["show", "zzzz"]);
+    assert_eq!(code, 3, "{value}");
+    // An ambiguous abbreviation is exit 6 naming the candidate ids.
+    let (code, value) = project.fail_json(&["show", "cc"]);
+    assert_eq!(code, 6, "{value}");
+    assert_eq!(value["error"]["code"], "validation");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("rbd-cc11") && message.contains("rbd-cc22"),
+        "{message}"
+    );
+
+    // Writes: full id or an exact bare hash, in any case, but never an abbreviation.
+    let value = project.ok_json(&["update", "RBD-AA11", "--priority", "1"]);
+    assert_eq!(value["data"]["priority"], 1);
+    let value = project.ok_json(&["update", "bb22", "--priority", "1"]);
+    assert_eq!(value["data"]["id"], "rbd-bb22");
+    let (code, value) = project.fail_json(&["update", "a", "--priority", "1"]);
+    assert_eq!(code, 3, "{value}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("full id") && message.contains("rbd-aa11"),
+        "{message}"
+    );
+    let (code, value) = project.fail_json(&["update", "cc", "--priority", "1"]);
+    assert_eq!(code, 3, "{value}");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("full id"));
+
+    // close and reopen follow the same write rule.
+    let (code, value) = project.fail_json(&["close", "a"]);
+    assert_eq!(code, 3, "{value}");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("full id"));
+    let value = project.ok_json(&["close", "aa11"]);
+    assert_eq!(value["data"]["status"], "closed");
+    let (code, value) = project.fail_json(&["reopen", "a"]);
+    assert_eq!(code, 3, "{value}");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("full id"));
+    let value = project.ok_json(&["reopen", "rbd-aa11"]);
+    assert_eq!(value["data"]["status"], "open");
+
+    // create --parent follows the write rule too.
+    let value = project.ok_json(&[
+        "--actor", "tester", "create", "Child", "--parent", "rbd-bb22",
+    ]);
+    assert_eq!(value["data"]["parent"], "rbd-bb22");
+    let (code, value) =
+        project.fail_json(&["--actor", "tester", "create", "Child", "--parent", "b"]);
+    assert_eq!(code, 3, "{value}");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("full id"));
 }
 
 #[test]

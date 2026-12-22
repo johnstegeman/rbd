@@ -24,27 +24,42 @@ const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// Every id is validated before any write: relate treats a key containing `/`
 /// as a subdirectory and fails a case-only collision at checkpoint.
 pub fn validate_id(id: &str) -> Result<()> {
+    match id_shape_reason(id) {
+        Some(why) => Err(invalid(id, why)),
+        None => Ok(()),
+    }
+}
+
+/// Why `id` is not a well-formed id, or `None` when it is.
+pub fn id_shape_reason(id: &str) -> Option<&'static str> {
     let mut chars = id.chars();
     let first = match chars.next() {
         Some(first) => first,
-        None => return Err(invalid(id, "empty")),
+        None => return Some("empty"),
     };
     if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err(invalid(id, "must start with a lowercase letter or digit"));
+        return Some("must start with a lowercase letter or digit");
     }
     for ch in chars {
         let ok = ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' || ch == '-';
         if !ok {
-            return Err(invalid(
-                id,
-                "only lowercase letters, digits, `.` and `-` are allowed",
-            ));
+            return Some("only lowercase letters, digits, `.` and `-` are allowed");
         }
     }
     if id.chars().count() > MAX_ID_LEN {
-        return Err(invalid(id, "longer than 64 characters"));
+        return Some("longer than 64 characters");
     }
-    Ok(())
+    None
+}
+
+/// The hash part of an id: everything after the first `-` (the prefix has no
+/// `-`), or the whole string when there is no `-`. A child id's hash part
+/// carries its `.n` suffix.
+pub fn hash_part(id: &str) -> &str {
+    match id.split_once('-') {
+        Some((_, hash)) => hash,
+        None => id,
+    }
 }
 
 fn invalid(id: &str, why: &str) -> Error {
