@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/rbd-core", "crates/rbd-cli", "crates/rbd-mcp"]
+exclude = ["spikes/0-rust-binding", "spikes/1-pull-cost"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+# ADR 0001: relate from crates.io, markdown codec only. default-features = false
+# keeps parquet, arrow and zstd-sys (the one C dependency) out of the tree.
+relate = { version = "1.7.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+rbd-core = { path = "crates/rbd-core" }

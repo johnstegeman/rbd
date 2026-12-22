@@ -6,18 +6,28 @@ rbd (relate beads) is a small, graph-native issue tracker for AI-supervised deve
 
 It is not a drop-in replacement for bd and does not version issues. It is meant to be polished and to show what relate can do.
 
-Status: design phase. There is no product code yet.
+Status: first milestone in progress. The workspace, the store open, the error and JSON envelope types and the canonical-form golden test exist; commands arrive with the next steps.
 
 ## Where things are
 
 - `docs/design/prd.md`: product requirements, decisions and risks. This file is the authoritative PRD; the original Google Doc is no longer maintained.
 - `docs/design/implementation-spec.md`: the detailed specification (store resolution, data model, commands, merge rules, sync, concurrency, MCP, tests).
 - `docs/ADRs/`: architecture decision records (see below).
+- `crates/rbd-core`: model, store access (`open_store`), errors, JSON envelope, readiness, claims, sync, merge, validation. Every operation lives here.
+- `crates/rbd-cli`: argument parsing and output formatting only; produces the `rbd` binary.
+- `crates/rbd-mcp`: the MCP server over stdio, a second thin front end over `rbd-core` (a stub until the MCP milestone).
+- `tests/`: integration tests that drive the built binary, and `tests/golden/issue-note.md`, the canonical-form golden file.
 - `spikes/`: throwaway proof-of-concept code with a `RESULTS.md` each. Read it, never extend it.
 
 ## Technology
 
-Rust, linking relate in-process from crates.io (`relate = { version = "1.7.0", default-features = false }`; only the markdown codec is used, so parquet, arrow and the only C dependency stay out). Decided by Spike 0 (bead rbd-g7u) and recorded in `docs/ADRs/0001-implementation-language-and-binding.md`; measurements and the issues to know about are in `spikes/0-rust-binding/RESULTS.md`. The Go fallback is dropped. Toolchain: rust 1.100.1 pinned in `mise.toml` with `mise.lock` committed.
+Rust workspace (`Cargo.toml`, `Cargo.lock` committed; edition 2021, rust-version 1.99) with three crates: `rbd-core` (all logic), `rbd-cli` (the `rbd` binary, a clap front end) and `rbd-mcp` (a stub library). It links relate in-process from crates.io (`relate = { version = "1.7.0", default-features = false }`; only the markdown codec is used, so parquet, arrow and the only C dependency stay out). `crates/rbd-core/tests/no_c_dependency.rs` runs `cargo tree --workspace --offline --locked` and fails if `parquet` or `zstd-sys` appears in the tree, so the pin cannot silently regain a C dependency. Decided by Spike 0 (bead rbd-g7u) and recorded in `docs/ADRs/0001-implementation-language-and-binding.md`; measurements and the issues to know about are in `spikes/0-rust-binding/RESULTS.md`. The Go fallback is dropped. Toolchain: rust 1.100.1 pinned in `mise.toml` with `mise.lock` committed.
+
+Relate's note rendering is treated as a contract through a golden test: `crates/rbd-core/tests/canonical_form.rs` writes one fixed issue into a fresh store and compares the exact bytes of `Issue/<name>.md` against `tests/golden/issue-note.md`. Regenerate the golden file after a deliberate relate upgrade (review and commit the diff):
+
+```sh
+RBD_BLESS_GOLDEN=1 cargo test -p rbd-core --test canonical_form
+```
 
 Tools and tasks come from `mise` (`mise.toml` with `mise.lock` committed); run things through its tasks, never raw commands, and keep this list in step with it. `fnox` is for secrets if any are ever needed; there are none yet. Hugin (`~/Projects/_pmm/hugin`) is the example to follow.
 
@@ -25,8 +35,9 @@ Tools and tasks come from `mise` (`mise.toml` with `mise.lock` committed); run t
 
 Run from `main/`:
 
-- `mise run test` — the test suite. No credentials and no network.
-- `mise run lint` — `cargo fmt --check` and `cargo clippy -- -D warnings`.
+- `mise run build` — `cargo build --workspace --release`.
+- `mise run test` — `cargo test --workspace`: the product tests. No credentials and no network.
+- `mise run lint` — `cargo fmt --check --all` and `cargo clippy --workspace --all-targets --release -- -D warnings`, plus fmt and clippy on the two spike manifests.
 - `mise run ci` — what CI runs: lint, then test.
 - `mise run spike` — runs Spike 0's check (spike code is throwaway; see `spikes/`).
 - `mise run spike-bench` — Spike 0's measurements (open time, peak memory, binary size).
@@ -35,7 +46,7 @@ Run from `main/`:
 - `mise run spike-pull-git` — Spike 1's pull scenarios (2,000 and 10,000 issues); uses a temporary bare repository unless `RBD_SPIKE1_REMOTE` names one.
 - `mise run spike-pull-linux` — Spike 1's pull scenario on Linux in Docker.
 
-Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. There is no product code yet: `crates/` and the real tasks arrive with the first milestones.
+Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. The spike tasks are not part of `test` or `ci`; run them on their own when changing anything under `spikes/`.
 
 ## Architecture Decision Records
 

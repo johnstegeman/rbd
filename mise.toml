@@ -8,24 +8,17 @@ rust = "1.100.1"
 description = "Run Spike 0: create a markdown store, reopen it, run the ready query, check the notes and the cross-process lock."
 run = "cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check"
 
+[tasks.build]
+description = "Build the workspace (release)."
+run = "cargo build --workspace --release"
+
 [tasks.test]
-description = "Run the test suite. No credentials and no network."
-run = """
-set -eu
-cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check
-bash spikes/1-pull-cost/scenarios.sh c
-bash spikes/1-pull-cost/scenarios.sh d
-"""
+description = "Run the product test suite (workspace). No credentials and no network."
+run = "cargo test --workspace"
 
 [tasks.lint]
-description = "Format and lint the workspace."
-run = """
-set -eu
-for manifest in spikes/*/Cargo.toml; do
-  cargo fmt --check --manifest-path "$manifest"
-  cargo clippy --release --manifest-path "$manifest" -- -D warnings
-done
-"""
+description = "Format and lint the workspace and the two spike manifests."
+run = "cargo fmt --check --all && cargo clippy --workspace --all-targets --release -- -D warnings && cargo fmt --check --manifest-path spikes/0-rust-binding/Cargo.toml && cargo fmt --check --manifest-path spikes/1-pull-cost/Cargo.toml && cargo clippy --release --manifest-path spikes/0-rust-binding/Cargo.toml -- -D warnings && cargo clippy --release --manifest-path spikes/1-pull-cost/Cargo.toml -- -D warnings"
 
 [tasks.ci]
 description = "What CI runs: lint, then test."
