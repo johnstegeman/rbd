@@ -190,7 +190,7 @@ The driver never leaves conflict markers in a note: relate refuses to open a not
 
 **Validation** (also run by `doctor`):
 
-- Delete every node that has no note file on disk, with its edges, and report it in the summary. Relate does not remove a node whose note was deleted on disk when another note still links to it: the node survives as a property-less stub with its edges, and relate never writes a note for it. A wikilink to a note that does not exist makes such a stub at open too. Only validation makes a deleted note stay deleted (ADR 0002).
+- Delete every node that has no note file on disk, with its edges, and report it in the summary. Relate does not remove a node whose note was deleted on disk when another note still links to it: the node survives as a property-less stub with its edges, and relate never writes a note for it. A wikilink to a note that does not exist makes such a stub at open too. Only validation makes a deleted note stay deleted (ADR 0002). This step is the safety net for every dangling link, because git merges a note that only one side changed without calling the merge driver, so a link to a deleted issue can arrive in a note the driver never saw. `sync` and `doctor` must both always run it.
 - Reject an edge from a durable issue to a wisp (delete it and report).
 - Detect BLOCKS and PARENT_OF cycles; report and leave the data unchanged.
 - Check ids against the id rule; report bad names.
@@ -228,6 +228,8 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 - Link to a missing note; reopen; a stub node exists and validation removes it.
 - Relabel Issue to Wisp; the file moves.
 - A case-only id collision is refused by rbd before any write.
+- Canonical form (ADR 0002): open a store, edit one note, close; every other note in the vault is byte-identical. The same check runs on a vault produced by the merge driver. This is what notices a relate upgrade that changes its note rendering, which relate does not document as a contract.
+- Deletion by link only: a link to a deleted or missing note arriving through a plain git merge (a note only one side changed, so the merge driver never ran) becomes a stub node; the validation step removes the node and its edges, and the linking note is rewritten without the edge.
 - Readiness queries from section 4, including a blocked epic with children and a pending gate.
 - Second writer fails with a storage-locked error; the rbd lock queues instead.
 - Time and memory at 2,000 and 10,000 issues stay under 1 second to open and 200 MB.
