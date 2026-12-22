@@ -291,11 +291,12 @@ pub fn layout_x(f: &Fixture) -> Result<(), String> {
     f.mkdir("X")
 }
 
-/// Layout **J1** (colocated jj): ordinary repository at `T/J` with an empty
-/// `.jj/` beside `.git/`.
+/// Layout **J1** (colocated jj): layout A at `T/J` plus an empty `.jj/`
+/// beside `.git/`.
 pub fn layout_j1(f: &Fixture) -> Result<(), String> {
-    f.git_repo("J")?;
-    f.mkdir("J/sub")?;
+    layout_a_at(f, "J")?;
+    f.worktree_add(&f.path("J"), &f.path("J-wt"))?;
+    f.mkdir("J-wt/sub")?;
     f.mkdir("J/.jj")
 }
 
@@ -315,6 +316,7 @@ pub fn layout_j2(f: &Fixture) -> Result<(), String> {
 /// anywhere.
 pub fn layout_j3(f: &Fixture) -> Result<(), String> {
     f.mkdir("J/main/.jj/repo")?;
+    f.mkdir("J/ws/sub")?;
     f.write("J/ws/.jj/repo", "../../main/.jj/repo\n")
 }
 

@@ -1,6 +1,6 @@
 //! The store-resolution scenario table (`docs/design/store-resolution-tests.md`,
-//! section 6): E1-E15, W1-W13, R1-R8, O1, C1-C3 and T1, driven from one list.
-//! J1-J8 are added in Task 6.
+//! section 6): E1-E15, W1-W13, J1-J8, R1-R8, O1, C1-C3 and T1, driven from one
+//! list.
 
 mod common;
 
@@ -170,6 +170,42 @@ fn config_missing_schema(f: &Fixture) -> Result<(), String> {
 fn config_minimal(f: &Fixture) -> Result<(), String> {
     layout_a(f)?;
     f.write("A/.rbd/config.yaml", "schema_version: 1\nprefix: rbd\n")
+}
+
+fn j1_with_store(f: &Fixture) -> Result<(), String> {
+    layout_j1(f)?;
+    f.store("J/.rbd")
+}
+
+fn j2_with_store(f: &Fixture) -> Result<(), String> {
+    layout_j2(f)?;
+    f.store("B/.rbd")?;
+    f.mkdir("B/main/x/y")?;
+    f.mkdir("B/feat/sub")
+}
+
+fn j3_bare_with_store(f: &Fixture) -> Result<(), String> {
+    j2_with_store(f)?;
+    let git_file = f.path("B/feat/.git");
+    std::fs::remove_file(&git_file)
+        .map_err(|err| format!("cannot remove {}: {err}", git_file.display()))
+}
+
+fn j3_with_store(f: &Fixture) -> Result<(), String> {
+    layout_j3(f)?;
+    f.store("J/main/.rbd")
+}
+
+fn j3_absolute_pointer(f: &Fixture) -> Result<(), String> {
+    layout_j3(f)?;
+    f.store("J/main/.rbd")?;
+    let target = f.path("J/main/.jj/repo");
+    f.write("J/ws/.jj/repo", &format!("{}\n", target.display()))
+}
+
+fn j3_missing_primary(f: &Fixture) -> Result<(), String> {
+    layout_j3(f)?;
+    f.write("J/ws/.jj/repo", "../../missing/.jj/repo\n")
 }
 
 const E_HOSTILE_ENV: &[(&str, &str)] = &[
@@ -851,6 +887,127 @@ const SCENARIOS: &[Scenario] = &[
         },
         stderr_contains: None,
     },
+    // J: jujutsu (hand-built `.jj` layouts; no jj binary).
+    Scenario {
+        id: "J1",
+        build: j1_with_store,
+        cwds: &["J", "J/sub"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "J/.rbd",
+            resolved_by: "walk_up",
+            kind: "primary",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J2",
+        build: j2_with_store,
+        cwds: &["B/main", "B/main/x/y", "B/feat", "B/feat/sub"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "B/.rbd",
+            resolved_by: "git_common_dir",
+            kind: "linked_worktree",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J3",
+        build: j3_bare_with_store,
+        cwds: &["B/feat"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "B/.rbd",
+            resolved_by: "jj_pointer",
+            kind: "jj_workspace",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J4",
+        build: j3_with_store,
+        cwds: &["J/ws", "J/ws/sub"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "J/main/.rbd",
+            resolved_by: "jj_pointer",
+            kind: "jj_workspace",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J5",
+        build: j3_with_store,
+        cwds: &["J/main"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "J/main/.rbd",
+            resolved_by: "walk_up",
+            kind: "jj_workspace",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J6",
+        build: j3_absolute_pointer,
+        cwds: &["J/ws", "J/ws/sub"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "J/main/.rbd",
+            resolved_by: "jj_pointer",
+            kind: "jj_workspace",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J7",
+        build: j3_missing_primary,
+        cwds: &["J/ws"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Error {
+            exit: 3,
+            exact: None,
+            contains: &["jj git colocation enable", ".jj/repo", "pointer", "set RBD_DIR"],
+            code: Some("not_found"),
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "J8",
+        build: layout_j3,
+        cwds: &["J/ws"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Error {
+            exit: 3,
+            exact: Some("no rbd store found from {cwd}; run rbd init"),
+            contains: &[],
+            code: Some("not_found"),
+        },
+        stderr_contains: None,
+    },
 ];
 
 #[test]
@@ -904,6 +1061,7 @@ fn fixtures_build_all_layouts() {
             "J1" => {
                 assert!(fixture.path("J/.git").is_dir());
                 assert!(fixture.path("J/.jj").is_dir());
+                assert!(fixture.path("J-wt/.git").is_file());
             }
             "J2" => {
                 assert!(fixture.path("B/main/.jj/repo").is_dir());

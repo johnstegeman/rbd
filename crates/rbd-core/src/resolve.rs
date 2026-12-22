@@ -532,6 +532,29 @@ pub fn resolve_with(
         }
     }
 
+    // Step 5: jj pointer resolution (D2), for a secondary workspace when git
+    // did not win (no answer, or a bare-container/plain-repository answer
+    // ignored by Context). The pointer names the primary workspace; apply
+    // step 3 by probing git from the primary root, falling back to
+    // `<primary root>/.rbd`.
+    if context.git.is_none() {
+        if let Some(ws) = context.jj.as_ref().filter(|ws| ws.is_secondary) {
+            let primary = resolve_jj_primary(ws)?;
+            let shared = match probe.probe(&primary) {
+                Some(info) => shared_store_from_git(&info),
+                None => primary.join(".rbd"),
+            };
+            if let Some(found) = check_candidate(
+                &shared,
+                Kind::JjWorkspace,
+                ResolvedBy::JjPointer,
+                &mut skipped,
+            )? {
+                return finish(found);
+            }
+        }
+    }
+
     // Step 7: nothing found.
     let mut message = format!("no rbd store found from {}; run rbd init", cwd.display());
     for path in &skipped {
@@ -565,15 +588,15 @@ struct Context {
     boundary: Option<PathBuf>,
     /// The layout kind reported by `where` (D4).
     kind: Kind,
+    /// The jj workspace containing the working directory, if any (D2).
+    jj: Option<JjWorkspace>,
 }
 
 impl Context {
     fn new(cwd: &Path, probe: &dyn GitProbe) -> Context {
         let raw_git = probe.probe(cwd);
-        let jj = nearest_jj_container(cwd);
-        let jj_secondary = jj
-            .as_deref()
-            .is_some_and(|root| root.join(".jj/repo").is_file());
+        let jj = find_jj_workspace(cwd);
+        let jj_secondary = jj.as_ref().is_some_and(|ws| ws.is_secondary);
         let git = match raw_git {
             Some(info) if jj_secondary && !is_linked_worktree(&info) => None,
             other => other,
@@ -587,30 +610,89 @@ impl Context {
         };
         let boundary = match &git {
             Some(info) => info.toplevel.clone(),
-            None => jj,
+            None => jj.as_ref().map(|ws| ws.root.clone()),
         };
         Context {
             git,
             boundary,
             kind,
+            jj,
         }
     }
 }
 
 fn is_linked_worktree(info: &GitInfo) -> bool {
-    !info.is_bare && info.toplevel.is_some() && !path_eq(&info.git_dir, &info.common_dir)
+    !info.is_bare && !path_eq(&info.git_dir, &info.common_dir)
 }
 
-/// The nearest ancestor of `cwd` (including `cwd`) containing `.jj`.
-fn nearest_jj_container(cwd: &Path) -> Option<PathBuf> {
+/// A jj workspace found from the working directory (D2): the nearest
+/// ancestor holding a `.jj` directory, and whether that workspace is a
+/// secondary one (its `.jj/repo` entry exists and is not a directory, so it
+/// is a pointer file naming the primary's `.jj/repo` directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JjWorkspace {
+    pub(crate) root: PathBuf,
+    pub(crate) is_secondary: bool,
+}
+
+/// Walk ancestors of `cwd` (including `cwd`) for the nearest `.jj` directory
+/// (D2). rbd never runs jj and reads no jj file other than `.jj/repo`.
+pub(crate) fn find_jj_workspace(cwd: &Path) -> Option<JjWorkspace> {
     let mut dir = Some(cwd);
     while let Some(d) = dir {
-        if d.join(".jj").exists() {
-            return Some(canonicalize(d));
+        if d.join(".jj").is_dir() {
+            let root = canonicalize(d);
+            let repo = root.join(".jj/repo");
+            let is_secondary = repo.exists() && !repo.is_dir();
+            return Some(JjWorkspace { root, is_secondary });
         }
         dir = d.parent();
     }
     None
+}
+
+/// Resolve the primary workspace root of a jj secondary workspace from the
+/// `.jj/repo` pointer (step 5, D2): the pointer names the primary's
+/// `.jj/repo` directory, relative to `<root>/.jj` or absolute, and the primary
+/// root is two levels above it. A pointer that cannot be read or resolved, or
+/// a missing primary directory, is `Error::NotFound` naming the pointer and
+/// hinting at `jj git colocation enable` or `RBD_DIR`.
+pub(crate) fn resolve_jj_primary(jj: &JjWorkspace) -> Result<PathBuf> {
+    let pointer = jj.root.join(".jj/repo");
+    let text = std::fs::read_to_string(&pointer).map_err(|_| jj_pointer_error(&pointer, None))?;
+    let raw = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| jj_pointer_error(&pointer, None))?;
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        jj.root.join(".jj").join(raw_path)
+    };
+    let target = canonicalize(&joined);
+    if !target.is_dir() {
+        return Err(jj_pointer_error(&pointer, Some(&target)));
+    }
+    let primary = target
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .filter(|root| root.is_dir())
+        .ok_or_else(|| jj_pointer_error(&pointer, Some(&target)))?;
+    Ok(primary)
+}
+
+fn jj_pointer_error(pointer: &Path, target: Option<&Path>) -> Error {
+    let detail = match target {
+        Some(target) => format!("pointer names {}", target.display()),
+        None => "the pointer cannot be read".to_string(),
+    };
+    Error::NotFound(format!(
+        "this is a jj workspace whose primary workspace cannot be found: {} ({detail}); run jj git colocation enable (jj 0.46 or later), or set RBD_DIR",
+        pointer.display()
+    ))
 }
 
 fn join_cwd(cwd: &Path, raw: &Path) -> PathBuf {
