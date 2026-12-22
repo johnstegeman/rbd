@@ -2,6 +2,7 @@
 //! validation for rbd. Every operation lives here; `rbd-cli` and `rbd-mcp`
 //! are thin front ends.
 pub mod config;
+pub mod deps;
 pub mod envelope;
 pub mod error;
 mod git;
@@ -14,6 +15,9 @@ pub mod time;
 pub mod url;
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
+};
+pub use deps::{
+    dependency_cycle_message, find_cycle, find_cycles, find_two_parents, precedence_edge,
 };
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
