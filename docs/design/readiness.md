@@ -106,7 +106,7 @@ RETURN i.name AS issue, g.name AS ref
 
 **3.5 Output.** `rbd ready` returns digests in the `list` order (priority, `created_at`, id), `--limit` applied after ordering. `rbd blocked` returns the same digests, each with `"reasons": [{"kind": "blocker", "id": "rbd-abc1"}, ...]` sorted by (kind, id), deduplicated. The queries return unordered rows; ordering, grouping and the limit happen in `rbd-core`.
 
-**3.6 Cost.** Synthetic graph (60% open, hierarchy of epics with eight children each, 0.4 blocks edges per issue, one gate per twenty issues), relate in memory: 2,000 issues, reasons 20 ms, one-query ready 52 ms; 10,000 issues, reasons 110 ms, one-query ready 294 to 341 ms. The reasons query is the cheaper way to get ready, so it is the recommended single code path; both fit the 1 second budget in spec section 10 at 10,000 issues.
+**3.6 Cost.** Synthetic graph (60% open, hierarchy of epics with eight children each, 0.4 blocks edges per issue, one gate per twenty issues), relate in memory: 2,000 issues, reasons 20 ms, one-query ready 52 ms; 10,000 issues, reasons 110 ms, one-query ready 294 to 341 ms. The reasons query is the cheaper way to get ready, so it is the recommended single code path; both fit the 1 second budget in spec section 10 at 10,000 issues. Through the `relate` crate, a release build of `rbd` at 2,000 issues and 2,500 edges in a markdown store: warm `ready` 121 ms and cold `list` with `blocked_by` 153 ms.
 
 ## 4. relate findings (1.7.0)
 
@@ -115,7 +115,7 @@ RETURN i.name AS issue, g.name AS ref
 - A relationship type alternation cannot reverse direction, so `BLOCKS` (blocker to blocked) and `WAITS_FOR` (waiter to awaited) cannot share one pattern; each has its own clause. This is the fix for the first defect in section 1.
 - `status` is present on every Issue (step 3 always writes it); a missing property would make `p.status <> 'closed'` null and silently drop the row, so validation must treat an Issue note without `status` as invalid.
 - Markdown store: all 37 cases give the same answer in a markdown-mode store after `close()`, and after deleting `.relate/` so the store is rebuilt from the notes alone (what happens after a git merge). Edges are wikilinks in the source note (`BLOCKS:`, `PARENT_OF:`, `GATES:` lists; a relationship with properties is written as `- created_by: ...` / `target: "[[Issue/e]]"`).
-- Not covered: the cases ran through the Python package, not the `relate` crate. Same engine version; the Rust tests must run the same corpus (section 6) and any difference is a finding to record here.
+- Through the `relate` crate the Rust tests repeat the corpus with the same results as the Python runs above; no query behaved differently. All 37 cases in `cases.yaml` match their expected `ready` and `blocked` (with reasons), the ready/blocked partition and the 3.3 cross-check, on the live store and again after deleting `.relate/` so the store rebuilds from the notes. All 23 `dep add` attempts and 8 validation cases in `cycles.yaml` match their expectations on the live store, and every cycle-refused attempt is also reported by the validation sweep when the edge is forced in. The readiness corpus runs through the nine tests in `crates/rbd-core/tests/readiness_corpus.rs` and the cycle corpus through the two in `crates/rbd-core/tests/deps_corpus.rs`.
 
 ## 5. Cycle rules
 

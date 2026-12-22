@@ -763,9 +763,36 @@ fn perf_list_under_500ms_at_2000_issues() {
             )
             .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
         }
+        for index in 0..1_000 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1000),
+                "BLOCKS",
+                now,
+            )?;
+        }
+        for index in 0..500 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1500),
+                "WAITS_FOR",
+                now,
+            )?;
+        }
+        for index in 0..1_000 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1000),
+                "PARENT_OF",
+                now,
+            )?;
+        }
         Ok(())
     })
-    .expect("seed 2,000 issues");
+    .expect("seed 2,000 issues and 2,500 edges");
 
     // Cold list through the built binary.
     let started = std::time::Instant::now();
@@ -777,10 +804,40 @@ fn perf_list_under_500ms_at_2000_issues() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(value["data"].as_array().expect("rows").len(), 2_000);
+    let rows = value["data"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2_000);
+    assert!(
+        rows.iter()
+            .any(|row| !row["blocked_by"].as_array().expect("blocked_by").is_empty()),
+        "at least one row carries blocked_by"
+    );
     eprintln!("list at 2,000 issues took {elapsed:?}");
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "list took {elapsed:?}, over the 500 ms budget"
     );
+}
+
+/// Add one `created_by: 'bulk'` edge between two seeded Issues, for the scale
+/// fixtures.
+fn seed_edge(
+    conn: &mut relate::Connection,
+    from: &str,
+    to: &str,
+    label: &str,
+    at: &str,
+) -> Result<(), rbd_core::Error> {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("from".to_string(), relate::Value::String(from.into()));
+    params.insert("to".to_string(), relate::Value::String(to.into()));
+    params.insert("at".to_string(), relate::Value::String(at.into()));
+    conn.query_with_params(
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $at, created_by: 'bulk'}}]->(b)"
+        ),
+        params,
+    )
+    .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+    Ok(())
 }

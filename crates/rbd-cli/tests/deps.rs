@@ -398,3 +398,102 @@ fn dependency_errors_use_the_documented_exit_codes() {
         project.fail_json(&["--actor", "tester", "dep", "add", &a, "blocks", "rbd-wisp"]);
     assert_eq!(code, 6, "{value}");
 }
+
+/// Add one `created_by: 'bulk'` edge between two seeded Issues, for the scale
+/// fixture.
+fn seed_edge(
+    conn: &mut relate::Connection,
+    from: &str,
+    to: &str,
+    label: &str,
+    at: &str,
+) -> Result<(), rbd_core::Error> {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("from".to_string(), relate::Value::String(from.into()));
+    params.insert("to".to_string(), relate::Value::String(to.into()));
+    params.insert("at".to_string(), relate::Value::String(at.into()));
+    conn.query_with_params(
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $at, created_by: 'bulk'}}]->(b)"
+        ),
+        params,
+    )
+    .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "slow (2,000 issues); run with `mise run perf-ready`"]
+fn perf_ready_under_500ms_at_2000_issues() {
+    let project = Project::new("perf-ready");
+    let data = project.data_dir();
+    let now = "2026-12-22T17:52:01.123Z";
+    // Build 2,000 issues and 2,500 edges in one transaction.
+    rbd_core::with_store_write(&data, |conn| {
+        for index in 0..2_000 {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert(
+                "name".to_string(),
+                relate::Value::String(format!("rbd-{index:04x}").as_str().into()),
+            );
+            params.insert(
+                "title".to_string(),
+                relate::Value::String(format!("Issue number {index}").as_str().into()),
+            );
+            params.insert("at".to_string(), relate::Value::String(now.into()));
+            conn.query_with_params(
+                "CREATE (:Issue {name: $name, title: $title, status: 'open', priority: 2, \
+                 type: 'task', created_at: $at, updated_at: $at, created_by: 'bulk'})",
+                params,
+            )
+            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        }
+        for index in 0..1_000 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1000),
+                "BLOCKS",
+                now,
+            )?;
+        }
+        for index in 0..500 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1500),
+                "WAITS_FOR",
+                now,
+            )?;
+        }
+        for index in 0..1_000 {
+            seed_edge(
+                conn,
+                &format!("rbd-{index:04x}"),
+                &format!("rbd-{:04x}", index + 1000),
+                "PARENT_OF",
+                now,
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed 2,000 issues and 2,500 edges");
+
+    // Warm run (untimed): the first `ready` warms the store and the page cache.
+    project.ok_json(&["ready"]);
+    let started = std::time::Instant::now();
+    let value = project.ok_json(&["ready"]);
+    let elapsed = started.elapsed();
+    eprintln!("ready at 2,000 issues took {elapsed:?}");
+    let rows = value["data"].as_array().expect("rows");
+    // The fixture leaves 500 ready: rbd-03e8..rbd-07cf are blocked by BLOCKS
+    // (1,000), rbd-0000..rbd-01f3 wait on another issue (500), and the children
+    // that inherit a blocked parent are already among those 1,500. The other
+    // 500 are ready.
+    assert_eq!(rows.len(), 500, "expected 500 ready rows");
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "ready took {elapsed:?}, over the 500 ms budget"
+    );
+}
