@@ -13,7 +13,7 @@ description = "Build the workspace (release)."
 run = "cargo build --workspace --release"
 
 [tasks.test]
-description = "Fetch all targets' crates, then run the product test suite (workspace). No credentials and no network."
+description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network."
 run = "cargo fetch --locked && cargo test --workspace"
 
 [tasks.lint]

@@ -17,7 +17,7 @@ use crate::config::{
     default_prefix, is_store, validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
 use crate::error::{Error, Result};
-use crate::git::{git_command, git_stdout_allow_failure};
+use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
 use crate::resolve::{
     account_home_dir, canonicalize, classify_rbd, explicit_no_store_prefix, explicit_root_hint,
     find_jj_workspace, home_store_allowed, home_store_hint, is_linked_worktree, join_cwd, path_eq,
@@ -483,7 +483,7 @@ fn remote_unavailable(url: &str, detail: &str) -> Error {
 /// Run a git command whose failure counts as a transport failure reaching
 /// `url`: its stdout on a zero exit, `remote_unavailable` otherwise.
 fn run_git_remote(dir: &Path, url: &str, args: &[&str]) -> Result<String> {
-    let output = git_command(dir, args).output().map_err(|err| {
+    let output = git_remote_command(dir, args).output().map_err(|err| {
         remote_unavailable(url, &format!("cannot run git in {}: {err}", dir.display()))
     })?;
     if output.status.success() {
@@ -829,7 +829,11 @@ fn build_staged_store(
 
     open_store(&data, OpenMode::Writable)?.close()?;
     if !branch_present {
-        run_git(&data, &isolated_args(&isolated, &["add", "-A"]), &[])?;
+        run_git(
+            &data,
+            &isolated_args(&isolated, &["add", "--", ".gitignore", ".gitattributes"]),
+            &[],
+        )?;
         run_git(
             &data,
             &isolated_args(

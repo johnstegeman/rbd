@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rbd_core::{open_store, Error, OpenMode};
+use rbd_core::{canonicalize, open_store, Error, OpenMode};
 use relate::Value;
 
 fn temp_store(tag: &str) -> PathBuf {
@@ -66,6 +66,60 @@ fn a_second_writable_open_is_busy() {
     }
     first.close().expect("close the first store");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_store_created_by_init_can_be_reopened_and_read_after_the_staging_rename() {
+    let root = temp_store("init-rename");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).expect("create the project dir");
+    let outcome = rbd_core::init_store(&rbd_core::InitOptions {
+        cwd: project.clone(),
+        dir_flag: None,
+        env_dir: None,
+        prefix: Some("abc".to_string()),
+        remote: None,
+        local: true,
+    })
+    .expect("init creates the store");
+    assert_eq!(outcome.store, canonicalize(&project.join(".rbd")));
+    let data = outcome.data;
+    assert_eq!(data, canonicalize(&project.join(".rbd")).join("data"));
+    assert!(data.join(".git").is_dir(), "the data clone exists");
+
+    // Open the store from its FINAL path (the staging directory was renamed),
+    // create a note and checkpoint it.
+    {
+        let store = open_store(&data, OpenMode::Writable).expect("open writable at final path");
+        let mut conn = store.connect().expect("connect");
+        conn.query_with_params(
+            "CREATE (:Issue {name: $name, status: 'open', title: $title})",
+            [
+                ("name".to_string(), text("abc-1")),
+                ("title".to_string(), text("A note after init")),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .expect("create issue");
+        drop(conn);
+        store.close().expect("close writable store");
+    }
+    assert!(
+        data.join("Issue").join("abc-1.md").is_file(),
+        "the note file is written under data/Issue/"
+    );
+
+    // Reopen the store at the same final path and read the note back.
+    let store = open_store(&data, OpenMode::ReadOnly).expect("reopen read-only at final path");
+    let mut conn = store.connect().expect("connect");
+    let rows = conn
+        .query("MATCH (i:Issue) RETURN i.name")
+        .expect("read the issue");
+    assert_eq!(rows.rows.len(), 1, "the note survives the reopen");
+    drop(conn);
+    store.close().expect("close read-only store");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

@@ -545,9 +545,17 @@ fn resolve_outcome(
     while let Some(d) = dir {
         if d.file_name() == Some(OsStr::new(".rbd")) && is_store(d) {
             if !is_home_rbd(d) || allow_home_store {
+                // The kind comes from the store's project directory (the
+                // parent of `.rbd`), not from `cwd`: inside the store the data
+                // clone's own git repository must not make a primary project
+                // read as `primary` (W14).
+                let store_kind = match d.parent() {
+                    Some(project) => Context::new(&canonicalize(project), probe).kind,
+                    None => kind,
+                };
                 return finish(Found {
                     store: canonicalize(d),
-                    kind,
+                    kind: store_kind,
                     resolved_by: ResolvedBy::WalkUp,
                     redirected_from: None,
                 });

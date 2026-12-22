@@ -8,7 +8,7 @@
 //! staging, a failing init, a lost rename), I25 (the deterministic root
 //! commit, two independent inits and a hostile user git config), I26, I27,
 //! T2, T3, T4, T5 and T6, plus an explicit prefix longer than 8 characters
-//! and staging cleanup that touches only `<store name>.tmp-*`.
+//! and staging cleanup that touches only `<store name>.tmp-*`, plus I37 (a user git config `url.insteadOf` rewrite honoured by `ls-remote` and `fetch`).
 
 mod common;
 
@@ -1229,6 +1229,68 @@ fn remote_unavailable_detail(message: &str, url: &str) -> String {
         "git's stderr must be included: {message:?}"
     );
     detail.to_string()
+}
+
+#[test]
+fn i37_remote_git_config_url_rewrite_is_honoured_by_ls_remote_and_fetch() {
+    let f = Fixture::new("i37-remote-config").expect("fixture");
+    layout_a(&f).expect("layout");
+    let note = issue_note("abc-1", "One");
+    let real = f
+        .bare_remote_with_branch("remotes/real.git", &[("abc-1.md", &note)])
+        .expect("bare remote with branch");
+    let real_arg = canonicalize(&real).display().to_string();
+    // An alias that does not exist on its own: only the user's git config
+    // rewrite (`url.<real>.insteadOf = <alias>`) makes it reach the real remote.
+    let alias = canonicalize(&f.path("remotes/alias.git"))
+        .display()
+        .to_string();
+    assert!(
+        !f.path("remotes/alias.git").exists(),
+        "the alias path must not exist"
+    );
+    let key = format!("url.{real_arg}.insteadOf");
+    let env = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", key.as_str()),
+        ("GIT_CONFIG_VALUE_0", alias.as_str()),
+    ];
+
+    let run = run_with_home(
+        &f,
+        "A/sub",
+        &f.home,
+        &["init", "--remote", &alias, "--json"],
+        &env,
+    );
+    let data = run.data();
+    assert_eq!(data["prefix"], "abc");
+    assert_eq!(data["prefix_source"], "adopted");
+    assert_eq!(data["remote"], alias.as_str());
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(data["created"], true);
+
+    let store = canonicalize(&f.path("A/.rbd"));
+    assert_eq!(
+        std::fs::read_to_string(store.join(".gitignore")).expect("store .gitignore"),
+        "*\n"
+    );
+    let config = Config::load(&store).expect("config.yaml loads");
+    assert_eq!(config.prefix, "abc");
+    assert_eq!(config.remote, "origin");
+    assert_eq!(config.branch, "rbd-data");
+    let data_dir = store.join("data");
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        alias,
+        "the data repository records the URL as given; the rewrite is the user's"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("Issue").join("abc-1.md")).expect("fetched note"),
+        note,
+        "fetch reached the remote through the rewritten URL"
+    );
 }
 
 #[test]

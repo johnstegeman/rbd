@@ -1,5 +1,5 @@
 //! The store-resolution scenario table (`docs/design/store-resolution-tests.md`,
-//! section 6): E1-E15, W1-W13, J1-J8, R1-R8, O1, C1-C3 and T1, driven from one
+//! section 6): E1-E15, W1-W14, J1-J8, R1-R8, O1, C1-C3 and T1, driven from one
 //! list.
 
 mod common;
@@ -75,6 +75,25 @@ fn a2_with_nested_store(f: &Fixture) -> Result<(), String> {
 fn b_with_store(f: &Fixture) -> Result<(), String> {
     layout_b(f)?;
     f.store("B/.rbd")
+}
+
+/// Layout B with a store created by `rbd init --local` (so `B/.rbd/data` is
+/// its own git repository) and an `Issue` directory inside that clone.
+fn b_with_initialized_store(f: &Fixture) -> Result<(), String> {
+    layout_b(f)?;
+    let args: Vec<String> = ["init", "--local", "--prefix", "rbd"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    let output = f.rbd(&args, &f.path("B"), &f.home, &[])?;
+    if !output.status.success() {
+        return Err(format!(
+            "rbd init in B failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    f.mkdir("B/.rbd/data/Issue")
 }
 
 fn b_with_store_and_deep(f: &Fixture) -> Result<(), String> {
@@ -713,6 +732,21 @@ const SCENARIOS: &[Scenario] = &[
             store: "spaced ünï/B/.rbd",
             resolved_by: "git_common_dir",
             kind: "linked_worktree",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "W14",
+        build: b_with_initialized_store,
+        cwds: &["B/.rbd/data/Issue"],
+        home: None,
+        env: &[],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "B/.rbd",
+            resolved_by: "walk_up",
+            kind: "bare_repository",
             redirected_from: None,
         },
         stderr_contains: None,

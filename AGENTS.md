@@ -36,7 +36,7 @@ Tools and tasks come from `mise` (`mise.toml` with `mise.lock` committed); run t
 Run from `main/`:
 
 - `mise run build` — `cargo build --workspace --release`.
-- `mise run test` — `cargo fetch --locked` (all targets, so the no-C-dependency check can inspect Windows crates from any host) then `cargo test --workspace`. No credentials and no network.
+- `mise run test` — `cargo fetch --locked` (all targets, so the no-C-dependency check can inspect Windows crates from any host) then `cargo test --workspace`. Fetching the crates may need the network once unless cached; `cargo test --workspace` itself needs no credentials and no network.
 - `mise run lint` — `cargo fmt --check --all` and `cargo clippy --workspace --all-targets --release -- -D warnings`. This is what CI runs on macOS, Linux and Windows.
 - `mise run lint-spikes` — fmt and clippy on the two spike manifests. Local only: the spikes do not compile on Windows (`libc::getrusage`), so `ci` does not run it.
 - `mise run ci` — what CI runs: lint, then test.
