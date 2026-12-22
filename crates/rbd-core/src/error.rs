@@ -22,6 +22,9 @@ pub enum Error {
     /// Validation failed (bad id, dangling edge, cycle, merge conflict
     /// needing a person): exit 6.
     Validation(String),
+    /// A transport failure reaching the remote (ls-remote, fetch, push):
+    /// exit 7, retryable.
+    RemoteUnavailable(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -37,6 +40,7 @@ impl Error {
             Error::Conflict(_) => 4,
             Error::Busy(_) => 5,
             Error::Validation(_) => 6,
+            Error::RemoteUnavailable(_) => 7,
         }
     }
 
@@ -49,12 +53,14 @@ impl Error {
             Error::Conflict(_) => "conflict",
             Error::Busy(_) => "busy",
             Error::Validation(_) => "validation",
+            Error::RemoteUnavailable(_) => "remote_unavailable",
         }
     }
 
-    /// True only for `Busy`: everything else is a deterministic refusal.
+    /// True for `Busy` and `RemoteUnavailable`: those failures can succeed on a
+    /// retry. Everything else is a deterministic refusal.
     pub fn retryable(&self) -> bool {
-        matches!(self, Error::Busy(_))
+        matches!(self, Error::Busy(_) | Error::RemoteUnavailable(_))
     }
 
     /// The human-readable message.
@@ -65,7 +71,8 @@ impl Error {
             | Error::NotFound(m)
             | Error::Conflict(m)
             | Error::Busy(m)
-            | Error::Validation(m) => m,
+            | Error::Validation(m)
+            | Error::RemoteUnavailable(m) => m,
         }
     }
 
@@ -99,11 +106,13 @@ mod tests {
         assert_eq!(Error::Conflict(String::new()).exit_code(), 4);
         assert_eq!(Error::Busy(String::new()).exit_code(), 5);
         assert_eq!(Error::Validation(String::new()).exit_code(), 6);
+        assert_eq!(Error::RemoteUnavailable(String::new()).exit_code(), 7);
     }
 
     #[test]
-    fn only_busy_is_retryable() {
+    fn only_busy_and_remote_unavailable_are_retryable() {
         assert!(Error::Busy(String::new()).retryable());
+        assert!(Error::RemoteUnavailable(String::new()).retryable());
         for err in [
             Error::Unexpected(String::new()),
             Error::Usage(String::new()),
@@ -124,6 +133,7 @@ mod tests {
             Error::Conflict(String::new()),
             Error::Busy(String::new()),
             Error::Validation(String::new()),
+            Error::RemoteUnavailable(String::new()),
         ];
         let codes: Vec<&str> = errors.iter().map(Error::code).collect();
         assert_eq!(
@@ -134,7 +144,8 @@ mod tests {
                 "not_found",
                 "conflict",
                 "busy",
-                "validation"
+                "validation",
+                "remote_unavailable"
             ]
         );
     }

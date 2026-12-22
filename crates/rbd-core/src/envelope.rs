@@ -3,7 +3,7 @@
 //! Success: `{"ok": true, "data": ...}`
 //! Failure: `{"ok": false, "error": {"code": "...", "message": "...", "retryable": false}}`
 //!
-//! `retryable` is true only for busy.
+//! `retryable` is true for busy and remote_unavailable.
 
 use serde::Serialize;
 
@@ -101,6 +101,17 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&envelope.to_json()).expect("valid JSON");
         assert_eq!(value["error"]["code"], "busy");
+        assert_eq!(value["error"]["retryable"], true);
+    }
+
+    #[test]
+    fn remote_unavailable_failure_is_retryable() {
+        let envelope = Envelope::failure(&Error::RemoteUnavailable("ls-remote failed".into()));
+        let value: serde_json::Value =
+            serde_json::from_str(&envelope.to_json()).expect("valid JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"]["code"], "remote_unavailable");
+        assert_eq!(value["error"]["message"], "ls-remote failed");
         assert_eq!(value["error"]["retryable"], true);
     }
 }
