@@ -111,28 +111,27 @@ Remote: `--local` and `--remote` together is exit 2; `--local` overrides an infe
 
 | Type | Direction | Meaning |
 |---|---|---|
-| BLOCKS | blocker to blocked | blocked issue is not ready while the blocker is open |
-| WAITS_FOR | waiter to awaited | same readiness effect, kept separate for display |
-| PARENT_OF | parent to child | hierarchy; a child of a blocked parent is not ready |
+| BLOCKS | blocker to blocked | blocked issue is not ready until the blocker is closed |
+| WAITS_FOR | waiter to awaited | the waiter is not ready until the awaited issue is closed; same effect as BLOCKS, opposite stored direction, kept separate for display |
+| PARENT_OF | parent to child | hierarchy; an issue has at most one parent; descendants of a blocked or deferred ancestor are not ready |
 | RELATED | either | informational |
 | DISCOVERED_FROM | new to origin | provenance |
-| GATES | Gate to Issue | issue is not ready while the gate is pending |
+| GATES | Gate to Issue | issue is not ready until the gate has passed (`pending` and `failed` both hold it) |
 | ON | Comment to Issue | comment belongs to the issue |
 
 BLOCKS, WAITS_FOR, PARENT_OF, RELATED and DISCOVERED_FROM carry `created_at`, `created_by` and optional `metadata` (a JSON string). Comments are separate notes with an ON edge so that two people adding comments never edit the same file.
 
-**Readiness** is computed, never stored. Tested form:
+**Readiness** is computed, never stored. The full definition, the queries and the test corpus are in `readiness.md` (ADR 0006); this is the summary. A candidate is an Issue with status `open`. It is **blocked** when it has a reason, otherwise **ready**, so the open issues are exactly `ready` plus `blocked`. Reasons:
 
-```
-MATCH (i:Issue {status: 'open'})
-WHERE NOT EXISTS { MATCH (b:Issue)-[:BLOCKS|WAITS_FOR]->(i) WHERE b.status <> 'closed' }
-  AND NOT EXISTS { MATCH (:Gate {state: 'pending'})-[:GATES]->(i) }
-  AND NOT EXISTS { MATCH (p:Issue)-[:PARENT_OF*1..8]->(i)
-                   WHERE EXISTS { MATCH (b:Issue)-[:BLOCKS|WAITS_FOR]->(p) WHERE b.status <> 'closed' } }
-RETURN i.name
-```
+- `blocker`: a `BLOCKS` edge from an Issue that is not `closed`.
+- `awaiting`: a `WAITS_FOR` edge to an Issue that is not `closed`.
+- `gate`: a `GATES` edge from a Gate whose state is not `passed`.
+- `ancestor`: some ancestor through `PARENT_OF` (any depth) that is not `closed` and has one of the three reasons above.
+- `deferred_ancestor`: some ancestor through `PARENT_OF` (any depth) with status `deferred`.
 
-The first two clauses are tested against relate; the parent clause must be added to the readiness test suite as a case of its own (blocked epic with children).
+Wisps are never candidates and never block; `RELATED` and `DISCOVERED_FROM` never affect readiness; `in_progress` and `blocked` issues are in neither set. `ready` is the open issues without a reason (queries in `readiness.md` section 3). The earlier single query here matched `WAITS_FOR` in the `BLOCKS` direction, let a failed gate release an issue, and had no rule for closed or deferred ancestors; it is replaced.
+
+**Cycles.** `BLOCKS`, `WAITS_FOR` and `PARENT_OF` together must be acyclic (`readiness.md` section 5): `dep add` refuses an edge that closes a loop, and sync validation reports loops that arrive through a merge.
 
 ## 5. Command reference (v0)
 
@@ -151,7 +150,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 
 **JSON envelope.** Success: `{"ok": true, "data": ...}`. Failure: `{"ok": false, "error": {"code": "conflict", "message": "...", "retryable": false}}`. Error codes: `unexpected`, `usage`, `not_found`, `conflict`, `busy`, `validation`, `remote_unavailable`. `retryable` is true for `busy` and `remote_unavailable`; existing codes and exit numbers are unchanged (exit codes table above).
 
-**Digest** (returned by list, ready, blocked, MCP reads, and `create --json`): id, title, status, priority, type, assignee, parent, blocked_by (ids). Forward compatible: `parent` (from `PARENT_OF`) and `blocked_by` (empty until the edges step) are always present, null and `[]` when unset. **Full issue** (show): every property, the digest fields, an `edges` object with every edge type (`BLOCKS`, `WAITS_FOR`, `PARENT_OF`, `RELATED`, `DISCOVERED_FROM`, `GATES`, `ON`), each `{"out": [...], "in": [...]}` with entries `{id, created_at, created_by, metadata}` sorted by the other end's id, empty arrays when there are none, and `comment_count` (0 until comments arrive); comments only with `--comments`.
+**Digest** (returned by list, ready, blocked, MCP reads, and `create --json`): id, title, status, priority, type, assignee, parent, blocked_by (ids). Forward compatible: `parent` (from `PARENT_OF`) and `blocked_by` (the ids of its direct reasons: non-closed blockers, non-closed awaited issues and gates that have not passed, sorted; `[]` for a closed issue and when there are none; `readiness.md` 3.4) are always present, null and `[]` when unset. **Full issue** (show): every property, the digest fields, an `edges` object with every edge type (`BLOCKS`, `WAITS_FOR`, `PARENT_OF`, `RELATED`, `DISCOVERED_FROM`, `GATES`, `ON`), each `{"out": [...], "in": [...]}` with entries `{id, created_at, created_by, metadata}` sorted by the other end's id, empty arrays when there are none, and `comment_count` (0 until comments arrive); comments only with `--comments`.
 
 | Command | Behavior |
 |---|---|
@@ -163,8 +162,8 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `update <id> [--title ...] [--description ...] [--design ...] [--acceptance ...] [--notes ...] [--status ...] [--priority ...] [--type ...] [--assignee ...] [--add-label l] [--remove-label l] [--external-ref ...]` | Changes fields; sets `updated_at`; `--assignee ""` clears the assignee. `--status` accepts `open`, `in_progress` or `deferred`; `closed` is exit 2 ("use `rbd close`"). Updating a closed issue is exit 4 until it is reopened. Nothing to change is exit 2. |
 | `close <id> [--reason text]` / `reopen <id>` | `close` sets status `closed`, `closed_at`, `updated_at` and `close_reason`, and leaves the claim fields; closing an already closed issue is an idempotent no-op (success, `updated_at` untouched). `reopen` requires a closed issue (exit 4 otherwise), sets status `open` and clears `closed_at`, `close_reason`, `claimed_by` and `claimed_at`. |
 | `claim <id>` | Atomic: succeeds only if `claimed_by` is empty; sets claimed_by, claimed_at and status in_progress. Exit 4 if already claimed. |
-| `dep add <from> <type> <to>` / `dep rm ...` / `dep list <id>` | Edges. Adding an edge that would create a BLOCKS or PARENT_OF cycle fails with exit 6. |
-| `ready [--limit n]` / `blocked` | Digests from the readiness query; blocked includes what blocks each issue. |
+| `dep add <from> <type> <to>` / `dep rm <from> <type> <to>` / `dep list <id>` | Edges; `type` is `blocks`, `waits_for`, `parent_of`, `related` or `discovered_from`, stored from `from` to `to`. `dep add`: a missing issue is exit 3; a Wisp endpoint, a self edge on `related`/`discovered_from`, a second parent, a `parent_of` onto a dotted-id issue from anything but its immediate dotted parent, and any cycle across BLOCKS, WAITS_FOR and PARENT_OF are exit 6 (cycle message `dependency cycle: a -> b -> a`, shortest cycle, nothing written); re-adding an existing edge is a no-op success. `dep rm`: a missing edge is exit 3; removing `parent_of` from a dotted-id issue is exit 6. `dep list` prints the issue's `edges` object as `show` does. Details: `readiness.md` section 5. |
+| `ready [--limit n]` / `blocked` | Digests in `list` order (priority, `created_at`, id); `--limit` applies after ordering. `blocked` adds `"reasons": [{"kind": "blocker", "id": "..."}]` to each digest, sorted by (kind, id), kinds `blocker`, `awaiting`, `gate`, `ancestor`, `deferred_ancestor`. |
 | `comment add <id> <text>` / `comment list <id>` | Comments. |
 | `gate add <issue> --type human|gh:pr|gh:run [--repo r] [--target t]` / `gate check [<id>]` / `gate resolve <id>` | `check` runs the `gh` CLI for gh gates and updates state; human gates are resolved by `resolve`. |
 | `wisp create ...` / `wisp promote <id>` | Local-only issues; promote relabels to Issue. |
@@ -251,7 +250,7 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 - A case-only id collision is refused by rbd before any write.
 - Canonical form (ADR 0002): open a store, edit one note, close; every other note in the vault is byte-identical. The same check runs on a vault produced by the merge driver. This is what notices a relate upgrade that changes its note rendering, which relate does not document as a contract.
 - Deletion by link only: a link to a deleted or missing note arriving through a plain git merge (a note only one side changed, so the merge driver never ran) becomes a stub node; the validation step removes the node and its edges, and the linking note is rewritten without the edge.
-- Readiness queries from section 4, including a blocked epic with children and a pending gate.
+- Readiness and cycles: the corpus in `tests/readiness/` (`cases.yaml`, `cycles.yaml`; `readiness.md` section 6), including a blocked epic with children, a pending and a failed gate, and deferred epics. Each case is run on a live store and again after `.relate/` is deleted and rebuilt from the notes.
 - Second writer fails with a storage-locked error; the rbd lock queues instead.
 - Time and memory at 2,000 and 10,000 issues stay under 1 second to open and 200 MB.
 
@@ -272,6 +271,7 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 | Default store location | Section 2: shared `.rbd` next to the git common directory, following bd's order |
 | Which MCP tools are always loaded | Section 9 |
 | Per-worktree stores | Not supported |
+| Readiness, edge and cycle semantics | `readiness.md` (ADR 0006) |
 | Fallback if markdown mode proves unstable | Not adopted; pin the relate version, keep `export`, run the regression suite |
 
 ## 12. Still open
