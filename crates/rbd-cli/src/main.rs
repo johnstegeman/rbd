@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use rbd_core::{resolve_store, Envelope, Error, ResolveRequest, WhereOutput};
+use rbd_core::{
+    init_store, resolve_store, Envelope, Error, InitOptions, InitOutcome, ResolveRequest,
+    WhereOutput,
+};
 
 /// The global flags are parsed and carried; the commands that consume them
 /// arrive with their milestones.
@@ -38,6 +41,12 @@ struct Cli {
 enum Command {
     /// Show which store rbd resolves from this directory.
     Where,
+    /// Create a store for this directory; a rerun writes nothing.
+    Init {
+        /// The issue id prefix (lowercase ASCII letters and digits).
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+    },
 }
 
 fn run() -> Result<(), Error> {
@@ -50,8 +59,9 @@ fn run() -> Result<(), Error> {
             return Ok(());
         }
     };
-    match cli.command {
+    match &cli.command {
         Some(Command::Where) => cmd_where(&cli),
+        Some(Command::Init { prefix }) => cmd_init(&cli, prefix.clone()),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -70,6 +80,54 @@ fn cmd_where(cli: &Cli) -> Result<(), Error> {
         print_where(&output);
     }
     Ok(())
+}
+
+/// `rbd init`: resolve first (a found store is a rerun that writes nothing);
+/// create the store only when resolution finds nothing.
+fn cmd_init(cli: &Cli, prefix: Option<String>) -> Result<(), Error> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
+    let env_dir = std::env::var_os("RBD_DIR");
+    let explicit = cli.dir.is_some() || env_dir.is_some();
+    let options = InitOptions {
+        cwd,
+        dir_flag: cli.dir.clone(),
+        env_dir,
+        prefix,
+        remote: None,
+        local: false,
+    };
+    let outcome = init_store(&options)?;
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        print_init(&outcome, explicit);
+    }
+    Ok(())
+}
+
+/// The text form of `init` (section 4b): the result line goes to stdout, a
+/// warning would go to stderr.
+fn print_init(outcome: &InitOutcome, explicit: bool) {
+    if outcome.created {
+        println!(
+            "initialized rbd store at {} (prefix {})",
+            outcome.store.display(),
+            outcome.prefix
+        );
+        if !outcome.sync_available {
+            println!("sync is unavailable (no remote configured)");
+        }
+    } else {
+        let mut line = format!("store already exists at {}", outcome.store.display());
+        if let Some(stub) = &outcome.redirected_from {
+            line.push_str(&format!(" (redirected from {})", stub.display()));
+        }
+        if !explicit {
+            line.push_str("; use --dir <path> to create a separate store");
+        }
+        println!("{line}");
+    }
 }
 
 /// The text form of `where` (section 4): one `label: value` line per field,

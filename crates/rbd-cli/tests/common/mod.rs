@@ -180,13 +180,16 @@ impl Fixture {
     }
 
     /// Run the built `rbd` binary in `cwd` with the scrubbed environment.
-    pub fn rbd(
+    /// Build the `rbd` command for `cwd` with the scrubbed environment; a test
+    /// that wants to run it without waiting (the concurrent init scenario)
+    /// spawns it itself.
+    pub fn rbd_command(
         &self,
         args: &[String],
         cwd: &Path,
         home: &Path,
         env: &[(String, String)],
-    ) -> Result<Output, String> {
+    ) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rbd"));
         cmd.current_dir(cwd).args(args);
         scrub_child_env(&mut cmd);
@@ -194,7 +197,19 @@ impl Fixture {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        cmd.output()
+        cmd
+    }
+
+    /// Run the built `rbd` binary in `cwd` with the scrubbed environment.
+    pub fn rbd(
+        &self,
+        args: &[String],
+        cwd: &Path,
+        home: &Path,
+        env: &[(String, String)],
+    ) -> Result<Output, String> {
+        self.rbd_command(args, cwd, home, env)
+            .output()
             .map_err(|err| format!("cannot run rbd in {}: {err}", cwd.display()))
     }
 }
