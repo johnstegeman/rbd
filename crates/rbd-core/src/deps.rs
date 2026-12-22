@@ -254,9 +254,12 @@ pub fn dep_add(
 
 /// Remove the stored edge from `from` to `to`, inside the caller's write
 /// transaction. The existence check runs first: a missing edge is exit 3,
-/// even on a dotted-id child. Removing an existing `parent_of` edge from a
-/// dotted-id child is exit 6 (the id would no longer match its parent). Closed
-/// issues are allowed, and a real removal moves `updated_at` on `from` only.
+/// even on a dotted-id child. Removing the `parent_of` edge a dotted id depends
+/// on (`from` is its dotted parent, the id up to its last `.`) is exit 6: the
+/// id would no longer match its parent. Any other `parent_of` edge onto a
+/// dotted-id issue can be removed, so a merge's wrong second parent can be
+/// repaired. Closed issues are allowed, and a real removal moves `updated_at`
+/// on `from` only.
 pub fn dep_remove(
     conn: &mut Connection,
     from: &str,
@@ -273,10 +276,16 @@ pub fn dep_remove(
             "edge {from} {type_} {to} not found"
         )));
     }
-    if type_ == "parent_of" && to.contains('.') {
-        return Err(Error::Validation(format!(
-            "issue {to} has a dotted id; its parent edge cannot be removed"
-        )));
+    if type_ == "parent_of" {
+        if let Some((expected, _)) = to.rsplit_once('.') {
+            // Only the edge the id depends on is refused: a merge's wrong
+            // second parent onto the same dotted child can be removed.
+            if from == expected {
+                return Err(Error::Validation(format!(
+                    "issue {to} has a dotted id; its parent edge cannot be removed"
+                )));
+            }
+        }
     }
     run(
         conn,

@@ -33,3 +33,7 @@ Step 4 adds `dep add/rm/list`, `ready` and `blocked`. The spec's single readines
 - `dep add` runs its checks inside the write transaction so the cycle check and the write see the same graph.
 - Step 6 sync validation reuses the cycle function and the single-parent check, after the post-merge checkpoint.
 - Implementation-spec sections 4, 5, 10 and 11 are updated to match.
+
+## Amendment (2026-12-22, ADR 0008)
+
+Decision 8's second half — removing the parent edge of a dotted-id issue is exit 6 — is narrowed by ADR 0008: `dep rm <from> parent_of <to>` is refused only when `from` is the dotted parent the id depends on, so a merge's wrong second parent on a dotted-id issue can be removed. The decision text above is unchanged.

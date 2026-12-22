@@ -3,8 +3,8 @@
 mod common;
 use common::{build_graph, temp_data, Graph};
 use rbd_core::{
-    close_issue, create_issue, dep_add, dep_list, dep_remove, show_issue, with_store_read,
-    with_store_write, DepEdge, EdgeRef, NewIssue,
+    close_issue, create_issue, dep_add, dep_list, dep_remove, parent_edges, show_issue,
+    with_store_read, with_store_write, DepEdge, EdgeRef, NewIssue,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -324,6 +324,47 @@ fn a_dotted_id_child_must_come_from_its_immediate_dotted_parent() {
     let unblocks = with_store_write(&data, |conn| dep_remove(conn, "e.1", "blocks", "x", NOW3))
         .expect("that blocks edge can be removed");
     assert!(unblocks.changed);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A merge can leave a dotted child with two parents. The edge the id depends
+/// on cannot be removed, but the wrong parent edge can, so the merge is
+/// repairable.
+#[test]
+fn removing_the_wrong_parent_of_a_dotted_child_succeeds() {
+    let mut graph = empty_graph();
+    graph.issues.push(pair("e", "open"));
+    graph.issues.push(pair("e.1", "open"));
+    graph.issues.push(pair("x", "open"));
+    graph.parents.push(pair("e", "e.1"));
+    graph.extra_parents.push(pair("x", "e.1"));
+    let data = graph_data("dep-dotted-wrong-parent", &graph);
+
+    let wrong = with_store_write(&data, |conn| {
+        dep_remove(conn, "x", "parent_of", "e.1", NOW2)
+    })
+    .expect("the wrong parent edge can be removed");
+    assert_eq!(
+        wrong,
+        DepEdge {
+            from: "x".to_string(),
+            type_: "parent_of".to_string(),
+            to: "e.1".to_string(),
+            changed: true,
+        }
+    );
+    let parents = with_store_read(&data, parent_edges).expect("the remaining parents");
+    assert_eq!(parents, vec![pair("e", "e.1")]);
+
+    let kept = with_store_write(&data, |conn| {
+        dep_remove(conn, "e", "parent_of", "e.1", NOW3)
+    })
+    .expect_err("the dotted parent edge cannot be removed");
+    assert_eq!(kept.exit_code(), 6, "{kept:?}");
+    assert_eq!(
+        kept.message(),
+        "issue e.1 has a dotted id; its parent edge cannot be removed"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 

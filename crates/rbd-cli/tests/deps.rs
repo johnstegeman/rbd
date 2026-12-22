@@ -145,6 +145,23 @@ fn seed_wisp(data: &std::path::Path, id: &str, title: &str) {
     .expect("seed a wisp");
 }
 
+/// Seed a second `PARENT_OF` edge directly in the store, as a merge can leave.
+fn seed_parent_edge(data: &std::path::Path, parent: &str, child: &str) {
+    rbd_core::with_store_write(data, |conn| {
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("p".to_string(), relate::Value::String(parent.into()));
+        params.insert("c".to_string(), relate::Value::String(child.into()));
+        conn.query_with_params(
+            "MATCH (p:Issue {name: $p}), (c:Issue {name: $c}) \
+             CREATE (p)-[:PARENT_OF {created_at: '2026-12-22T17:52:01.123Z', created_by: 'merge'}]->(c)",
+            params,
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("seed a parent edge");
+}
+
 #[test]
 fn dep_add_prints_added_then_exists_and_returns_the_record() {
     let project = Project::new("dep-add");
@@ -211,6 +228,48 @@ fn dep_rm_prints_removed_and_a_missing_edge_is_exit_3() {
     let (code, value) = project.fail_json(&["--actor", "tester", "dep", "rm", &a, "blocks", &b]);
     assert_eq!(code, 3, "{value}");
     assert_eq!(value["error"]["code"], "not_found");
+}
+
+/// A merge can leave a dotted child with a second, wrong parent. `dep rm`
+/// removes that edge and still refuses the edge the id depends on.
+#[test]
+fn dep_rm_removes_a_wrong_parent_of_a_dotted_child() {
+    let project = Project::new("dep-rm-dotted");
+    let parent = project.create("Parent");
+    let child = project.ok_json(&["--actor", "tester", "create", "Child", "--parent", &parent])
+        ["data"]["id"]
+        .as_str()
+        .expect("child id")
+        .to_string();
+    let other = project.create("Other");
+    seed_parent_edge(&project.data_dir(), &other, &child);
+
+    assert_eq!(
+        project.text(&[
+            "--actor",
+            "tester",
+            "dep",
+            "rm",
+            &other,
+            "parent_of",
+            &child
+        ]),
+        format!("removed {other} parent_of {child}\n")
+    );
+    let (code, value) = project.fail_json(&[
+        "--actor",
+        "tester",
+        "dep",
+        "rm",
+        &parent,
+        "parent_of",
+        &child,
+    ]);
+    assert_eq!(code, 6, "{value}");
+    assert_eq!(
+        value["error"]["message"].as_str().expect("message"),
+        format!("issue {child} has a dotted id; its parent edge cannot be removed")
+    );
 }
 
 #[test]
