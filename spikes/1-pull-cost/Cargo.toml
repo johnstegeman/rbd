@@ -1,0 +1,12 @@
+[package]
+name = "spike-pull-cost"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+# Same relate dependency as Spike 0: crates.io, markdown codec only.
+relate = { version = "1.7.0", default-features = false }
+# Peak-RSS measurement only (getrusage).
+libc = "0.2"

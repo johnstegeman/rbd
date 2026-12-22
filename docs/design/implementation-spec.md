@@ -172,7 +172,9 @@ The `rbd` merge driver is registered by `init` in the clone's git config (`merge
 - **Deleted on one side, modified on the other:** keep the file (modification wins) and record a conflict.
 - **Both deleted:** deleted.
 
-The driver never leaves conflict markers in a note. If it cannot parse a file, it exits non-zero and `sync` stops with exit 6 and the file name.
+**Output form (ADR 0002, Spike 1).** The driver writes the merged note in relate's exact canonical form, because relate rewrites *every* note whose bytes differ from its own rendering at the next checkpoint that writes anything: LF line endings and a trailing newline; frontmatter keys in relate's order (`type`, `name`, then the rest sorted); relationship keys sorted, entries sorted by target; values quoted only where YAML requires it; one blank line between the frontmatter and the body; `description` as the bare body and each further body property as a `## <name>` section. A relationship entry whose target has no note in the merge result is dropped and recorded as a conflict — a wikilink to a missing note makes a stub node in relate that no note describes.
+
+The driver never leaves conflict markers in a note: relate refuses to open a note that has them, naming the file and the line. If it cannot parse a file, it exits non-zero and `sync` stops with exit 6 and the file name.
 
 ## 7. Sync and validation
 
@@ -182,13 +184,13 @@ The driver never leaves conflict markers in a note. If it cannot parse a file, i
 2. In `data/`: commit any changes (`rbd: <actor> <timestamp>`).
 3. `git fetch <remote> rbd-data`. If the branch does not exist remotely, create it from the local branch and push, then stop.
 4. Merge the remote branch. Notes differing on both sides go through the merge driver; a failure stops with exit 6.
-5. Reopen the store (relate loads the changed files; the WAL is clean because every command checkpoints), then run validation. Fix problems in place.
+5. Reopen the store (relate loads the changed files; the WAL is clean because every command checkpoints), checkpoint explicitly, then run validation. Fix problems in place. The explicit checkpoint is what canonicalizes any note the merge drove past relate's format: relate rewrites every non-canonical note at a checkpoint that writes at all (≈19 ms each on APFS), and writes nothing when the notes are already canonical (ADR 0002). A pull that brought only canonical notes costs just the open — 73–85 ms for 2,000 notes, 286–319 ms for 10,000, whatever the number changed.
 6. Commit fixes, then push. If the push is rejected because the remote moved, repeat steps 3 to 6 once, then report.
 7. Release the lock and print a summary: notes added, changed, removed, conflicts recorded, validation fixes.
 
 **Validation** (also run by `doctor`):
 
-- Delete stub nodes (a note with only a name and no title or type) and any edge to a missing note.
+- Delete every node that has no note file on disk, with its edges, and report it in the summary. Relate does not remove a node whose note was deleted on disk when another note still links to it: the node survives as a property-less stub with its edges, and relate never writes a note for it. A wikilink to a note that does not exist makes such a stub at open too. Only validation makes a deleted note stay deleted (ADR 0002).
 - Reject an edge from a durable issue to a wisp (delete it and report).
 - Detect BLOCKS and PARENT_OF cycles; report and leave the data unchanged.
 - Check ids against the id rule; report bad names.

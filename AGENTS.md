@@ -31,6 +31,9 @@ Run from `main/`:
 - `mise run spike` — runs Spike 0's check (spike code is throwaway; see `spikes/`).
 - `mise run spike-bench` — Spike 0's measurements (open time, peak memory, binary size).
 - `mise run spike-linux` — the same check on Linux inside the official `rust:1.100.1` Docker image.
+- `mise run spike-pull` — Spike 1's local scenarios: non-canonical notes and bad notes.
+- `mise run spike-pull-git` — Spike 1's pull scenarios (2,000 and 10,000 issues); uses a temporary bare repository unless `RBD_SPIKE1_REMOTE` names one.
+- `mise run spike-pull-linux` — Spike 1's pull scenario on Linux in Docker.
 
 Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. There is no product code yet: `crates/` and the real tasks arrive with the first milestones.
 

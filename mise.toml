@@ -10,13 +10,21 @@ run = "cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- c
 
 [tasks.test]
 description = "Run the test suite. No credentials and no network."
-run = "cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check"
+run = """
+set -eu
+cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check
+bash spikes/1-pull-cost/scenarios.sh c
+bash spikes/1-pull-cost/scenarios.sh d
+"""
 
 [tasks.lint]
 description = "Format and lint the workspace."
 run = """
-cargo fmt --check --manifest-path spikes/0-rust-binding/Cargo.toml
-cargo clippy --release --manifest-path spikes/0-rust-binding/Cargo.toml -- -D warnings
+set -eu
+for manifest in spikes/*/Cargo.toml; do
+  cargo fmt --check --manifest-path "$manifest"
+  cargo clippy --release --manifest-path "$manifest" -- -D warnings
+done
 """
 
 [tasks.ci]
@@ -52,4 +60,42 @@ docker run --rm \
   -e CARGO_TARGET_DIR=/tmp/target \
   -v "$PWD":/work -w /work/spikes/0-rust-binding \
   rust:1.100.1 cargo run --release -- check
+"""
+
+[tasks.spike-pull]
+description = "Run Spike 1's local scenarios: non-canonical notes (C) and bad notes (D). No credentials and no network."
+run = """
+set -eu
+cargo build --release --manifest-path spikes/1-pull-cost/Cargo.toml
+bash spikes/1-pull-cost/scenarios.sh c
+bash spikes/1-pull-cost/scenarios.sh d
+"""
+
+[tasks.spike-pull-git]
+description = "Run Spike 1's pull scenarios A and B (2,000 and 10,000 issues). Uses RBD_SPIKE1_REMOTE when set (a scratch repository), else a temporary local bare repository."
+run = """
+set -eu
+cargo build --release --manifest-path spikes/1-pull-cost/Cargo.toml
+for n in 2000 10000; do
+  RBD_SPIKE1_N="$n" bash spikes/1-pull-cost/scenarios.sh a
+  RBD_SPIKE1_N="$n" bash spikes/1-pull-cost/scenarios.sh b
+done
+"""
+
+[tasks.spike-pull-linux]
+description = "Run Spike 1 scenario A (2,000 issues) on Linux in Docker, against a local bare remote, to compare with macOS."
+run = """
+set -eu
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/work -w /work/spikes/1-pull-cost \
+  rust:1.100.1 bash -c '
+    set -eu
+    cargo build --release --manifest-path Cargo.toml
+    git init -q --bare /tmp/spike1-remote.git
+    export BIN=/tmp/target/release/spike-pull-cost
+    export RBD_SPIKE1_REMOTE=/tmp/spike1-remote.git
+    export RBD_SPIKE1_N=2000
+    bash scenarios.sh a
+  '
 """
