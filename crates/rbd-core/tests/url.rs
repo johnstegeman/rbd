@@ -86,3 +86,32 @@ fn leaves_an_at_sign_in_a_path_or_query_unchanged() {
         "see https://host/a@b and https://host/x?u=a@b done"
     );
 }
+
+#[test]
+fn an_at_sign_in_a_pathless_authority_span_is_over_redacted() {
+    // With no path, `?` and `#` do not end the authority span, so an `@` in
+    // them is treated as userinfo and the text before it becomes `***`.
+    assert_eq!(redact_url("https://host?u=a@b"), "https://***@b");
+    assert_eq!(redact_url("https://host#u=a@b"), "https://***@b");
+    assert_eq!(
+        redact_urls("see https://host?u=a@b done"),
+        "see https://***@b done"
+    );
+}
+
+#[test]
+fn redacts_a_credential_containing_quoting_or_bracket_characters() {
+    assert_eq!(redact_url("https://us(er)@host/r"), "https://***@host/r");
+    assert_eq!(
+        redact_urls("fatal: unable to access 'https://us(er)@host/r': failed"),
+        "fatal: unable to access 'https://***@host/r': failed"
+    );
+    assert_eq!(
+        redact_urls("see (https://u:p[ss]@host/r) now"),
+        "see (https://***@host/r) now"
+    );
+    assert_eq!(
+        redact_urls("see (https://host/r) now"),
+        "see (https://host/r) now"
+    );
+}

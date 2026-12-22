@@ -20,9 +20,9 @@ use crate::error::{Error, Result};
 use crate::git::{git_command, git_stdout_allow_failure};
 use crate::resolve::{
     account_home_dir, canonicalize, classify_rbd, explicit_no_store_prefix, explicit_root_hint,
-    find_jj_workspace, home_store_allowed, is_linked_worktree, path_eq, resolve_for_init,
-    resolve_jj_primary, shared_store_from_git, GitCliProbe, GitProbe, InitResolution, RbdDir,
-    ResolveRequest,
+    find_jj_workspace, home_store_allowed, home_store_hint, is_linked_worktree, join_cwd, path_eq,
+    resolve_for_init, resolve_jj_primary, shared_store_from_git, GitCliProbe, GitProbe,
+    InitResolution, RbdDir, ResolveRequest,
 };
 use crate::store::{open_store, OpenMode};
 use crate::url::{redact_url, redact_urls};
@@ -92,11 +92,14 @@ pub struct InitOptions {
     pub local: bool,
 }
 
-/// The `rbd init` result (section 4b). Serialized as the JSON data block;
-/// `redirected_from` is only needed for the text form and never serialized.
+/// The `rbd init` result (section 4b). Serialized as the JSON data block, the
+/// eight documented fields only; `redirected_from` is skipped in JSON, since
+/// only the text form needs it (`(redirected from <stub>)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InitOutcome {
+    #[serde(serialize_with = "crate::envelope::serialize_path")]
     pub store: PathBuf,
+    #[serde(serialize_with = "crate::envelope::serialize_path")]
     pub data: PathBuf,
     pub prefix: String,
     pub branch: String,
@@ -184,10 +187,12 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
         if let Some(home) = home.as_deref() {
             let home_rbd = home.join(".rbd");
             if path_eq(&target, &home_rbd) && !home_store_allowed(&cwd, probe, home) {
-                return Err(Error::Usage(format!(
-                    "refusing to create a store at {}: ~/.rbd is never adopted from the account home directory; set RBD_DIR or pass --dir to name a store",
-                    home_rbd.display()
-                )));
+                let lead = if is_store(&home_rbd) {
+                    format!("{} already holds a store", home_rbd.display())
+                } else {
+                    format!("cannot create a store at {}", home_rbd.display())
+                };
+                return Err(Error::Usage(format!("{lead}, but {}", home_store_hint())));
             }
         }
     }
@@ -519,9 +524,23 @@ fn create_store(
         })?;
     }
     clean_leftovers(parent, store_name)?;
-    let mut staging = Staging::begin(parent, store_name)?;
-    let decision = build_staged_store(&staging.stage, target, options, remote)?;
-
+    // A concurrent init's leftover cleanup can delete a staging directory
+    // whose lock file was created but not yet locked (the create-then-lock
+    // window) and whose stage then looks unlocked; a build whose stage
+    // vanished is retried once after one more cleanup pass.
+    let mut attempts = 0;
+    let (mut staging, decision) = loop {
+        let staging = Staging::begin(parent, store_name)?;
+        match build_staged_store(&staging.stage, target, options, remote) {
+            Ok(decision) => break (staging, decision),
+            Err(_) if attempts == 0 && !staging.stage.exists() => {
+                attempts += 1;
+                drop(staging);
+                clean_leftovers(parent, store_name)?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     if target.exists() {
         if is_store(target) {
             // Another init won while this one was staging: a rerun.
@@ -552,6 +571,12 @@ fn create_store(
         }
     }
     drop(staging);
+
+    // The adoption warnings are printed only now that the store is in place,
+    // so a first init that fails and rolls back prints none.
+    for warning in &decision.warnings {
+        eprintln!("warning: {warning}");
+    }
 
     let store = canonicalize(target);
     let data = canonicalize(&store.join("data"));
@@ -680,8 +705,10 @@ fn format_prefix_counts(candidates: &[(String, usize)]) -> String {
 }
 
 /// Pick the prefix for a new store from the notes already present in the
-/// staging data directory, print any warnings on stderr, and write the store's
-/// `config.yaml` with that prefix (`prefix_source` is never stored).
+/// staging data directory and write the store's `config.yaml` with that prefix
+/// (`prefix_source` is never stored). Any warnings come back in the decision
+/// and are printed by the caller once the store is in place, so a rolled-back
+/// init prints none.
 pub(crate) fn adopt_prefix(
     stage: &Path,
     data: &Path,
@@ -691,9 +718,6 @@ pub(crate) fn adopt_prefix(
 ) -> Result<PrefixDecision> {
     let candidates = branch_prefix_candidates(data);
     let decision = decide_prefix(explicit, &candidates, target)?;
-    for warning in &decision.warnings {
-        eprintln!("warning: {warning}");
-    }
     Config {
         schema_version: SCHEMA_VERSION,
         prefix: decision.prefix.clone(),
@@ -743,6 +767,14 @@ fn build_staged_store(
     // the same.
     let hooks = format!("core.hooksPath={}", data.join(".rbd-no-hooks").display());
     let hooks_arg = hooks.as_str();
+    let isolated = [
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.safecrlf=false",
+        "-c",
+        hooks_arg,
+    ];
     run_git(
         &data,
         &["config", "merge.rbd.driver", &merge_driver_command()],
@@ -764,34 +796,15 @@ fn build_staged_store(
                 run_git_remote(
                     &data,
                     url,
-                    &[
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "core.safecrlf=false",
-                        "-c",
-                        hooks_arg,
-                        "fetch",
-                        "--no-tags",
-                        "origin",
-                    ],
+                    &isolated_args(&isolated, &["fetch", "--no-tags", "origin"]),
                 )?;
                 let upstream = format!("origin/{DEFAULT_BRANCH}");
                 run_git(
                     &data,
-                    &[
-                        "-c",
-                        "core.autocrlf=false",
-                        "-c",
-                        "core.safecrlf=false",
-                        "-c",
-                        hooks_arg,
-                        "checkout",
-                        "-q",
-                        "-B",
-                        DEFAULT_BRANCH,
-                        &upstream,
-                    ],
+                    &isolated_args(
+                        &isolated,
+                        &["checkout", "-q", "-B", DEFAULT_BRANCH, &upstream],
+                    ),
                     &[],
                 )?;
                 true
@@ -816,44 +829,36 @@ fn build_staged_store(
 
     open_store(&data, OpenMode::Writable)?.close()?;
     if !branch_present {
+        run_git(&data, &isolated_args(&isolated, &["add", "-A"]), &[])?;
         run_git(
             &data,
-            &[
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.safecrlf=false",
-                "-c",
-                hooks_arg,
-                "add",
-                "-A",
-            ],
-            &[],
-        )?;
-        run_git(
-            &data,
-            &[
-                "-c",
-                "user.name=rbd",
-                "-c",
-                "user.email=rbd@localhost",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.safecrlf=false",
-                "-c",
-                hooks_arg,
-                "commit",
-                "-q",
-                "-m",
-                COMMIT_MESSAGE,
-            ],
+            &isolated_args(
+                &isolated,
+                &[
+                    "-c",
+                    "user.name=rbd",
+                    "-c",
+                    "user.email=rbd@localhost",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    COMMIT_MESSAGE,
+                ],
+            ),
             COMMIT_ENV,
         )?;
     }
     Ok(decision)
+}
+
+/// `isolated` followed by `extra`: the argument list for one isolated git call
+/// in the data repository.
+fn isolated_args<'a>(isolated: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = isolated.to_vec();
+    args.extend_from_slice(extra);
+    args
 }
 
 /// Run git in `dir` (routing environment scrubbed) with extra `env` pairs;
@@ -886,14 +891,6 @@ fn run_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
 fn write_file(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(path, contents)
         .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", path.display())))
-}
-
-fn join_cwd(cwd: &Path, raw: &Path) -> PathBuf {
-    if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        cwd.join(raw)
-    }
 }
 
 fn is_empty_dir(path: &Path) -> bool {

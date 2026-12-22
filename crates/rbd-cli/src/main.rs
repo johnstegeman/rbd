@@ -142,7 +142,7 @@ fn print_init(outcome: &InitOutcome, explicit: bool) {
             line.push_str(&format!(" (redirected from {})", stub.display()));
         }
         if !explicit {
-            line.push_str("; use --dir <path> to create a separate store");
+            line.push_str("; use --dir to create a separate store elsewhere");
         }
         println!("{line}");
     }

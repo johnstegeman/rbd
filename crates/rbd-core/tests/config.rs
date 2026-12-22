@@ -123,6 +123,28 @@ fn missing_required_keys_and_newer_schema_are_validation_errors() {
             .expect_err("malformed line"),
     );
     validation(Config::parse("schema_version: 1\nprefix: UPPER\n").expect_err("bad prefix"));
+    validation(
+        Config::parse("schema_version: 1\nprefix: rbd\n  sub: value\n").expect_err("indented line"),
+    );
+}
+
+#[test]
+fn a_value_that_looks_like_a_quoted_pair_round_trips() {
+    for value in ["\"x\"", "'x'", "\"\"", "''"] {
+        let config = Config {
+            schema_version: 1,
+            prefix: "rbd".to_string(),
+            remote: String::new(),
+            branch: "rbd-data".to_string(),
+            unknown: vec![("note".to_string(), value.to_string())],
+        };
+        let rendered = config.render();
+        assert_eq!(
+            Config::parse(&rendered).expect("reparse quoted-pair value"),
+            config,
+            "value {value:?} rendered as {rendered:?}"
+        );
+    }
 }
 
 #[test]

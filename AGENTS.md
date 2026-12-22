@@ -6,14 +6,14 @@ rbd (relate beads) is a small, graph-native issue tracker for AI-supervised deve
 
 It is not a drop-in replacement for bd and does not version issues. It is meant to be polished and to show what relate can do.
 
-Status: first milestone in progress. The workspace, the store open, the error and JSON envelope types and the canonical-form golden test exist; commands arrive with the next steps.
+Status: first milestone in progress. The workspace, the store open, the error and JSON envelope types and the canonical-form golden test exist, and the first two commands work: `rbd where` resolves the store for a directory and `rbd init` creates one (in a staging directory, renamed into place last), resolving first so a rerun writes nothing. The remaining commands arrive with the next steps.
 
 ## Where things are
 
 - `docs/design/prd.md`: product requirements, decisions and risks. This file is the authoritative PRD; the original Google Doc is no longer maintained.
 - `docs/design/implementation-spec.md`: the detailed specification (store resolution, data model, commands, merge rules, sync, concurrency, MCP, tests).
 - `docs/ADRs/`: architecture decision records (see below).
-- `crates/rbd-core`: model, store access (`open_store`), errors, JSON envelope, readiness, claims, sync, merge, validation. Every operation lives here.
+- `crates/rbd-core`: model, store access (`open_store`), errors, JSON envelope, `config.yaml` parsing and prefix rules (`config`), the store resolver behind `rbd where` (`resolve`), store creation behind `rbd init` (`init`), URL redaction (`url`), readiness, claims, sync, merge, validation. Every operation lives here.
 - `crates/rbd-cli`: argument parsing and output formatting only; produces the `rbd` binary.
 - `crates/rbd-mcp`: the MCP server over stdio, a second thin front end over `rbd-core` (a stub until the MCP milestone).
 - `tests/`: integration tests that drive the built binary, and `tests/golden/issue-note.md`, the canonical-form golden file.

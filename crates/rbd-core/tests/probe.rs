@@ -268,3 +268,42 @@ fn path_eq_is_case_insensitive_only_on_windows_and_macos() {
     #[cfg(not(any(windows, target_os = "macos")))]
     assert!(!path_eq(upper, lower));
 }
+
+#[test]
+fn a_ceiling_directory_does_not_hide_an_ancestor_repo() {
+    let _guard = lock();
+    let fixture = Fixture::new("ceiling");
+    let a = fixture.init_repo("A", "main");
+    let sub = a.join("sub");
+    std::fs::create_dir_all(&sub).expect("create sub dir");
+
+    // With GIT_CEILING_DIRECTORIES at `A`, an unscrubbed git would stop at `A`
+    // and report no repository from `A/sub`; the scrub must remove it.
+    let _env = EnvGuard::set(&[("GIT_CEILING_DIRECTORIES", a.clone())]);
+
+    let info = GitCliProbe
+        .probe(&sub)
+        .expect("probe from A/sub still finds A's repo");
+
+    assert!(!info.is_bare);
+    assert_eq!(info.git_dir, canonicalize(&a.join(".git")));
+    assert_eq!(info.common_dir, canonicalize(&a.join(".git")));
+    assert_eq!(info.toplevel, Some(canonicalize(&a)));
+}
+
+#[test]
+fn canonicalize_strips_a_windows_verbatim_prefix() {
+    let _guard = lock();
+    let fixture = Fixture::new("verbatim");
+    let nested = fixture.path("a/b");
+    std::fs::create_dir_all(&nested).expect("create nested dirs");
+
+    for path in [&nested, &fixture.path("a/b/missing")] {
+        let resolved = canonicalize(path);
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalize must strip the Windows verbatim prefix, got {}",
+            resolved.display()
+        );
+    }
+}

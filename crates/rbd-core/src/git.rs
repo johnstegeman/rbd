@@ -61,27 +61,14 @@ pub(crate) fn git_command<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Command {
     cmd
 }
 
-/// Run git in `dir` and return its trimmed stdout on a zero exit; on any
-/// failure return an error carrying git's trimmed stderr (or a short
-/// description when stderr is empty or git could not be spawned).
-pub(crate) fn git_stdout<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String, String> {
-    let output = git_command(dir, args)
-        .output()
-        .map_err(|err| format!("cannot run git in {}: {err}", dir.display()))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if stderr.is_empty() {
-        Err(format!("git failed with {}", output.status))
-    } else {
-        Err(stderr)
-    }
-}
-
-/// Like [`git_stdout`], but `None` on a non-zero exit or a spawn failure.
+/// Run git in `dir` and return its trimmed stdout on a zero exit; `None` on a
+/// non-zero exit or when git cannot be spawned.
 pub(crate) fn git_stdout_allow_failure<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Option<String> {
-    git_stdout(dir, args).ok()
+    let output = git_command(dir, args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]

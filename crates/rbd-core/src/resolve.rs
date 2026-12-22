@@ -241,12 +241,16 @@ pub struct Resolved {
 /// working directory. Fields serialize in this order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WhereOutput {
+    #[serde(serialize_with = "crate::envelope::serialize_path")]
     pub store: PathBuf,
+    #[serde(serialize_with = "crate::envelope::serialize_path")]
     pub data: PathBuf,
     pub prefix: String,
     pub kind: Kind,
     pub resolved_by: ResolvedBy,
+    #[serde(serialize_with = "crate::envelope::serialize_optional_path")]
     pub redirected_from: Option<PathBuf>,
+    #[serde(serialize_with = "crate::envelope::serialize_path")]
     pub cwd: PathBuf,
 }
 
@@ -358,12 +362,31 @@ pub(crate) fn explicit_root_hint(named: &Path) -> Option<String> {
         .then(|| format!("; did you mean {}?", dot_rbd.display()))
 }
 
+/// True when the directory `dir` is named `.git`, case-insensitively on
+/// Windows and macOS where file systems ignore case (D3).
+pub(crate) fn is_git_dir_name(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == ".git" {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        name.eq_ignore_ascii_case(".git")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// The shared store location from a git answer (step 3): `<parent>/.rbd` when
 /// the common directory is named `.git`, otherwise `<common>/.rbd` (a true
 /// bare repository).
 pub(crate) fn shared_store_from_git(info: &GitInfo) -> PathBuf {
     let common = &info.common_dir;
-    if common.file_name() == Some(OsStr::new(".git")) {
+    if is_git_dir_name(common) {
         common.parent().unwrap_or(common).join(".rbd")
     } else {
         common.join(".rbd")
@@ -578,16 +601,20 @@ fn resolve_outcome(
     }
 
     // Step 4: extended walk, only for a linked worktree and only when the
-    // primary root is an ancestor of the worktree root.
+    // primary root is a strict ancestor of the worktree root.
     if let Some(info) = &context.git {
-        if is_linked_worktree(info) && info.common_dir.file_name() == Some(OsStr::new(".git")) {
+        if is_linked_worktree(info) && is_git_dir_name(&info.common_dir) {
             if let (Some(primary_root), Some(toplevel)) =
                 (info.common_dir.parent(), info.toplevel.as_deref())
             {
-                if toplevel.starts_with(primary_root) {
+                // The walk starts at the first ancestor above the worktree
+                // root (step 2 checked the root itself and everything below it)
+                // and runs only while that ancestor still sits strictly below
+                // the primary root, so it can never climb above it.
+                if toplevel.starts_with(primary_root) && !path_eq(toplevel, primary_root) {
                     let mut cur = toplevel.parent();
                     while let Some(d) = cur {
-                        if path_eq(d, primary_root) {
+                        if path_eq(d, primary_root) || !d.starts_with(primary_root) {
                             break;
                         }
                         let candidate = d.join(".rbd");
@@ -637,8 +664,9 @@ fn resolve_outcome(
     if home_skipped {
         if let Some(home) = home.as_deref() {
             message.push_str(&format!(
-                "; skipped {} (~/.rbd is never adopted from the home directory; set RBD_DIR or pass --dir to name a store)",
-                home.join(".rbd").display()
+                "; skipped {} ({})",
+                home.join(".rbd").display(),
+                home_store_hint()
             ));
         }
     }
@@ -723,7 +751,9 @@ pub(crate) struct JjWorkspace {
 }
 
 /// Walk ancestors of `cwd` (including `cwd`) for the nearest `.jj` directory
-/// (D2). rbd never runs jj and reads no jj file other than `.jj/repo`.
+/// (D2). rbd never runs jj and reads no jj file other than `.jj/repo`. The
+/// nearest `.jj` decides `is_secondary` on its own, so a nested `.jj` without
+/// a `repo` entry inside a secondary workspace reads as a primary one.
 pub(crate) fn find_jj_workspace(cwd: &Path) -> Option<JjWorkspace> {
     let mut dir = Some(cwd);
     while let Some(d) = dir {
@@ -782,12 +812,21 @@ fn jj_pointer_error(pointer: &Path, target: Option<&Path>) -> Error {
     ))
 }
 
-fn join_cwd(cwd: &Path, raw: &Path) -> PathBuf {
+/// Resolve a relative explicit path (`--dir`, `RBD_DIR`) against the working
+/// directory; an absolute path is kept as it is.
+pub(crate) fn join_cwd(cwd: &Path, raw: &Path) -> PathBuf {
     if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
     }
+}
+
+/// The D9 prose shared by the resolver's skip note and `init`'s refusal, so
+/// the two cannot drift: `~/.rbd` is never adopted from the home directory,
+/// and the remedy is `RBD_DIR` or `--dir`.
+pub(crate) fn home_store_hint() -> &'static str {
+    "~/.rbd is never adopted from the home directory; set RBD_DIR or pass --dir to name a store"
 }
 
 /// Check one `.rbd` candidate for a store or a pointer stub, recording a
@@ -836,4 +875,59 @@ fn finish(found: Found) -> Result<Outcome> {
         resolved_by: found.resolved_by,
         redirected_from: found.redirected_from,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{canonicalize, find_jj_workspace, is_git_dir_name, resolve_jj_primary};
+    use crate::error::Error;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let index = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("rbd-resolve-{tag}-{}-{index}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn an_empty_jj_repo_pointer_is_not_found_naming_the_pointer() {
+        let root = temp_dir("jj-empty-pointer");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".jj")).expect("create .jj");
+        std::fs::write(ws.join(".jj").join("repo"), "\n").expect("write an empty pointer");
+
+        let workspace = find_jj_workspace(&canonicalize(&ws)).expect("a jj workspace");
+        assert!(
+            workspace.is_secondary,
+            "a `.jj/repo` file makes the workspace secondary"
+        );
+        let err = resolve_jj_primary(&workspace).expect_err("an empty pointer cannot resolve");
+        match err {
+            Error::NotFound(message) => {
+                let pointer = canonicalize(&ws).join(".jj").join("repo");
+                assert!(
+                    message.contains(&pointer.display().to_string()),
+                    "the pointer path is named: {message}"
+                );
+                assert!(message.contains("jj git colocation enable"), "{message}");
+                assert!(message.contains("RBD_DIR"), "{message}");
+            }
+            other => panic!("expected Error::NotFound, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_git_directory_name_counts() {
+        assert!(is_git_dir_name(Path::new("/repo/.git")));
+        assert!(!is_git_dir_name(Path::new("/repo/.gitt")));
+        assert!(!is_git_dir_name(Path::new("/repo")));
+    }
 }

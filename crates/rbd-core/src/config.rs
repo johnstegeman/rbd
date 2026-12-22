@@ -33,8 +33,9 @@ pub struct Config {
 impl Config {
     /// Parse the strict flat YAML subset: one `key: value` per line, blank
     /// lines and lines whose first non-space character is `#` ignored, no
-    /// nesting, and one matching pair of surrounding single or double quotes
-    /// stripped from a value. `schema_version` and `prefix` are required;
+    /// nesting (an indented `key: value` line is rejected), and one matching
+    /// pair of surrounding single or double quotes stripped from a value.
+    /// `schema_version` and `prefix` are required;
     /// `remote` defaults to `""` and `branch` to [`DEFAULT_BRANCH`].
     pub fn parse(text: &str) -> Result<Config> {
         let mut schema_version: Option<u32> = None;
@@ -49,6 +50,11 @@ impl Config {
                 continue;
             }
             let line_number = index + 1;
+            if raw.starts_with(char::is_whitespace) {
+                return Err(Error::Validation(format!(
+                    "{CONFIG_FILE} line {line_number}: unexpected leading whitespace, this format has no nesting: {raw:?}"
+                )));
+            }
             let (key, value) = line.split_once(':').ok_or_else(|| {
                 Error::Validation(format!(
                     "{CONFIG_FILE} line {line_number}: expected `key: value`, got {raw:?}"
@@ -119,7 +125,8 @@ impl Config {
 
     /// Render the file: the four known keys in order, then the unknown keys
     /// in input order, with LF line endings. A value is double-quoted when it
-    /// is empty or contains `:` or `#`, with `\` and `"` escaped.
+    /// is empty, contains `:` or `#`, or would reparse as a quoted pair, with
+    /// `\` and `"` escaped.
     pub fn render(&self) -> String {
         let mut out = String::new();
         push_line(&mut out, "schema_version", &self.schema_version.to_string());
@@ -132,7 +139,8 @@ impl Config {
         out
     }
 
-    /// Write the rendered file to `<store>/config.yaml`.
+    /// Write the rendered file to `<store>/config.yaml`. The store directory
+    /// must already exist; this does not create it.
     pub fn write(&self, store: &Path) -> Result<()> {
         let path = store.join(CONFIG_FILE);
         std::fs::write(&path, self.render())
@@ -233,7 +241,7 @@ fn push_line(out: &mut String, key: &str, value: &str) {
 }
 
 fn quote_value(value: &str) -> String {
-    if value.is_empty() || value.contains(':') || value.contains('#') {
+    if value.is_empty() || value.contains(':') || value.contains('#') || is_quoted_pair(value) {
         let mut quoted = String::with_capacity(value.len() + 2);
         quoted.push('"');
         for c in value.chars() {
@@ -248,4 +256,13 @@ fn quote_value(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// True when `value` starts and ends with a matching single or double quote,
+/// so rendering it unquoted would make [`parse_value`] strip them.
+fn is_quoted_pair(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && bytes[0] == bytes[bytes.len() - 1]
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
 }

@@ -14,7 +14,7 @@ mod common;
 
 use common::*;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use rbd_core::{canonicalize, Config};
@@ -144,7 +144,7 @@ fn rerun_text(store: &Path, redirected_from: Option<&Path>, hint: bool) -> Strin
         line.push_str(&format!(" (redirected from {})", stub.display()));
     }
     if hint {
-        line.push_str("; use --dir <path> to create a separate store");
+        line.push_str("; use --dir to create a separate store elsewhere");
     }
     line.push('\n');
     line
@@ -1047,6 +1047,28 @@ fn t2_init_json_fields_and_prefix_source() {
 }
 
 #[test]
+fn a_first_run_with_an_explicit_prefix_reports_the_flag_source() {
+    let f = Fixture::new("flag-source").expect("fixture");
+    layout_a(&f).expect("layout");
+    // Longer than the eight-character derived default: stored verbatim.
+    let prefix = "abcdefghijklmnop";
+    let store = canonicalize(&f.path("A/.rbd"));
+    let run = run_in(&f, "A/sub", &["init", "--prefix", prefix, "--json"]);
+    let data = run.data();
+    assert_eq!(data["prefix"], prefix);
+    assert_eq!(data["prefix_source"], "flag");
+    assert_eq!(data["created"], true);
+    assert_eq!(data["branch"], "rbd-data");
+    assert_eq!(data["remote"], serde_json::Value::Null);
+    assert_eq!(
+        std::fs::read_to_string(store.join("config.yaml")).expect("read config.yaml"),
+        format!("schema_version: 1\nprefix: {prefix}\nremote: \"\"\nbranch: rbd-data\n"),
+        "the explicit prefix is stored verbatim and the other keys keep their defaults"
+    );
+    assert_eq!(run.stderr, "", "a clean first run prints no warning");
+}
+
+#[test]
 fn t4_invalid_prefixes_are_usage_and_create_nothing() {
     for (index, prefix) in ["a-b", "AB", "", "abc-", "has space"].iter().enumerate() {
         let f = Fixture::new(&format!("t4-{index}")).expect("fixture");
@@ -1084,6 +1106,11 @@ fn an_explicit_prefix_longer_than_eight_characters_is_accepted() {
     run.ok();
     assert_eq!(run.stdout, first_run_text(&store, prefix));
     assert_created_store(&f, "A/.rbd", prefix);
+    let config_text = std::fs::read_to_string(store.join("config.yaml")).expect("read config.yaml");
+    assert!(
+        config_text.contains(&format!("prefix: {prefix}\n")),
+        "an explicit prefix longer than 8 characters is stored verbatim: {config_text:?}"
+    );
 
     let data = run_in(&f, "A/sub", &["init", "--prefix", prefix, "--json"]).data();
     assert_eq!(data["prefix"], prefix);
@@ -1129,7 +1156,7 @@ fn staging_cleanup_removes_only_store_tmp_siblings() {
 }
 
 // ---------------------------------------------------------------------------
-// Remote handling (I9-I14, I17-I20, I32-I36, T3, T5, T6): every remote is a
+// Remote handling (I9-I14, I17-I20, I32-I35, T3, T5, T6): every remote is a
 // local bare repository inside the fixture; no network is touched.
 // ---------------------------------------------------------------------------
 
@@ -1335,6 +1362,14 @@ fn i12_mixed_prefixes_warn_with_counts_and_adopt_the_most_common() {
     assert!(stderr.contains("abc: 2"), "{stderr:?}");
     assert!(stderr.contains("xyz: 1"), "{stderr:?}");
     assert!(stderr.contains("adopting abc"), "{stderr:?}");
+    // The warned run still writes the ordinary config: schema_version 1, the
+    // adopted prefix, the remote name and the default branch; a local-only run
+    // keeps the `remote: ""` default.
+    assert_eq!(
+        std::fs::read_to_string(canonicalize(&f.path("A/.rbd")).join("config.yaml"))
+            .expect("read config.yaml"),
+        "schema_version: 1\nprefix: abc\nremote: origin\nbranch: rbd-data\n"
+    );
 
     // A one-each tie adopts the alphabetically first prefix.
     let g = Fixture::new("i12-tie").expect("fixture");
@@ -2000,6 +2035,24 @@ fn init_from_the_home_directory_refuses_to_create_home_rbd() {
     let run = run_in(&g, "h/sub/deep", &["init"]);
     run.ok();
     assert_created_store(&g, "h/.rbd", "h");
+
+    // When `$HOME/.rbd` already holds a store, the refusal says so instead of
+    // talking about creating one, still exit 2 and still naming the remedies.
+    let k = Fixture::new("init-home-existing").expect("fixture");
+    k.store("h/.rbd").expect("store at $HOME/.rbd");
+    let before = snapshot(&k, "h/.rbd");
+    let run = run_in(&k, "h", &["init"]);
+    run.failed(2);
+    let message = run.error_message();
+    assert!(message.contains("already holds a store"), "{message}");
+    assert!(message.contains("never adopted"), "{message}");
+    assert!(message.contains("RBD_DIR"), "{message}");
+    assert!(message.contains("--dir"), "{message}");
+    assert_eq!(
+        snapshot(&k, "h/.rbd"),
+        before,
+        "the refusal must not touch the existing store"
+    );
 }
 
 #[test]
@@ -2037,4 +2090,57 @@ fn init_ignores_a_global_remote_origin_url() {
     let data_json = rerun.data();
     assert_eq!(data_json["remote"], serde_json::Value::Null);
     assert_eq!(data_json["sync_available"], false);
+}
+
+// ---------------------------------------------------------------------------
+// Remote fixtures used only by these init tests.
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// Create a bare git repository at `rel` (a local remote inside the
+    /// fixture; nothing outside the fixture is touched).
+    pub fn bare_repo(&self, rel: &str) -> Result<PathBuf, String> {
+        let dir = self.path(rel);
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        self.git(&dir, &["init", "-q", "--bare"])?;
+        Ok(dir)
+    }
+
+    /// Create a bare remote at `rel` whose `rbd-data` branch holds the data
+    /// `.gitignore`, `.gitattributes` and `notes` (`Issue/<name>.md`, body),
+    /// pushed from a seed repository beside the fixture.
+    pub fn bare_remote_with_branch(
+        &self,
+        rel: &str,
+        notes: &[(&str, &str)],
+    ) -> Result<PathBuf, String> {
+        let seed = self.path(&format!("seed-{}", rel.replace(['/', '\\'], "-")));
+        let issue = seed.join("Issue");
+        std::fs::create_dir_all(&issue)
+            .map_err(|err| format!("cannot create {}: {err}", issue.display()))?;
+        std::fs::write(seed.join(".gitignore"), rbd_core::DATA_GITIGNORE)
+            .map_err(|err| format!("cannot write the seed .gitignore: {err}"))?;
+        std::fs::write(seed.join(".gitattributes"), rbd_core::DATA_GITATTRIBUTES)
+            .map_err(|err| format!("cannot write the seed .gitattributes: {err}"))?;
+        for (name, body) in notes {
+            std::fs::write(issue.join(name), body)
+                .map_err(|err| format!("cannot write the seed note {name}: {err}"))?;
+        }
+        self.git(&seed, &["init", "-q", "-b", rbd_core::DEFAULT_BRANCH])?;
+        self.git(&seed, &["add", "-A"])?;
+        self.git(&seed, &["commit", "-q", "-m", "seed the rbd-data branch"])?;
+        let bare = self.bare_repo(rel)?;
+        let bare_arg = bare
+            .to_str()
+            .ok_or_else(|| "the bare remote path is not UTF-8".to_string())?;
+        let refspec = format!("{0}:{0}", rbd_core::DEFAULT_BRANCH);
+        self.git(&seed, &["push", "-q", bare_arg, &refspec])?;
+        Ok(bare)
+    }
+}
+
+/// A minimal valid relate `Issue` note body: frontmatter plus a bare body.
+pub fn issue_note(name: &str, title: &str) -> String {
+    format!("---\ntype: Issue\nname: {name}\nstatus: open\ntitle: {title}\n---\n\n{title}\n")
 }

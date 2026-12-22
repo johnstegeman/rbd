@@ -445,6 +445,67 @@ const SCENARIOS: &[Scenario] = &[
         },
         stderr_contains: None,
     },
+    // Explicit misses, relative explicit paths and one text-form error.
+    Scenario {
+        id: "E16 (--dir miss)",
+        build: a_with_store,
+        cwds: &["A/sub"],
+        home: None,
+        env: &[],
+        args: &["--dir", "{T}/missing", "where", "--json"],
+        expect: Expect::Error {
+            exit: 3,
+            exact: Some("no store found at {T}/missing (set by --dir)"),
+            contains: &[],
+            code: Some("not_found"),
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "E17 (text error)",
+        build: a_with_store,
+        cwds: &["A/sub"],
+        home: None,
+        env: &[("RBD_DIR", "{T}/missing")],
+        args: WHERE_TEXT,
+        expect: Expect::Error {
+            exit: 3,
+            exact: Some("no store found at {T}/missing (set by RBD_DIR)"),
+            contains: &[],
+            code: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "E18 (relative RBD_DIR)",
+        build: a_with_store,
+        cwds: &["A"],
+        home: None,
+        env: &[("RBD_DIR", ".rbd")],
+        args: WHERE_JSON,
+        expect: Expect::Store {
+            store: "A/.rbd",
+            resolved_by: "explicit",
+            kind: "primary",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
+    Scenario {
+        id: "E19 (relative --dir)",
+        build: a_with_store,
+        cwds: &["A/sub"],
+        home: None,
+        env: &[],
+        args: &["--dir", "../.rbd", "where", "--json"],
+        expect: Expect::Store {
+            store: "A/.rbd",
+            resolved_by: "explicit",
+            kind: "primary",
+            redirected_from: None,
+        },
+        stderr_contains: None,
+    },
     // W: git worktrees and bare repositories.
     Scenario {
         id: "W1",
@@ -988,7 +1049,14 @@ const SCENARIOS: &[Scenario] = &[
         expect: Expect::Error {
             exit: 3,
             exact: None,
-            contains: &["jj git colocation enable", ".jj/repo", "pointer", "set RBD_DIR"],
+            contains: &[
+                "jj git colocation enable",
+                ".jj/repo",
+                "pointer",
+                "set RBD_DIR",
+                "{T}/J/ws/.jj/repo",
+                "{T}/J/missing/.jj/repo",
+            ],
             code: Some("not_found"),
         },
         stderr_contains: None,
@@ -1076,4 +1144,465 @@ fn fixtures_build_all_layouts() {
             _ => unreachable!(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario harness (scenario-only helpers and layouts): the fixtures that
+// both test binaries use live in `common`.
+// ---------------------------------------------------------------------------
+
+use rbd_core::canonicalize;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::process::Output;
+
+/// Prefix of a fixture build error that means "skip this scenario on this
+/// platform", never a real failure.
+const SKIP_PREFIX: &str = "skip: ";
+
+/// A fixture build error that skips a scenario instead of failing it.
+fn skip_reason(reason: &str) -> String {
+    format!("{SKIP_PREFIX}{reason}")
+}
+
+/// True when a symlink could not be created because the platform or file
+/// system does not support one.
+#[cfg(unix)]
+fn symlink_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+impl Fixture {
+    /// Create a directory symlink (a junction on Windows when symlinks are
+    /// unavailable). A platform that cannot create one yields a skip reason, so
+    /// the scenario is reported as skipped rather than silently passing; any
+    /// other error is a real failure.
+    pub fn symlink_dir(&self, target: &Path, link: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            match std::os::unix::fs::symlink(target, link) {
+                Ok(()) => Ok(()),
+                Err(err) if symlink_unsupported(&err) => Err(skip_reason(&format!(
+                    "this file system cannot create a symlink {} -> {}: {err}",
+                    link.display(),
+                    target.display()
+                ))),
+                Err(err) => Err(format!(
+                    "cannot create symlink {} -> {}: {err}",
+                    link.display(),
+                    target.display()
+                )),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let symlink_err = match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+            let link_arg = link.to_string_lossy().to_string();
+            let target_arg = target.to_string_lossy().to_string();
+            match std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_arg, &target_arg])
+                .output()
+            {
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) => Err(skip_reason(&format!(
+                    "cannot create a directory link {} -> {}: symlink failed ({symlink_err}); mklink /J exited with {}: {}",
+                    link.display(),
+                    target.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))),
+                Err(err) => Err(skip_reason(&format!(
+                    "cannot create a directory link {} -> {}: symlink failed ({symlink_err}); mklink /J failed: {err}",
+                    link.display(),
+                    target.display()
+                ))),
+            }
+        }
+    }
+}
+
+/// Layout **A2** (nested worktree): `T/A` with the linked worktree at
+/// `T/A/.worktrees/wt`.
+pub fn layout_a2(f: &Fixture) -> Result<(), String> {
+    let repo = f.git_repo("A")?;
+    f.worktree_add(&repo, &f.path("A/.worktrees/wt"))?;
+    Ok(())
+}
+
+/// Layout **N** (nested repo): layout A with a second repository at
+/// `T/A/vendor/inner`.
+pub fn layout_n(f: &Fixture) -> Result<(), String> {
+    layout_a(f)?;
+    f.git_repo("A/vendor/inner")?;
+    Ok(())
+}
+
+/// Layout **J2** (jj in the container layout): layout B where `main` and
+/// `feat` also hold `.jj/`; `main/.jj/repo` is a directory and
+/// `feat/.jj/repo` is a file naming `../../main/.jj/repo`. Both keep their
+/// `.git` file (`main` absolute, `feat` relative, as git writes them there).
+pub fn layout_j2(f: &Fixture) -> Result<(), String> {
+    layout_b(f)?;
+    f.mkdir("B/main/.jj/repo")?;
+    f.write("B/feat/.jj/repo", "../../main/.jj/repo\n")?;
+    f.write("B/feat/.git", "gitdir: ../.git/worktrees/feat\n")
+}
+
+pub enum Expect {
+    /// Run `where --json` and check the success envelope's fields.
+    Store {
+        store: &'static str,
+        resolved_by: &'static str,
+        kind: &'static str,
+        redirected_from: Option<&'static str>,
+    },
+    /// Run the text form of `where` and check every line.
+    Text {
+        store: &'static str,
+        resolved_by: &'static str,
+        kind: &'static str,
+        redirected_from: Option<&'static str>,
+    },
+    /// Run a failing command and check the exit code and message.
+    Error {
+        exit: u8,
+        /// Exact expected message (templated), when the whole text is pinned.
+        exact: Option<&'static str>,
+        /// Substrings the message must contain (templated).
+        contains: &'static [&'static str],
+        /// Expected `error.code` in the JSON failure envelope.
+        code: Option<&'static str>,
+    },
+}
+
+pub struct Scenario {
+    pub id: &'static str,
+    pub build: BuildFn,
+    pub cwds: &'static [&'static str],
+    pub home: Option<&'static str>,
+    pub env: &'static [(&'static str, &'static str)],
+    pub args: &'static [&'static str],
+    pub expect: Expect,
+    pub stderr_contains: Option<&'static str>,
+}
+
+enum Outcome {
+    Passed,
+    Skipped(String),
+}
+
+/// Run every scenario independently, collecting all failures, and report any
+/// skipped scenario by name.
+pub fn run_scenarios(scenarios: &[Scenario]) {
+    let mut failures: Vec<String> = Vec::new();
+    for scenario in scenarios {
+        match catch_unwind(AssertUnwindSafe(|| run_scenario(scenario))) {
+            Ok(Ok(Outcome::Passed)) => {}
+            Ok(Ok(Outcome::Skipped(reason))) => {
+                println!("SKIPPED scenario {}: {reason}", scenario.id);
+            }
+            Ok(Err(err)) => failures.push(format!("{}: {err}", scenario.id)),
+            Err(payload) => failures.push(format!(
+                "{}: panicked: {}",
+                scenario.id,
+                panic_message(&payload)
+            )),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} scenario(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message.to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
+    let fixture = Fixture::new(scenario.id)?;
+    if let Err(reason) = (scenario.build)(&fixture) {
+        // Only an explicit skip (a platform that cannot build the layout) is
+        // skipped; any other fixture failure fails the scenario.
+        return match reason.strip_prefix(SKIP_PREFIX) {
+            Some(reason) => Ok(Outcome::Skipped(reason.to_string())),
+            None => Err(format!("fixture build failed: {reason}")),
+        };
+    }
+    let home = match scenario.home {
+        Some(rel) => {
+            let dir = fixture.path(rel);
+            std::fs::create_dir_all(&dir)
+                .map_err(|err| format!("cannot create home {}: {err}", dir.display()))?;
+            canonicalize(&dir)
+        }
+        None => fixture.home.clone(),
+    };
+    for cwd_rel in scenario.cwds {
+        let raw_cwd = fixture.path(cwd_rel);
+        if !raw_cwd.is_dir() {
+            return Err(format!("cwd {cwd_rel:?} does not exist"));
+        }
+        let cwd = canonicalize(&raw_cwd);
+        let args: Vec<String> = scenario
+            .args
+            .iter()
+            .map(|arg| expand(arg, &fixture, &cwd, &home))
+            .collect();
+        let env: Vec<(String, String)> = scenario
+            .env
+            .iter()
+            .map(|(key, value)| (key.to_string(), expand(value, &fixture, &cwd, &home)))
+            .collect();
+        let output = fixture.rbd(&args, &raw_cwd, &home, &env)?;
+        check(scenario, &fixture, &cwd, &home, &output)?;
+    }
+    Ok(Outcome::Passed)
+}
+
+fn expand(text: &str, fixture: &Fixture, cwd: &Path, home: &Path) -> String {
+    text.replace("{T}", &fixture.root.display().to_string())
+        .replace("{cwd}", &cwd.display().to_string())
+        .replace("{home}", &home.display().to_string())
+}
+
+fn check(
+    scenario: &Scenario,
+    fixture: &Fixture,
+    cwd: &Path,
+    home: &Path,
+    output: &Output,
+) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit = output.status.code().unwrap_or(-1);
+
+    match &scenario.expect {
+        Expect::Store {
+            store,
+            resolved_by,
+            kind,
+            redirected_from,
+        } => {
+            if exit != 0 {
+                return Err(format!(
+                    "expected exit 0, got {exit}; stdout {stdout:?}; stderr {stderr:?}"
+                ));
+            }
+            check_stderr(scenario.stderr_contains, &stderr, fixture, cwd, home)?;
+            let value: serde_json::Value = serde_json::from_str(stdout.trim())
+                .map_err(|err| format!("stdout is not JSON ({err}): {stdout:?}"))?;
+            if value.get("ok") != Some(&serde_json::Value::Bool(true)) {
+                return Err(format!("expected a success envelope: {stdout:?}"));
+            }
+            let data = value
+                .get("data")
+                .ok_or_else(|| format!("envelope has no data: {stdout:?}"))?;
+            let expected_store = canonicalize(&fixture.path(store));
+            let expected_data = canonicalize(&expected_store.join("data"));
+            check_field("store", data, &expected_store.display().to_string())?;
+            check_field("data", data, &expected_data.display().to_string())?;
+            check_field("prefix", data, "rbd")?;
+            check_field("kind", data, kind)?;
+            check_field("resolved_by", data, resolved_by)?;
+            check_field("cwd", data, &cwd.display().to_string())?;
+            match redirected_from {
+                Some(rel) => {
+                    let expected = canonicalize(&fixture.path(rel));
+                    check_field("redirected_from", data, &expected.display().to_string())?;
+                }
+                None => {
+                    let value = data
+                        .get("redirected_from")
+                        .ok_or_else(|| format!("redirected_from is missing: {stdout:?}"))?;
+                    if !value.is_null() {
+                        return Err(format!(
+                            "expected redirected_from null, got {value}; stdout {stdout:?}"
+                        ));
+                    }
+                }
+            }
+            check_where_field_order(&stdout)?;
+            Ok(())
+        }
+        Expect::Text {
+            store,
+            resolved_by,
+            kind,
+            redirected_from,
+        } => {
+            if exit != 0 {
+                return Err(format!(
+                    "expected exit 0, got {exit}; stdout {stdout:?}; stderr {stderr:?}"
+                ));
+            }
+            check_stderr(scenario.stderr_contains, &stderr, fixture, cwd, home)?;
+            let expected_store = canonicalize(&fixture.path(store));
+            let expected_data = canonicalize(&expected_store.join("data"));
+            let mut lines = vec![
+                format!("store: {}", expected_store.display()),
+                format!("data: {}", expected_data.display()),
+                "prefix: rbd".to_string(),
+                format!("kind: {kind}"),
+                format!("resolved_by: {resolved_by}"),
+            ];
+            if let Some(rel) = redirected_from {
+                lines.push(format!(
+                    "redirected_from: {}",
+                    canonicalize(&fixture.path(rel)).display()
+                ));
+            }
+            lines.push(format!("cwd: {}", cwd.display()));
+            let expected = lines.join("\n");
+            if stdout.trim_end() != expected {
+                return Err(format!(
+                    "text output mismatch:\n--- expected ---\n{expected}\n--- got ---\n{}",
+                    stdout.trim_end()
+                ));
+            }
+            if redirected_from.is_none() && stdout.contains("redirected_from") {
+                return Err(format!(
+                    "text output must omit redirected_from when absent: {stdout:?}"
+                ));
+            }
+            Ok(())
+        }
+        Expect::Error {
+            exit: expected_exit,
+            exact,
+            contains,
+            code,
+        } => {
+            if exit != i32::from(*expected_exit) {
+                return Err(format!(
+                    "expected exit {expected_exit}, got {exit}; stdout {stdout:?}; stderr {stderr:?}"
+                ));
+            }
+            let is_json = scenario.args.contains(&"--json");
+            let message = if is_json {
+                check_stderr(scenario.stderr_contains, &stderr, fixture, cwd, home)?;
+                let value: serde_json::Value = serde_json::from_str(stdout.trim())
+                    .map_err(|err| format!("stdout is not JSON ({err}): {stdout:?}"))?;
+                if value.get("ok") != Some(&serde_json::Value::Bool(false)) {
+                    return Err(format!("expected a failure envelope: {stdout:?}"));
+                }
+                let error = value
+                    .get("error")
+                    .ok_or_else(|| format!("failure envelope has no error: {stdout:?}"))?;
+                if let Some(expected_code) = code {
+                    let actual = error.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    if actual != *expected_code {
+                        return Err(format!(
+                            "expected error code {expected_code:?}, got {actual:?}: {stdout:?}"
+                        ));
+                    }
+                }
+                error
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                if let Some(needle) = scenario.stderr_contains {
+                    let expected = expand(needle, fixture, cwd, home);
+                    if !stderr.contains(&expected) {
+                        return Err(format!("stderr missing {expected:?}; got {stderr:?}"));
+                    }
+                }
+                let trimmed = stderr.trim_end();
+                match trimmed.strip_prefix("error: ") {
+                    Some(message) => message.to_string(),
+                    None => return Err(format!("stderr is not an rbd error message: {stderr:?}")),
+                }
+            };
+            if let Some(exact) = exact {
+                let expected = expand(exact, fixture, cwd, home);
+                if message != expected {
+                    return Err(format!(
+                        "error message mismatch:\nexpected: {expected}\ngot:      {message}"
+                    ));
+                }
+            }
+            for needle in *contains {
+                let expected = expand(needle, fixture, cwd, home);
+                if !message.contains(&expected) {
+                    return Err(format!(
+                        "error message missing {expected:?}; got {message:?}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_stderr(
+    needle: Option<&str>,
+    stderr: &str,
+    fixture: &Fixture,
+    cwd: &Path,
+    home: &Path,
+) -> Result<(), String> {
+    if let Some(needle) = needle {
+        let expected = expand(needle, fixture, cwd, home);
+        if !stderr.contains(&expected) {
+            return Err(format!("stderr missing {expected:?}; got {stderr:?}"));
+        }
+    } else if !stderr.trim().is_empty() {
+        return Err(format!("unexpected stderr: {stderr:?}"));
+    }
+    Ok(())
+}
+
+fn check_field(key: &str, data: &serde_json::Value, expected: &str) -> Result<(), String> {
+    match data.get(key).and_then(|v| v.as_str()) {
+        Some(actual) if actual == expected => Ok(()),
+        other => Err(format!(
+            "field {key}: expected {expected:?}, got {other:?} (data {data})"
+        )),
+    }
+}
+
+/// Fields serialize in the documented order (section 4): store, data, prefix,
+/// kind, resolved_by, redirected_from, cwd.
+fn check_where_field_order(stdout: &str) -> Result<(), String> {
+    let start = stdout
+        .find("\"data\":{")
+        .map(|index| index + "\"data\":{".len())
+        .ok_or_else(|| format!("missing the data object in {stdout}"))?;
+    let inner = &stdout[start..];
+    let keys = [
+        "\"store\":",
+        "\"data\":",
+        "\"prefix\":",
+        "\"kind\":",
+        "\"resolved_by\":",
+        "\"redirected_from\":",
+        "\"cwd\":",
+    ];
+    let mut last = 0usize;
+    for key in keys {
+        let index = inner
+            .find(key)
+            .ok_or_else(|| format!("missing {key} in {stdout}"))?;
+        if index < last {
+            return Err(format!("field {key} is out of order in {stdout}"));
+        }
+        last = index;
+    }
+    Ok(())
 }
