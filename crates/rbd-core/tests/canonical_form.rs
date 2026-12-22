@@ -5,6 +5,10 @@
 //! compares its exact bytes against `tests/golden/issue-note.md`, so a
 //! rendering change is a single reviewable diff.
 //!
+//! It also pins the graph side of the `type` property: relate writes it to
+//! frontmatter as `type_property` (the `type:` key names the label) and reads
+//! it back as `i.type`. The merge driver depends on that round trip.
+//!
 //! Regenerate the golden file after a deliberate relate upgrade (review the
 //! diff before committing it):
 //!
@@ -140,6 +144,23 @@ fn issue_note_bytes_match_the_golden_file() {
     let actual_text = String::from_utf8(actual.clone()).expect("note is UTF-8");
     let golden = golden_path();
 
+    // The graph contract behind the note: relate renders the Issue's `type`
+    // property in frontmatter as `type_property` (the `type:` key names the
+    // label) and reads it back as the node's `type` property. The merge
+    // driver depends on that round trip.
+    let store = open_store(&dir, OpenMode::ReadOnly).expect("reopen the store read-only");
+    let mut conn = store.connect().expect("connect");
+    let rows = conn
+        .query("MATCH (i:Issue {name: 'rbd-g0ld'}) RETURN i.type")
+        .expect("read the golden issue's type property");
+    assert_eq!(rows.rows.len(), 1, "the golden issue exists after reopen");
+    match &rows.rows[0][0] {
+        Value::String(kind) => assert_eq!(kind.as_ref(), "task"),
+        other => panic!("expected a string for i.type, got {other:?}"),
+    }
+    drop(conn);
+    store.close().expect("close the read-only store");
+
     if std::env::var_os("RBD_BLESS_GOLDEN").is_some() {
         std::fs::create_dir_all(golden.parent().expect("golden dir")).expect("create golden dir");
         std::fs::write(&golden, &actual).expect("write golden file");
@@ -155,7 +176,6 @@ fn issue_note_bytes_match_the_golden_file() {
         )
     });
     let expected_text = String::from_utf8(expected.clone()).expect("golden is UTF-8");
-    let _ = std::fs::remove_dir_all(&dir);
 
     if actual != expected {
         panic!(
@@ -173,4 +193,5 @@ fn issue_note_bytes_match_the_golden_file() {
         !actual.contains(&b'\r'),
         "the canonical note has LF line endings only"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,7 @@
 //! ADR 0001: `relate = { version = "1.7.0", default-features = false }` keeps
 //! parquet, arrow and `zstd-sys` (the dependency tree's only C code) out.
 //!
-//! The check runs `cargo tree --workspace --offline --locked` in the workspace
+//! The check runs `cargo tree --workspace --target all --offline --locked` in the workspace
 //! root and fails if any package named `parquet` or `zstd-sys` appears.
 
 use std::path::Path;
@@ -25,6 +25,8 @@ fn workspace_tree_has_no_c_dependency() {
         .args([
             "tree",
             "--workspace",
+            "--target",
+            "all",
             "--offline",
             "--locked",
             "--prefix",
