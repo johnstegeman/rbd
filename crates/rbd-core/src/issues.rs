@@ -562,7 +562,7 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
     })
 }
 
-fn read_edges(conn: &mut Connection, id: &str) -> Result<Edges> {
+pub(crate) fn read_edges(conn: &mut Connection, id: &str) -> Result<Edges> {
     let mut edges = Edges::default();
     let outgoing = run(
         conn,

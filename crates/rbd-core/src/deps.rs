@@ -11,6 +11,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use relate::Connection;
+use serde::Serialize;
+
+use crate::error::{Error, Result};
+use crate::ids::{hash_part, id_shape_reason};
+use crate::issues::{opt_str, params, read_edges, run, text, Edges, IdMode};
+
 /// Sorted adjacency lists: node to its directly following nodes.
 type Adjacency<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 
@@ -124,6 +131,343 @@ pub fn dependency_cycle_message(cycle: &[String]) -> String {
         ids.push(first.as_str());
     }
     format!("dependency cycle: {}", ids.join(" -> "))
+}
+
+// --- the dep commands --------------------------------------------------------
+
+/// Every edge type `dep add` and `dep rm` accept, as spelled on the command
+/// line.
+pub const DEP_TYPES: &[&str] = &[
+    "blocks",
+    "waits_for",
+    "parent_of",
+    "related",
+    "discovered_from",
+];
+
+/// The JSON data of `dep add` and `dep rm`: the resolved endpoints, the edge
+/// type, and whether anything changed (`false` only when an existing edge was
+/// re-added).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DepEdge {
+    pub from: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub to: String,
+    pub changed: bool,
+}
+
+/// Add an edge from `from` to `to`, inside the caller's write transaction.
+///
+/// The checks run in this order: the type is one of [`DEP_TYPES`] (exit 2);
+/// both endpoints resolve (exit 3, or exit 6 for a Wisp); a self edge on
+/// `related`/`discovered_from` is exit 6; an existing identical edge is a
+/// no-op success with nothing written; for `parent_of` the dotted-id rule and
+/// the single-parent rule are exit 6; a precedence cycle is exit 6. Closed
+/// issues are allowed: this is not a field update. A real write moves
+/// `updated_at` on `from` only.
+pub fn dep_add(
+    conn: &mut Connection,
+    from: &str,
+    type_: &str,
+    to: &str,
+    actor: &str,
+    now: &str,
+) -> Result<DepEdge> {
+    check_dep_type(type_)?;
+    let from = resolve_endpoint(conn, from, IdMode::Write)?;
+    let to = resolve_endpoint(conn, to, IdMode::Write)?;
+    if from == to && matches!(type_, "related" | "discovered_from") {
+        return Err(Error::Validation(format!(
+            "cannot link {to} to itself with {type_}"
+        )));
+    }
+    let label = edge_label(type_);
+    if edge_exists(conn, label, &from, &to)? {
+        return Ok(DepEdge {
+            from,
+            type_: type_.to_string(),
+            to,
+            changed: false,
+        });
+    }
+    if type_ == "parent_of" {
+        // A dotted id names its parent: the prefix before the last `.`.
+        if let Some((expected, _)) = to.rsplit_once('.') {
+            if from != expected {
+                return Err(Error::Validation(format!(
+                    "issue {to} has a dotted id; its parent must be {expected}"
+                )));
+            }
+        }
+        if let Some(existing) = existing_parent(conn, &to)? {
+            return Err(Error::Validation(format!(
+                "{to} already has parent {existing}"
+            )));
+        }
+    }
+    if let Some(new_edge) = precedence_edge(type_, &from, &to) {
+        if let Some(cycle) = find_cycle(&precedence_edges(conn)?, &new_edge) {
+            return Err(Error::Validation(dependency_cycle_message(&cycle)));
+        }
+    }
+    run(
+        conn,
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $now, created_by: $actor}}]->(b)"
+        ),
+        params(&[
+            ("from", text(&from)),
+            ("to", text(&to)),
+            ("now", text(now)),
+            ("actor", text(actor)),
+        ]),
+    )?;
+    touch(conn, &from, now)?;
+    Ok(DepEdge {
+        from,
+        type_: type_.to_string(),
+        to,
+        changed: true,
+    })
+}
+
+/// Remove the stored edge from `from` to `to`, inside the caller's write
+/// transaction. A missing edge is exit 3; removing a `parent_of` edge from a
+/// dotted-id child is exit 6 (the id would no longer match its parent). Closed
+/// issues are allowed, and a real removal moves `updated_at` on `from` only.
+pub fn dep_remove(
+    conn: &mut Connection,
+    from: &str,
+    type_: &str,
+    to: &str,
+    now: &str,
+) -> Result<DepEdge> {
+    check_dep_type(type_)?;
+    let from = resolve_endpoint(conn, from, IdMode::Write)?;
+    let to = resolve_endpoint(conn, to, IdMode::Write)?;
+    if type_ == "parent_of" && to.contains('.') {
+        return Err(Error::Validation(format!(
+            "issue {to} has a dotted id; its parent edge cannot be removed"
+        )));
+    }
+    let label = edge_label(type_);
+    if !edge_exists(conn, label, &from, &to)? {
+        return Err(Error::NotFound(format!(
+            "edge {from} {type_} {to} not found"
+        )));
+    }
+    run(
+        conn,
+        &format!("MATCH (a:Issue {{name: $from}})-[r:{label}]->(b:Issue {{name: $to}}) DELETE r"),
+        params(&[("from", text(&from)), ("to", text(&to))]),
+    )?;
+    touch(conn, &from, now)?;
+    Ok(DepEdge {
+        from,
+        type_: type_.to_string(),
+        to,
+        changed: true,
+    })
+}
+
+/// The `edges` object of one issue, the same shape `show` carries. A Wisp id
+/// is exit 6, like the other dependency commands.
+pub fn dep_list(conn: &mut Connection, id: &str) -> Result<Edges> {
+    let id = resolve_endpoint(conn, id, IdMode::Read)?;
+    read_edges(conn, &id)
+}
+
+/// The scheduling edges of the durable graph in precedence order: `blocks` and
+/// `parent_of` as stored, `waits_for` reversed so the awaited issue precedes
+/// the waiter. Edges touching a Wisp are excluded by the label match.
+pub fn precedence_edges(conn: &mut Connection) -> Result<Vec<(String, String)>> {
+    let mut edges = Vec::new();
+    for pair in query_pairs(
+        conn,
+        "MATCH (a:Issue)-[:BLOCKS]->(b:Issue) RETURN a.name, b.name",
+    )? {
+        edges.push(pair);
+    }
+    for (waiter, awaited) in query_pairs(
+        conn,
+        "MATCH (a:Issue)-[:WAITS_FOR]->(b:Issue) RETURN a.name, b.name",
+    )? {
+        edges.push((awaited, waiter));
+    }
+    for pair in query_pairs(
+        conn,
+        "MATCH (a:Issue)-[:PARENT_OF]->(b:Issue) RETURN a.name, b.name",
+    )? {
+        edges.push(pair);
+    }
+    Ok(edges)
+}
+
+/// Every stored `PARENT_OF` edge as `(parent, child)`, for [`find_two_parents`].
+pub fn parent_edges(conn: &mut Connection) -> Result<Vec<(String, String)>> {
+    query_pairs(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) RETURN p.name, c.name",
+    )
+}
+
+/// Resolve one endpoint of a dependency command against label `Issue` and
+/// label `Wisp`. A Wisp is exit 6 with the resolved Wisp id; a node that is
+/// neither (a Gate, an unknown id) is exit 3. The matching rules are those of
+/// [`crate::issues::resolve_issue_id`], applied over both labels.
+pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode) -> Result<String> {
+    let needle = input.to_ascii_lowercase();
+    if let Some(why) = id_shape_reason(&needle) {
+        return Err(Error::Validation(format!("invalid id {input:?}: {why}")));
+    }
+    let mut endpoints: Vec<(String, bool)> = Vec::new();
+    for (cypher, is_wisp) in [
+        ("MATCH (i:Issue) RETURN i.name", false),
+        ("MATCH (w:Wisp) RETURN w.name", true),
+    ] {
+        let rows = run(conn, cypher, BTreeMap::new())?;
+        for row in &rows.rows {
+            if let Some(id) = row.first().and_then(opt_str) {
+                endpoints.push((id, is_wisp));
+            }
+        }
+    }
+    endpoints.sort();
+
+    if let Some(endpoint) = endpoints.iter().find(|(id, _)| *id == needle) {
+        return endpoint_result(endpoint);
+    }
+    if needle.contains('-') {
+        // A full-id-shaped argument matches exactly or not at all.
+        return Err(Error::NotFound(format!("issue {input} not found")));
+    }
+    // A bare hash: an exact hash match wins over any abbreviation.
+    let exact: Vec<&(String, bool)> = endpoints
+        .iter()
+        .filter(|(id, _)| hash_part(id) == needle.as_str())
+        .collect();
+    match exact.len() {
+        1 => return endpoint_result(exact[0]),
+        0 => {}
+        _ => return Err(ambiguous_endpoint(input, &exact)),
+    }
+    let abbreviations: Vec<&(String, bool)> = endpoints
+        .iter()
+        .filter(|(id, _)| hash_part(id).starts_with(needle.as_str()))
+        .collect();
+    if abbreviations.is_empty() {
+        return Err(Error::NotFound(format!("issue {input} not found")));
+    }
+    match mode {
+        IdMode::Read => match abbreviations.len() {
+            1 => endpoint_result(abbreviations[0]),
+            _ => Err(ambiguous_endpoint(input, &abbreviations)),
+        },
+        IdMode::Write => Err(Error::NotFound(format!(
+            "no issue has id {input}; write commands need the full id ({})",
+            abbreviations
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+fn endpoint_result(endpoint: &(String, bool)) -> Result<String> {
+    if endpoint.1 {
+        Err(wisp_endpoint_error(&endpoint.0))
+    } else {
+        Ok(endpoint.0.clone())
+    }
+}
+
+fn ambiguous_endpoint(input: &str, candidates: &[&(String, bool)]) -> Error {
+    let ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
+    Error::Validation(format!(
+        "id {input:?} is ambiguous; it matches {}",
+        ids.join(", ")
+    ))
+}
+
+fn wisp_endpoint_error(id: &str) -> Error {
+    Error::Validation(format!(
+        "{id} is a wisp; dependency commands apply to issues only"
+    ))
+}
+
+fn check_dep_type(type_: &str) -> Result<()> {
+    if DEP_TYPES.contains(&type_) {
+        Ok(())
+    } else {
+        Err(Error::Usage(format!(
+            "unknown edge type {type_:?}; expected one of {}",
+            DEP_TYPES.join(", ")
+        )))
+    }
+}
+
+fn edge_label(type_: &str) -> &'static str {
+    match type_ {
+        "blocks" => "BLOCKS",
+        "waits_for" => "WAITS_FOR",
+        "parent_of" => "PARENT_OF",
+        "related" => "RELATED",
+        "discovered_from" => "DISCOVERED_FROM",
+        other => unreachable!("{other} was checked against DEP_TYPES"),
+    }
+}
+
+fn edge_exists(conn: &mut Connection, label: &str, from: &str, to: &str) -> Result<bool> {
+    let rows = run(
+        conn,
+        &format!(
+            "MATCH (a:Issue {{name: $from}})-[:{label}]->(b:Issue {{name: $to}}) RETURN a.name"
+        ),
+        params(&[("from", text(from)), ("to", text(to))]),
+    )?;
+    Ok(!rows.rows.is_empty())
+}
+
+/// The lowest parent id `to` already has, or `None` when it has no parent.
+fn existing_parent(conn: &mut Connection, to: &str) -> Result<Option<String>> {
+    let rows = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue {name: $to}) RETURN p.name",
+        params(&[("to", text(to))]),
+    )?;
+    let mut parents: Vec<String> = rows
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(opt_str))
+        .collect();
+    parents.sort();
+    Ok(parents.into_iter().next())
+}
+
+/// Set `updated_at` on the issue the note belongs to.
+fn touch(conn: &mut Connection, id: &str, now: &str) -> Result<()> {
+    run(
+        conn,
+        "MATCH (i:Issue {name: $id}) SET i.updated_at = $now",
+        params(&[("id", text(id)), ("now", text(now))]),
+    )?;
+    Ok(())
+}
+
+fn query_pairs(conn: &mut Connection, cypher: &str) -> Result<Vec<(String, String)>> {
+    let rows = run(conn, cypher, BTreeMap::new())?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let a = row.first().and_then(opt_str)?;
+            let b = row.get(1).and_then(opt_str)?;
+            Some((a, b))
+        })
+        .collect())
 }
 
 /// Build the sorted adjacency lists of `edges`.
