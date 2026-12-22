@@ -15,8 +15,8 @@ use relate::Connection;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::ids::{hash_part, id_shape_reason};
-use crate::issues::{opt_str, params, read_edges, run, text, Edges, IdMode};
+use crate::ids::id_shape_reason;
+use crate::issues::{opt_str, params, read_edges, resolve_id_in, run, text, Edges, IdMode};
 
 /// Sorted adjacency lists: node to its directly following nodes.
 type Adjacency<'a> = BTreeMap<&'a str, Vec<&'a str>>;
@@ -193,6 +193,9 @@ pub fn dep_add(
     }
     if type_ == "parent_of" {
         // A dotted id names its parent: the prefix before the last `.`.
+        // This runs before the existing-parent check because a dotted child's
+        // parent is fixed by its id: a wrong parent is reported as a dotted-id
+        // error even when the child already has its correct parent.
         if let Some((expected, _)) = to.rsplit_once('.') {
             if from != expected {
                 return Err(Error::Validation(format!(
@@ -322,7 +325,8 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
     if let Some(why) = id_shape_reason(&needle) {
         return Err(Error::Validation(format!("invalid id {input:?}: {why}")));
     }
-    let mut endpoints: Vec<(String, bool)> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut wisps: BTreeSet<String> = BTreeSet::new();
     for (cypher, is_wisp) in [
         ("MATCH (i:Issue) RETURN i.name", false),
         ("MATCH (w:Wisp) RETURN w.name", true),
@@ -330,66 +334,20 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
         let rows = run(conn, cypher, BTreeMap::new())?;
         for row in &rows.rows {
             if let Some(id) = row.first().and_then(opt_str) {
-                endpoints.push((id, is_wisp));
+                if is_wisp {
+                    wisps.insert(id.clone());
+                }
+                ids.push(id);
             }
         }
     }
-    endpoints.sort();
-
-    if let Some(endpoint) = endpoints.iter().find(|(id, _)| *id == needle) {
-        return endpoint_result(endpoint);
+    ids.sort();
+    ids.dedup();
+    let id = resolve_id_in(&ids, input, &needle, mode)?;
+    if wisps.contains(&id) {
+        return Err(wisp_endpoint_error(&id));
     }
-    if needle.contains('-') {
-        // A full-id-shaped argument matches exactly or not at all.
-        return Err(Error::NotFound(format!("issue {input} not found")));
-    }
-    // A bare hash: an exact hash match wins over any abbreviation.
-    let exact: Vec<&(String, bool)> = endpoints
-        .iter()
-        .filter(|(id, _)| hash_part(id) == needle.as_str())
-        .collect();
-    match exact.len() {
-        1 => return endpoint_result(exact[0]),
-        0 => {}
-        _ => return Err(ambiguous_endpoint(input, &exact)),
-    }
-    let abbreviations: Vec<&(String, bool)> = endpoints
-        .iter()
-        .filter(|(id, _)| hash_part(id).starts_with(needle.as_str()))
-        .collect();
-    if abbreviations.is_empty() {
-        return Err(Error::NotFound(format!("issue {input} not found")));
-    }
-    match mode {
-        IdMode::Read => match abbreviations.len() {
-            1 => endpoint_result(abbreviations[0]),
-            _ => Err(ambiguous_endpoint(input, &abbreviations)),
-        },
-        IdMode::Write => Err(Error::NotFound(format!(
-            "no issue has id {input}; write commands need the full id ({})",
-            abbreviations
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
-    }
-}
-
-fn endpoint_result(endpoint: &(String, bool)) -> Result<String> {
-    if endpoint.1 {
-        Err(wisp_endpoint_error(&endpoint.0))
-    } else {
-        Ok(endpoint.0.clone())
-    }
-}
-
-fn ambiguous_endpoint(input: &str, candidates: &[&(String, bool)]) -> Error {
-    let ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
-    Error::Validation(format!(
-        "id {input:?} is ambiguous; it matches {}",
-        ids.join(", ")
-    ))
+    Ok(id)
 }
 
 fn wisp_endpoint_error(id: &str) -> Error {

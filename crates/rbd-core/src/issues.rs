@@ -329,7 +329,12 @@ pub fn resolve_issue_id(conn: &mut Connection, input: &str, mode: IdMode) -> Res
     resolve_id_in(&ids, input, &needle, mode)
 }
 
-fn resolve_id_in(ids: &[String], input: &str, needle: &str, mode: IdMode) -> Result<String> {
+pub(crate) fn resolve_id_in(
+    ids: &[String],
+    input: &str,
+    needle: &str,
+    mode: IdMode,
+) -> Result<String> {
     if ids.iter().any(|id| id == needle) {
         return Ok(needle.to_string());
     }

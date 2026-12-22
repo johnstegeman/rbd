@@ -144,6 +144,11 @@ fn dep_add_and_dep_rm_work_on_closed_issues() {
     );
     let shown_a = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
     assert_eq!(shown_a.updated_at, NOW3);
+    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b)).expect("show b");
+    assert_eq!(
+        shown_b.updated_at, NOW,
+        "the closed target is still untouched after the removal"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -455,5 +460,40 @@ fn an_unknown_type_is_a_usage_error() {
             .expect_err("an unknown edge type is a usage error on rm too");
         assert_eq!(err.exit_code(), 2, "{type_}: {err:?}");
     }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_hash_prefix_abbreviation_is_ambiguous_for_reads_and_refused_for_writes() {
+    let mut graph = empty_graph();
+    graph.issues.push(pair("ab", "open"));
+    graph.issues.push(pair("ac", "open"));
+    let data = graph_data("dep-abbreviation", &graph);
+
+    for err in [
+        with_store_write(&data, |conn| {
+            dep_add(conn, "a", "blocks", "zz", "tester", NOW)
+        })
+        .expect_err("a write abbreviation is refused"),
+        with_store_write(&data, |conn| dep_remove(conn, "a", "blocks", "zz", NOW))
+            .expect_err("a write abbreviation is refused on rm too"),
+    ] {
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        assert_eq!(
+            err.message(),
+            "no issue has id a; write commands need the full id (ab, ac)"
+        );
+    }
+
+    let ambiguous = with_store_read(&data, |conn| dep_list(conn, "a"))
+        .expect_err("a read abbreviation shared by two issues is ambiguous");
+    assert_eq!(ambiguous.exit_code(), 6, "{ambiguous:?}");
+    assert_eq!(
+        ambiguous.message(),
+        "id \"a\" is ambiguous; it matches ab, ac"
+    );
+
+    let listed = with_store_read(&data, |conn| dep_list(conn, "ab")).expect("dep list ab");
+    assert!(listed.blocks.outbound.is_empty());
     let _ = std::fs::remove_dir_all(&data);
 }
