@@ -1,13 +1,14 @@
-//! Store resolution foundations (D1, D3, D4): the git probe behind a trait,
-//! the canonical path helpers and the public resolve types. The resolver
-//! algorithm and its `resolve_store` / `resolve_with` entry points arrive in
-//! the next step.
+//! Store resolution (D1-D10): the git probe behind a trait, the canonical path
+//! helpers, the public resolve types and the resolver algorithm
+//! (`docs/design/store-resolution-tests.md`, section 3).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::config::{is_store, Config};
+use crate::error::{Error, Result};
 use crate::git::git_stdout_allow_failure;
 
 /// What `git rev-parse` reports for a directory, all paths canonical and
@@ -262,4 +263,408 @@ impl WhereOutput {
             cwd,
         }
     }
+}
+
+/// How a candidate `.rbd` path (or an explicit `--dir`/`RBD_DIR` directory)
+/// classifies (section 2): a store, a pointer stub, broken, or absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RbdDir {
+    /// A directory holding `config.yaml`.
+    Store,
+    /// A directory without `config.yaml` but with a usable `redirect` file;
+    /// the target is the resolved redirect path.
+    Stub(PathBuf),
+    /// The path exists but is neither a store nor a usable stub.
+    Broken,
+    /// The path does not exist.
+    Absent,
+}
+
+/// Classify `dir` (section 2).
+pub(crate) fn classify_rbd(dir: &Path) -> RbdDir {
+    if is_store(dir) {
+        return RbdDir::Store;
+    }
+    if dir.is_dir() {
+        if let Some(target) = redirect_target(dir) {
+            return RbdDir::Stub(target);
+        }
+    }
+    if dir.exists() {
+        RbdDir::Broken
+    } else {
+        RbdDir::Absent
+    }
+}
+
+/// Read the one path in `dir/redirect` (D10): blank lines and lines whose
+/// first non-space character is `#` are ignored; the first other line is the
+/// path, resolved from the parent of `dir` (the project root).
+pub(crate) fn redirect_target(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join("redirect")).ok()?;
+    let raw = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    let base = dir.parent().unwrap_or(dir);
+    let path = Path::new(raw);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    Some(canonicalize(&joined))
+}
+
+/// Follow a redirect from `stub` to `target` (D10): the target must be a
+/// store. A redirect inside the target is ignored with a warning on stderr
+/// (chains are not allowed).
+pub(crate) fn follow_redirect(target: &Path, stub: &Path) -> Result<PathBuf> {
+    let target = canonicalize(target);
+    if !target.exists() {
+        return Err(Error::NotFound(format!(
+            "redirect target does not exist: {} (redirect from {})",
+            target.display(),
+            stub.display()
+        )));
+    }
+    if !is_store(&target) {
+        return Err(Error::NotFound(format!(
+            "redirect target is not a store: {} (redirect from {})",
+            target.display(),
+            stub.display()
+        )));
+    }
+    if target.join("redirect").is_file() {
+        eprintln!(
+            "warning: ignoring redirect in {} (redirect chains are not allowed)",
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+/// The shared store location from a git answer (step 3): `<parent>/.rbd` when
+/// the common directory is named `.git`, otherwise `<common>/.rbd` (a true
+/// bare repository).
+pub(crate) fn shared_store_from_git(info: &GitInfo) -> PathBuf {
+    let common = &info.common_dir;
+    if common.file_name() == Some(OsStr::new(".git")) {
+        common.parent().unwrap_or(common).join(".rbd")
+    } else {
+        common.join(".rbd")
+    }
+}
+
+/// The account home directory: `HOME`, else `USERPROFILE` on Windows,
+/// canonicalized.
+pub(crate) fn account_home_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    #[cfg(windows)]
+    let raw = raw.or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()));
+    let raw = raw?;
+    Some(canonicalize(Path::new(&raw)))
+}
+
+/// Resolve the store for the current process: canonicalise the working
+/// directory, use the real git probe and the account home directory, and load
+/// the prefix from `config.yaml` (so an invalid or newer config is a
+/// validation error).
+pub fn resolve_store(request: &ResolveRequest) -> Result<WhereOutput> {
+    let cwd = canonicalize(&request.cwd);
+    let request = ResolveRequest {
+        cwd: cwd.clone(),
+        dir_flag: request.dir_flag.clone(),
+        env_dir: request.env_dir.clone(),
+    };
+    let home = account_home_dir();
+    let resolved = resolve_with(&request, &GitCliProbe, home.as_deref())?;
+    Ok(WhereOutput::new(resolved, cwd))
+}
+
+/// Resolve the store against an injected git probe and home directory (the
+/// test seam). Implements steps 1-4, 6 and 7 of the algorithm; jj pointer
+/// resolution (step 5) is a later step.
+pub fn resolve_with(
+    request: &ResolveRequest,
+    probe: &dyn GitProbe,
+    home: Option<&Path>,
+) -> Result<Resolved> {
+    let cwd = canonicalize(&request.cwd);
+    let home = home.map(canonicalize);
+    let context = Context::new(&cwd, probe);
+    let kind = context.kind;
+
+    // Step 1: explicit (D7). Authoritative; no walk or fallback.
+    if let Some((raw, source)) = request
+        .dir_flag
+        .as_deref()
+        .map(|path| (path, "--dir"))
+        .or_else(|| request.env_dir.as_deref().map(|path| (path, "RBD_DIR")))
+    {
+        let named = canonicalize(&join_cwd(&cwd, raw));
+        match classify_rbd(&named) {
+            RbdDir::Store => {
+                return finish(Found {
+                    store: named,
+                    kind,
+                    resolved_by: ResolvedBy::Explicit,
+                    redirected_from: None,
+                });
+            }
+            RbdDir::Stub(target) => {
+                let store = follow_redirect(&target, &named)?;
+                return finish(Found {
+                    store,
+                    kind,
+                    resolved_by: ResolvedBy::Explicit,
+                    redirected_from: Some(named),
+                });
+            }
+            RbdDir::Broken | RbdDir::Absent => {}
+        }
+        let mut message = format!("no store found at {} (set by {source})", named.display());
+        let dot_rbd = named.join(".rbd");
+        if matches!(classify_rbd(&dot_rbd), RbdDir::Store | RbdDir::Stub(_)) {
+            message.push_str(&format!("; did you mean {}?", dot_rbd.display()));
+        }
+        return Err(Error::NotFound(message));
+    }
+
+    let mut skipped: Vec<PathBuf> = Vec::new();
+    let allow_home_store = match (&context.boundary, home.as_deref()) {
+        (Some(boundary), Some(home)) => path_eq(boundary, home),
+        _ => false,
+    };
+    let is_home_rbd = |candidate: &Path| -> bool {
+        home.as_deref()
+            .is_some_and(|home| path_eq(candidate, &home.join(".rbd")))
+    };
+    let mut home_skipped = false;
+
+    // Step 2, first part (D5): cwd or any ancestor named `.rbd` that is a
+    // store, regardless of the boundary. D9 still applies to `~/.rbd`.
+    let mut dir = Some(cwd.as_path());
+    while let Some(d) = dir {
+        if d.file_name() == Some(OsStr::new(".rbd")) && is_store(d) {
+            if !is_home_rbd(d) || allow_home_store {
+                return finish(Found {
+                    store: canonicalize(d),
+                    kind,
+                    resolved_by: ResolvedBy::WalkUp,
+                    redirected_from: None,
+                });
+            }
+            home_skipped = true;
+        }
+        dir = d.parent();
+    }
+
+    // Step 2, second part: walk from cwd to the boundary inclusive, stopping
+    // early where D9 says.
+    let mut dir = Some(cwd.as_path());
+    while let Some(d) = dir {
+        let at_blocked_home = home
+            .as_deref()
+            .is_some_and(|home| !allow_home_store && path_eq(d, home));
+        if at_blocked_home {
+            let candidate = d.join(".rbd");
+            match classify_rbd(&candidate) {
+                RbdDir::Store | RbdDir::Stub(_) => home_skipped = true,
+                RbdDir::Broken => {
+                    let path = canonicalize(&candidate);
+                    if !skipped.contains(&path) {
+                        skipped.push(path);
+                    }
+                }
+                RbdDir::Absent => {}
+            }
+            // Nothing above the home directory is adopted.
+            break;
+        }
+        let candidate = d.join(".rbd");
+        if let Some(found) = check_candidate(&candidate, kind, ResolvedBy::WalkUp, &mut skipped)? {
+            return finish(found);
+        }
+        if let Some(boundary) = context.boundary.as_deref() {
+            if path_eq(d, boundary) {
+                break;
+            }
+        }
+        dir = d.parent();
+    }
+
+    // Step 3: the git common directory.
+    if let Some(info) = &context.git {
+        let shared = shared_store_from_git(info);
+        if let Some(found) = check_candidate(&shared, kind, ResolvedBy::GitCommonDir, &mut skipped)?
+        {
+            return finish(found);
+        }
+    }
+
+    // Step 4: extended walk, only for a linked worktree and only when the
+    // primary root is an ancestor of the worktree root.
+    if let Some(info) = &context.git {
+        if is_linked_worktree(info) && info.common_dir.file_name() == Some(OsStr::new(".git")) {
+            if let (Some(primary_root), Some(toplevel)) =
+                (info.common_dir.parent(), info.toplevel.as_deref())
+            {
+                if toplevel.starts_with(primary_root) {
+                    let mut cur = toplevel.parent();
+                    while let Some(d) = cur {
+                        if path_eq(d, primary_root) {
+                            break;
+                        }
+                        let candidate = d.join(".rbd");
+                        if let Some(found) = check_candidate(
+                            &candidate,
+                            kind,
+                            ResolvedBy::ExtendedWalk,
+                            &mut skipped,
+                        )? {
+                            return finish(found);
+                        }
+                        cur = d.parent();
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 7: nothing found.
+    let mut message = format!("no rbd store found from {}; run rbd init", cwd.display());
+    for path in &skipped {
+        message.push_str(&format!("; skipped {} (not a store)", path.display()));
+    }
+    if home_skipped {
+        if let Some(home) = home.as_deref() {
+            message.push_str(&format!(
+                "; skipped {} (~/.rbd is never adopted from the home directory; set RBD_DIR or pass --dir to name a store)",
+                home.join(".rbd").display()
+            ));
+        }
+    }
+    Err(Error::NotFound(message))
+}
+
+struct Found {
+    store: PathBuf,
+    kind: Kind,
+    resolved_by: ResolvedBy,
+    redirected_from: Option<PathBuf>,
+}
+
+/// The git and jj context of the working directory, computed before the walk.
+struct Context {
+    /// The effective git answer: `None` when git gave no answer or when its
+    /// bare-container or plain-repository answer came from inside a jj
+    /// secondary workspace (D2).
+    git: Option<GitInfo>,
+    /// Where the walk-up stops, if anywhere (section 2).
+    boundary: Option<PathBuf>,
+    /// The layout kind reported by `where` (D4).
+    kind: Kind,
+}
+
+impl Context {
+    fn new(cwd: &Path, probe: &dyn GitProbe) -> Context {
+        let raw_git = probe.probe(cwd);
+        let jj = nearest_jj_container(cwd);
+        let jj_secondary = jj
+            .as_deref()
+            .is_some_and(|root| root.join(".jj/repo").is_file());
+        let git = match raw_git {
+            Some(info) if jj_secondary && !is_linked_worktree(&info) => None,
+            other => other,
+        };
+        let kind = match &git {
+            Some(info) if is_linked_worktree(info) => Kind::LinkedWorktree,
+            Some(info) if info.is_bare => Kind::BareRepository,
+            Some(_) => Kind::Primary,
+            None if jj.is_some() => Kind::JjWorkspace,
+            None => Kind::OutsideRepo,
+        };
+        let boundary = match &git {
+            Some(info) => info.toplevel.clone(),
+            None => jj,
+        };
+        Context {
+            git,
+            boundary,
+            kind,
+        }
+    }
+}
+
+fn is_linked_worktree(info: &GitInfo) -> bool {
+    !info.is_bare && info.toplevel.is_some() && !path_eq(&info.git_dir, &info.common_dir)
+}
+
+/// The nearest ancestor of `cwd` (including `cwd`) containing `.jj`.
+fn nearest_jj_container(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = Some(cwd);
+    while let Some(d) = dir {
+        if d.join(".jj").exists() {
+            return Some(canonicalize(d));
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn join_cwd(cwd: &Path, raw: &Path) -> PathBuf {
+    if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    }
+}
+
+/// Check one `.rbd` candidate for a store or a pointer stub, recording a
+/// broken candidate as skipped (deduplicated).
+fn check_candidate(
+    candidate: &Path,
+    kind: Kind,
+    resolved_by: ResolvedBy,
+    skipped: &mut Vec<PathBuf>,
+) -> Result<Option<Found>> {
+    let candidate = canonicalize(candidate);
+    match classify_rbd(&candidate) {
+        RbdDir::Store => Ok(Some(Found {
+            store: candidate,
+            kind,
+            resolved_by,
+            redirected_from: None,
+        })),
+        RbdDir::Stub(target) => {
+            let store = follow_redirect(&target, &candidate)?;
+            Ok(Some(Found {
+                store,
+                kind,
+                resolved_by,
+                redirected_from: Some(candidate),
+            }))
+        }
+        RbdDir::Broken => {
+            if !skipped.contains(&candidate) {
+                skipped.push(candidate);
+            }
+            Ok(None)
+        }
+        RbdDir::Absent => Ok(None),
+    }
+}
+
+/// Load the prefix from the store's `config.yaml` and build the result.
+fn finish(found: Found) -> Result<Resolved> {
+    let config = Config::load(&found.store)?;
+    Ok(Resolved {
+        data: canonicalize(&found.store.join("data")),
+        store: found.store,
+        prefix: config.prefix,
+        kind: found.kind,
+        resolved_by: found.resolved_by,
+        redirected_from: found.redirected_from,
+    })
 }

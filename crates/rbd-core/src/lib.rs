@@ -14,8 +14,8 @@ pub use config::{
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use resolve::{
-    canonicalize, path_eq, GitCliProbe, GitInfo, GitProbe, Kind, ResolveRequest, Resolved,
-    ResolvedBy, WhereOutput,
+    canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
+    ResolveRequest, Resolved, ResolvedBy, WhereOutput,
 };
 pub use store::{open_store, OpenMode, Store, BODY_PROPERTIES};
 pub use url::{redact_url, redact_urls};
