@@ -126,6 +126,15 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
             "--local and --remote cannot be used together".to_string(),
         ));
     }
+    // An empty or option-like `--remote` is a missing argument, never a path:
+    // `""` would otherwise resolve to the project root and `-x` could reach
+    // git as an option.
+    if let Some(remote) = options.remote.as_deref() {
+        let trimmed = remote.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(Error::Usage("--remote needs a URL".to_string()));
+        }
+    }
     let cwd = canonicalize(&options.cwd);
     let project_root = project_root_for(&cwd, probe);
     let env_dir: Option<PathBuf> = options.env_dir.clone().map(PathBuf::from);
@@ -285,7 +294,10 @@ fn rerun_outcome(
         }
     }
     let remote = recorded.as_deref().map(redact_url);
-    let sync_available = !config.remote.is_empty();
+    // Sync is available only when the recorded URL could actually be read, so
+    // a damaged store (config says `remote: origin`, no URL found) reports a
+    // null remote and `sync_available: false` together.
+    let sync_available = remote.is_some();
     Ok(InitOutcome {
         store: canonicalize(store),
         data: canonicalize(&store.join("data")),
@@ -345,6 +357,11 @@ fn inferred_origin_url(cwd: &Path, probe: &dyn GitProbe) -> Option<String> {
 /// unredacted (D16).
 fn recorded_remote_url(store: &Path) -> Option<String> {
     let data = store.join("data");
+    // Only trust the store's own data repository: without its `.git`, git
+    // would walk up and report the enclosing project's origin URL instead.
+    if !data.join(".git").exists() {
+        return None;
+    }
     let url = git_stdout_allow_failure(&data, &["config", "--get", "remote.origin.url"])?;
     if url.is_empty() {
         None
@@ -1489,5 +1506,67 @@ mod tests {
             }
             other => panic!("expected remote_unavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn recorded_remote_url_never_reads_the_enclosing_project_origin() {
+        let root = temp_parent("recorded-origin");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("create the project dir");
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "https://token@host/project.git"],
+        ] {
+            let output = crate::git::git_command(&project, &args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // The store records `remote: origin` but has no data repository of its
+        // own, so git run in `data/` would walk up to the project's origin.
+        let store = project.join(".rbd");
+        std::fs::create_dir_all(store.join("data")).expect("create the data dir");
+        Config {
+            schema_version: SCHEMA_VERSION,
+            prefix: "abc".to_string(),
+            remote: "origin".to_string(),
+            branch: DEFAULT_BRANCH.to_string(),
+            unknown: Vec::new(),
+        }
+        .write(&store)
+        .expect("write config");
+
+        let options = |remote: Option<&str>| InitOptions {
+            cwd: project.clone(),
+            dir_flag: None,
+            env_dir: None,
+            prefix: None,
+            remote: remote.map(str::to_string),
+            local: false,
+        };
+        let rerun = rerun_outcome(&options(None), &store, None, &project).expect("rerun");
+        assert_eq!(rerun.remote, None);
+        assert!(
+            !rerun.sync_available,
+            "a store whose recorded URL cannot be read must not claim sync is available"
+        );
+        // The unreadable recorded URL is shown as `none`, not the project's.
+        match rerun_outcome(
+            &options(Some("https://token@host/project.git")),
+            &store,
+            None,
+            &project,
+        ) {
+            Err(Error::Usage(message)) => assert_eq!(
+                message,
+                "store exists with remote none; change the data repository's origin remote and config.yaml's remote to change it"
+            ),
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

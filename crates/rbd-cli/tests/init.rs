@@ -1,13 +1,14 @@
 //! `rbd init` scenarios (docs/design/store-resolution-tests.md section 6) and
 //! the review-focus tests owned by this step.
 //!
-//! Covered here: I1-I35 (I9-I14, I17-I20 and I32-I36 are the remote
+//! Covered here: I1-I35 (I9-I14, I17-I20 and I32-I35 are the remote
 //! handling and rerun-comparison scenarios; every remote is a local bare
-//! repository inside the fixture), I23 and I24 (leftover staging, a failing
-//! init, a lost rename), I25 (the deterministic root commit, two independent
-//! inits and a hostile user git config), I26, I27, T2, T3, T4, T5 and T6,
-//! plus an explicit prefix longer than 8 characters and staging cleanup that
-//! touches only `<store name>.tmp-*`.
+//! repository inside the fixture; I36, the rerun comparison with credentials
+//! in the recorded URL, is a unit test in `rbd-core`), I23 and I24 (leftover
+//! staging, a failing init, a lost rename), I25 (the deterministic root
+//! commit, two independent inits and a hostile user git config), I26, I27,
+//! T2, T3, T4, T5 and T6, plus an explicit prefix longer than 8 characters
+//! and staging cleanup that touches only `<store name>.tmp-*`.
 
 mod common;
 
@@ -1151,16 +1152,11 @@ fn i9_unreachable_remote_is_remote_unavailable_and_creates_nothing() {
     let run = run_in(&f, "A/sub", &["init", "--remote", &missing_arg]);
     run.failed(7);
     let message = run.error_message();
+    // Git's wording for an unreachable path depends on the locale and version,
+    // so only the stable frame and that a non-empty stderr was included.
+    remote_unavailable_detail(&message, &missing_arg);
     assert!(
-        message.starts_with(&format!("cannot reach remote {missing_arg}: ")),
-        "{message:?}"
-    );
-    assert!(
-        message.contains("does not appear to be a git repository"),
-        "git's stderr must be included: {message:?}"
-    );
-    assert!(
-        message.contains("use `rbd init --local` to create a store without a remote"),
+        message.ends_with("; use `rbd init --local` to create a store without a remote"),
         "{message:?}"
     );
     assert!(!f.path("A/.rbd").exists(), "no store directory is left");
@@ -1173,13 +1169,29 @@ fn i9_unreachable_remote_is_remote_unavailable_and_creates_nothing() {
     assert_eq!(value["error"]["code"], "remote_unavailable");
     assert_eq!(value["error"]["retryable"], true);
     let message = value["error"]["message"].as_str().unwrap_or("");
-    assert!(message.contains("rbd init --local"), "{message:?}");
-    assert!(
-        message.contains("does not appear to be a git repository"),
-        "{message:?}"
-    );
+    remote_unavailable_detail(message, &missing_arg);
     assert!(!f.path("A/.rbd").exists());
     assert_no_staging_in(&canonicalize(&f.path("A")));
+}
+
+/// Assert `message` is the `remote_unavailable` frame for `url` with a
+/// non-empty git stderr detail and the `--local` hint, returning the detail.
+/// Git's stderr text itself is locale- and version-dependent, so it is never
+/// matched by content.
+fn remote_unavailable_detail(message: &str, url: &str) -> String {
+    let prefix = format!("cannot reach remote {url}: ");
+    let suffix = "; use `rbd init --local` to create a store without a remote";
+    let detail = message
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("missing `{prefix}` in {message:?}"));
+    let detail = detail
+        .strip_suffix(suffix)
+        .unwrap_or_else(|| panic!("missing the `--local` hint in {message:?}"));
+    assert!(
+        !detail.trim().is_empty(),
+        "git's stderr must be included: {message:?}"
+    );
+    detail.to_string()
 }
 
 #[test]
@@ -1767,7 +1779,7 @@ fn i34_and_t5_rerun_compares_unredacted_urls_and_redacts_what_it_shows() {
 }
 
 #[test]
-fn t5_a_user_and_password_remote_is_redacted_in_text_json_and_errors() {
+fn t5_a_user_and_password_remote_is_redacted_in_json_and_error_output() {
     let f = Fixture::new("t5").expect("fixture");
     layout_a(&f).expect("layout");
     let url = "https://user:password@host/repo.git";
@@ -1852,4 +1864,66 @@ fn i35_rerun_local_against_a_remote_store_and_remote_against_a_local_store_are_u
         "store exists with remote none; change the data repository's origin remote and config.yaml's remote to change it"
     );
     assert_eq!(snapshot(&g, "A/.rbd"), before);
+}
+
+#[test]
+fn init_remote_empty_whitespace_or_option_like_is_usage_and_creates_nothing() {
+    let cases: &[(&str, &[&str])] = &[
+        ("empty", &["init", "--remote", ""]),
+        ("whitespace", &["init", "--remote", "   "]),
+        ("leading-dash", &["init", "--remote=-x"]),
+        ("git-option", &["init", "--remote=--upload-pack=evil"]),
+    ];
+    for (index, (tag, args)) in cases.iter().enumerate() {
+        let f = Fixture::new(&format!("remote-needs-url-{index}-{tag}")).expect("fixture");
+        layout_a(&f).expect("layout");
+        let run = run_in(&f, "A/sub", args);
+        run.failed(2);
+        assert_eq!(run.error_message(), "--remote needs a URL", "{tag}");
+        assert!(!f.path("A/.rbd").exists(), "{tag}: no store may be created");
+        assert_no_staging_in(&canonicalize(&f.path("A")));
+
+        let mut json_args = args.to_vec();
+        json_args.push("--json");
+        let json = run_in(&f, "A/sub", &json_args);
+        json.failed(2);
+        assert_eq!(json.json()["error"]["code"], "usage", "{tag}");
+        assert!(
+            !f.path("A/.rbd").exists(),
+            "{tag}: no store after JSON usage"
+        );
+    }
+}
+
+#[test]
+fn rerun_remote_does_not_walk_up_to_the_project_origin_and_keeps_remote_and_sync_in_step() {
+    let f = Fixture::new("recorded-no-data-git").expect("fixture");
+    layout_a(&f).expect("layout");
+    // The project repository has an origin remote; the store records
+    // `remote: origin` but its data directory is not a repository itself.
+    f.git(
+        &f.path("A"),
+        &["remote", "add", "origin", "https://token@host/project.git"],
+    )
+    .expect("set the project origin");
+    f.write(
+        "A/.rbd/config.yaml",
+        "schema_version: 1\nprefix: rbd\nremote: origin\nbranch: rbd-data\n",
+    )
+    .expect("write config.yaml");
+    f.mkdir("A/.rbd/data").expect("create data dir");
+
+    let json = run_in(&f, "A/sub", &["init", "--json"]);
+    let data = json.data();
+    assert_eq!(data["created"], false);
+    assert_eq!(data["prefix_source"], "config");
+    assert_eq!(
+        data["remote"],
+        serde_json::Value::Null,
+        "the enclosing project's origin must not be reported as the store's remote"
+    );
+    assert_eq!(
+        data["sync_available"], false,
+        "remote: null and sync_available: true must never disagree"
+    );
 }
