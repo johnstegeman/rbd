@@ -35,34 +35,35 @@ Dependencies: relate from crates.io, pinned as `relate = { version = "1.7.0", de
 The full algorithm, decisions and 70-odd test scenarios are in `store-resolution-tests.md` (decided in ADR 0003); this section is the summary. rbd follows bd's resolution (read from bd's source) with `.rbd` in place of `.beads`, and departs from it only where noted.
 
 1. **`--dir`, then `RBD_DIR`.** Authoritative. The named directory (after following a redirect) must be a store, otherwise rbd reports "no store found" and does not walk up or fall back. If it names a project root that holds a `.rbd` store, the error says so.
-2. **Walk up** from the current directory to the boundary, checking each directory for `.rbd`. A working directory inside a store (for example `.rbd/data/Issue/`) resolves to that store. The boundary is the worktree root for a linked worktree and the repository root otherwise. The walk ends at the account home directory: `~/.rbd` is never accepted and nothing above `$HOME` is adopted, unless the repository root is the home directory itself.
-3. **Shared location through git.** Ask git for the common git directory (`git rev-parse --git-dir --git-common-dir`, relative output resolved by rbd, git's routing environment variables removed). If the common directory is named `.git`, the shared store is `<parent of .git>/.rbd`. Otherwise, as in a true bare repository, it is `<common dir>/.rbd`.
+2. **Walk up** from the current directory to the boundary, checking each directory for `.rbd`. A working directory inside a store (for example `.rbd/data/Issue/`) resolves to that store. The boundary is the worktree root for a linked worktree, the secondary workspace root for a jj secondary workspace whose git answer is ignored (step 5), and the repository root otherwise. The walk ends at the account home directory: `~/.rbd` is never accepted and nothing above `$HOME` is adopted, unless the repository root is the home directory itself. The skipped `~/.rbd` is named in the no-store error only when the walk actually reaches `$HOME` and D9 rejects it; a walk stopped at a repository root before home names nothing.
+3. **Shared location through git.** Ask git for the common git directory (`git rev-parse --git-dir --git-common-dir`, relative output resolved by rbd, git's routing environment variables removed). If the common directory is named `.git`, the shared store is `<parent of .git>/.rbd`. Otherwise, as in a true bare repository, it is `<common dir>/.rbd`. A git answer of bare container or plain repository from inside a jj secondary workspace does not count (step 5).
 4. **Extended walk** from the worktree root up to the main repository root.
-5. **jj pointer fallback** when git gives no answer: a jj secondary workspace's `.jj/repo` file names the primary's `.jj/repo`; the primary root is two levels above it, and step 3 is applied from there. rbd never runs `jj`.
+5. **jj pointer resolution.** rbd never runs `jj` and reads only `.jj/repo`. A jj secondary workspace is the nearest ancestor whose `.jj/repo` entry is a file. When git does not report a linked worktree from inside it, git's repository-root answer (a bare container or plain repository) does not count: the boundary is the secondary root, the pointer names the primary's `.jj/repo` (the primary root is two levels above it), and the primary is resolved by probing from the primary root with the step 3 rule (fallback `<primary root>/.rbd`); `kind = jj_workspace`, `resolved_by = jj_pointer`. A linked-worktree answer (colocated secondary workspace, jj 0.46 or later) lets git win with `kind = linked_worktree`. A primary workspace (`.jj/repo` is a directory) uses the normal git answer. An unresolvable pointer exits 3 naming the pointer and says to run `jj git colocation enable` (jj 0.46 or later) or set `RBD_DIR`.
 6. **Redirects.** A `.rbd` with no `config.yaml` and a `redirect` file (one path, relative to the project root, `#` comments allowed) is followed one level.
+7. **Nothing found.** Exit 3 with exactly `no rbd store found from <cwd>; run rbd init` (no `RBD_DIR`/`--dir` hint), appending any `.rbd` passed over as not a store. Hints are case-specific: the D7 explicit-root `did you mean <dir>/.rbd`, the E10 home skip naming `~/.rbd` as not adopted and pointing at `RBD_DIR`/`--dir`, and the D2 jj pointer hint.
 
 Consequences:
 
 - With the layout used for `rbd` and `pi-whetstone` (a top-level folder holding `.git` and worktrees such as `main/`), the store is `<top-level folder>/.rbd`. It sits beside the worktrees, not inside any of them. `rbd init` writes `.rbd/.gitignore` containing `*`, so the store ignores itself in git and jj and no file outside `.rbd` is edited.
 - **The PRD said "the primary checkout's `.rbd`". That is wrong for bare-repository layouts and is replaced by this rule.**
 - **Deliberately simpler than bd:** rbd has no per-worktree store (it never creates one; an existing one is found first by the walk-up and `doctor` warns about it) and no separate-database mode.
-- **Jujutsu:** colocated workspaces are a git repository or worktree with a `.jj` directory beside `.git`, so the git rules apply unchanged; since jj 0.46 secondary workspaces are colocated worktrees too. In the `rbd` and `pi-whetstone` layout `main/` is a git linked worktree that is also a jj workspace and the store is `rbd/.rbd`, beside `main/`. Older or `--no-colocate` secondary workspaces use the pointer in step 5. A pointer that cannot be resolved exits 3 and says to run `jj git colocation enable` or set `RBD_DIR`.
-- `rbd where` prints: store path, `redirected_from` if any, issue prefix, data checkout path, `kind` (primary, linked_worktree, bare_repository, jj_workspace, outside_repo), `resolved_by` (explicit, walk_up, git_common_dir, extended_walk, jj_pointer) and the working directory. With `--json` the same fields.
+- **Jujutsu:** rbd never runs `jj`. A colocated workspace is a git repository or worktree with `.jj` beside `.git`, so the git rules apply; since jj 0.46 secondary workspaces are colocated worktrees too and git wins (`linked_worktree`). In the `rbd` and `pi-whetstone` layout `main/` is a git linked worktree that is also a jj workspace and the store is `rbd/.rbd`, beside `main/`. Older or `--no-colocate` secondary workspaces (`.jj/repo` is a file) use the pointer rule in step 5, even when they sit inside a bare container whose git answer would otherwise apply; a pointer that cannot be resolved exits 3 with a hint to run `jj git colocation enable` or set `RBD_DIR`.
+- `rbd where` prints: store path, data checkout path, issue prefix, `kind` (primary, linked_worktree, bare_repository, jj_workspace, outside_repo), `resolved_by` (explicit, walk_up, git_common_dir, extended_walk, jj_pointer) and the working directory; the text form prints `redirected_from` only when a redirect was followed. With `--json` the same fields, `redirected_from` always present (`null` when none), and the canonical paths.
 
 ## 3. Store layout
 
 ```
 <shared>/.rbd/
-  config.yaml          prefix, schema version, remote name, data branch name
+  config.yaml          strict flat YAML subset: schema_version, prefix, remote (name, "" when none), branch
   lock                 advisory lock file (section 8); relate's own writer lock is data/.relate.writer
   conflicts.jsonl      merge conflicts reported but not fatal
   .gitignore           contains `*`: the store never appears in the project's git or jj status
   data/                the relate markdown vault AND a git working tree
-    .git               independent single-branch clone of the project remote, branch rbd-data
+    .git               independent single-branch repository of the project remote, branch rbd-data
                        (not a git worktree, so `git worktree list` and jj never see it)
     .gitignore         .relate/  .relate.lock  .relate.writer  Wisp/  index.md  log.md
                        **/index.md   (relate also writes a per-label index, e.g. Issue/index.md)
-    .gitattributes     *.md merge=rbd
+    .gitattributes     *.md merge=rbd -text eol=lf
     Issue/<id>.md
     Gate/<id>.md
     Comment/<id>.md
@@ -77,6 +78,14 @@ Rules established by testing:
 - `.relate/` is never committed. If it is missing or damaged, deleting it and reopening rebuilds the store from the notes.
 - Notes with links to missing notes create stub nodes; validation removes them (section 7).
 - The vault is created with the body property set to `description`, with `design`, `acceptance` and `notes` as additional body sections (`--markdown-body-properties description,design,acceptance,notes`), so long text reads as prose in the files.
+
+### Store creation and config (ADR 0004)
+
+`config.yaml` is a strict flat YAML subset: one `key: value` per line, comments and blank lines allowed, no nesting, values quoted when empty or containing `:` or `#`. `schema_version` and `prefix` are required (`prefix` matches `^[a-z0-9]+$`); `remote` defaults to `""` and `branch` to `rbd-data`; unknown keys are ignored on read and preserved on rewrite; a newer `schema_version` is a validation error (exit 6). The default prefix is the store parent directory name lowercased, letters and digits only, first 8, else `rbd`. `init` adopts the prefix used by top-level `Issue/*.md` names on an existing `rbd-data` branch (most common with alphabetical tie-break for mixed prefixes, warning with counts; no issues derives; `--prefix` disagreeing warns and wins; existing ids untouched); `prefix_source` is `flag`, `adopted`, `derived` or `config` (rerun) and is never stored in `config.yaml`.
+
+`rbd init` creates the store where the resolver would look, or at `--dir`/`RBD_DIR` named as the store directory itself (missing, empty, or already a store; else exit 2 with the D7 hint). It builds in `<store>.tmp-<pid>` beside the target and renames into place last; failure removes only staging, a concurrent init that loses the rename is the rerun result, and leftover `.rbd.tmp-*` directories are ignored by resolution and cleaned by the next init. An existing non-empty non-store directory at the automatic location exits 2; a `.rbd` containing only a `redirect` exits 2 with `this directory redirects to X`.
+
+Remote: `--local` and `--remote` together is exit 2; `--local` overrides an inferred `remote.origin.url`, `--remote` beats it; otherwise the URL comes from the project repository's `remote.origin.url` (through the git probe, common directory for a bare container), else local-only. A relative local-path URL is resolved against the project root and stored absolute. `git ls-remote --heads <url> rbd-data` distinguishes a present branch (fetch and check out), an absent branch (create the orphan `rbd-data` branch), and an unreachable remote (`remote_unavailable`, exit 7, retryable, nothing created). `init` never pushes; `rbd sync` publishes a new branch. The orphan root commit is deterministic: author and committer `rbd <rbd@localhost>`, date `1970-01-01T00:00:00Z`, message `rbd: initialize data store`, fixed `data/.gitignore` and `data/.gitattributes` contents, committed isolated from user config (`commit.gpgsign=false`, no hooks, `core.autocrlf=false`, `core.safecrlf=false`). A rerun never modifies anything; a differing `--prefix`, `--remote` or `--local` exits 2 with `store exists with prefix X; edit config.yaml to change it` (remote equivalent). `config.yaml` stores only the remote name; the URL stays in the data repository's git config.
 
 ## 4. Data model
 
@@ -136,15 +145,16 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | 4 | conflict (already claimed, status transition not allowed) |
 | 5 | busy (could not take the store lock within the wait) |
 | 6 | validation failed (bad id, dangling edge, cycle, merge conflict needing a person) |
+| 7 | remote unavailable (a transport failure reaching the remote from `ls-remote`, `fetch` or `push`; retryable) |
 
-**JSON envelope.** Success: `{"ok": true, "data": ...}`. Failure: `{"ok": false, "error": {"code": "conflict", "message": "...", "retryable": false}}`. `retryable` is true only for busy.
+**JSON envelope.** Success: `{"ok": true, "data": ...}`. Failure: `{"ok": false, "error": {"code": "conflict", "message": "...", "retryable": false}}`. Error codes: `unexpected`, `usage`, `not_found`, `conflict`, `busy`, `validation`, `remote_unavailable`. `retryable` is true for `busy` and `remote_unavailable`; existing codes and exit numbers are unchanged (exit codes table above).
 
 **Digest** (returned by list, ready, blocked and MCP reads): id, title, status, priority, type, assignee, parent, blocked_by (ids). **Full issue** (show): every property, edges in both directions, gates, comment count; comments only with `--comments`.
 
 | Command | Behavior |
 |---|---|
-| `init [--prefix p]` | Create the store, data branch and git configuration. Idempotent. |
-| `where` | Section 2. |
+| `init [--prefix p] [--remote URL] [--local]` | Create the store, data branch and git configuration (design doc sections 3.2 and 4b; ADR 0004). Idempotent: a rerun never modifies anything and reports `store already exists`; `--dir`/`RBD_DIR` names the store directory itself. `--json` data: store, data, prefix, branch, remote, sync_available, created, prefix_source. |
+| `where` | Section 2. `--json` data: store, data, prefix, kind, resolved_by, redirected_from (always present, null when none), cwd; text form omits `redirected_from` when absent. |
 | `create <title> [-t type] [-p n] [-d text] [--parent id] [--label l]` | New issue; prints the id. |
 | `show <id>` | Full issue. |
 | `list [--status s] [--assignee a] [--label l] [--limit n]` | Digests. |
@@ -164,6 +174,8 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `merge-driver %O %A %B %P` | Called by git; not for people. |
 | `mcp` | MCP server over stdio. |
 
+
+**Output contract for `where` and `init` (ADR 0004).** Warnings go to stderr and the result line or JSON to stdout. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same applies to error messages and git stderr embedded in `remote_unavailable`, while real URLs are compared internally. Credentials never appear in the JSON envelope. `prefix` is validated as `^[a-z0-9]+$` (exit 2 otherwise).
 Formulas, molecules, stale and lint come in the workflow milestone and are not specified here.
 
 ## 6. Merge rules
