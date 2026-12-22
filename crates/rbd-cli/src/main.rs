@@ -278,14 +278,11 @@ fn resolved(cli: &Cli) -> Result<WhereOutput, Error> {
 /// The actor for this command: `--actor`, then `RBD_ACTOR`, then the git
 /// user name, else `unknown` (spec section 5).
 fn actor(cli: &Cli) -> String {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env_actor = std::env::var("RBD_ACTOR").ok();
-    let git_name = git_user_name(&cwd);
-    resolve_actor(
-        cli.actor.as_deref(),
-        env_actor.as_deref(),
-        git_name.as_deref(),
-    )
+    resolve_actor(cli.actor.as_deref(), env_actor.as_deref(), || {
+        let cwd = std::env::current_dir().ok()?;
+        git_user_name(&cwd)
+    })
 }
 
 /// `rbd where`: resolve the store for the current directory and print it.

@@ -190,14 +190,22 @@ pub struct ListFilter {
 }
 
 /// Resolve the actor (section 5): `--actor`, then `RBD_ACTOR`, then the git
-/// user name, else `unknown`.
+/// user name, else `unknown`. `git_name` is only called when neither the flag
+/// nor the environment variable is set, so a configured actor never runs
+/// `git config`.
 pub fn resolve_actor(
     flag: Option<&str>,
     env_value: Option<&str>,
-    git_name: Option<&str>,
+    git_name: impl FnOnce() -> Option<String>,
 ) -> String {
-    for value in [flag, env_value, git_name].into_iter().flatten() {
+    for value in [flag, env_value].into_iter().flatten() {
         let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(name) = git_name() {
+        let trimmed = name.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -883,11 +891,31 @@ mod tests {
 
     #[test]
     fn actor_prefers_flag_then_env_then_git_then_unknown() {
-        assert_eq!(resolve_actor(Some("ada"), Some("env"), Some("git")), "ada");
-        assert_eq!(resolve_actor(None, Some("env"), Some("git")), "env");
-        assert_eq!(resolve_actor(None, None, Some("git")), "git");
-        assert_eq!(resolve_actor(None, None, None), "unknown");
-        assert_eq!(resolve_actor(Some("  "), Some(""), Some("  ")), "unknown");
+        assert_eq!(
+            resolve_actor(Some("ada"), Some("env"), || Some("git".into())),
+            "ada"
+        );
+        assert_eq!(
+            resolve_actor(None, Some("env"), || Some("git".into())),
+            "env"
+        );
+        assert_eq!(resolve_actor(None, None, || Some("git".into())), "git");
+        assert_eq!(resolve_actor(None, None, || None), "unknown");
+        assert_eq!(
+            resolve_actor(Some("  "), Some(""), || Some("  ".into())),
+            "unknown"
+        );
+        // The git lookup is never run when the flag or the environment has a value.
+        let mut looked_up = false;
+        let _ = resolve_actor(Some("ada"), None, || {
+            looked_up = true;
+            Some("git".into())
+        });
+        let _ = resolve_actor(None, Some("env"), || {
+            looked_up = true;
+            Some("git".into())
+        });
+        assert!(!looked_up, "the git user name must be looked up lazily");
     }
 
     #[test]

@@ -64,10 +64,14 @@ pub fn hash_length(issue_count: u64) -> usize {
     length
 }
 
-/// Generate a new top-level id: `<prefix>-<hash>` where the hash is the first
-/// `L` characters of the base-36 SHA-256 digest of title, creation time and
-/// nonce, `L` from [`hash_length`] and growing by one while `exists` reports
-/// a collision. The prefix comes from `config.yaml` and is already validated.
+/// Generate a new top-level id: `<prefix>-<hash>` where the hash is the
+/// low-order `L` characters of the base-36 SHA-256 digest of title, creation
+/// time and nonce: the last `L` characters of the 50-character left-padded
+/// encoding, which are uniform over all 36 values (the leading characters of a
+/// 256-bit number are not — the first digit is only 0-6, so taking from the
+/// front shrinks the space about fivefold). `L` comes from [`hash_length`] and
+/// grows by one on a collision, extending the hash to the left. The prefix
+/// comes from `config.yaml` and is already validated.
 pub fn generate_id(
     prefix: &str,
     title: &str,
@@ -87,7 +91,8 @@ pub fn generate_id(
                     "cannot generate a unique id for prefix {prefix:?} within {MAX_ID_LEN} characters"
                 )));
             }
-            let candidate = format!("{prefix}-{}", &digits[..length]);
+            let start = digits.len() - length;
+            let candidate = format!("{prefix}-{}", &digits[start..]);
             if !exists(&candidate)? {
                 return Ok(candidate);
             }
@@ -316,20 +321,67 @@ mod tests {
     }
 
     #[test]
-    fn a_local_collision_grows_the_hash_by_one_character() {
+    fn a_local_collision_grows_the_hash_by_one_character_to_the_left() {
         let nonce = [3u8; 16];
         let at = "2026-12-22T17:52:01.123Z";
         let base = generate_id("rbd", "Collide", at, &nonce, 0, &no_collision).unwrap();
-        let base_len = base.trim_start_matches("rbd-").len();
-        // Every candidate up to the base one is taken: the next id extends it.
-        let taken = base.clone();
+        let base_hash = base.trim_start_matches("rbd-").to_string();
+        let base_len = base_hash.len();
+        // Every candidate up to the base one is taken: the next id extends the
+        // hash by one character on the left, so the old hash is its suffix.
         let second = generate_id("rbd", "Collide", at, &nonce, 0, &|candidate| {
-            Ok(candidate.len() <= taken.len())
+            Ok(candidate.len() <= base.len())
         })
         .unwrap();
         assert_eq!(second.len(), base_len + 1 + 4, "{second}");
-        assert!(second.starts_with(&base), "{second} must extend {base}");
+        let second_hash = second.trim_start_matches("rbd-");
+        assert_eq!(second_hash.len(), base_len + 1);
+        assert!(
+            second_hash.ends_with(&base_hash),
+            "{second} must extend {base} to the left"
+        );
         validate_id(&second).unwrap();
+    }
+
+    #[test]
+    fn four_character_hashes_are_uniform_over_the_whole_space() {
+        // The hash is taken from the low-order end of the base-36 digest: over
+        // 10,000 samples every first character must appear and the number of
+        // distinct 4-character hashes must be close to the full space of
+        // 36^4 = 1,679,616 (about 9,970 distinct are expected by birthday
+        // collisions).
+        let at = "2026-12-22T17:52:01.123Z";
+        let mut first_counts = [0usize; 36];
+        let mut distinct = std::collections::BTreeSet::new();
+        for index in 0..10_000u32 {
+            let mut nonce = [0u8; 16];
+            nonce[..4].copy_from_slice(&index.to_be_bytes());
+            let id = generate_id("rbd", "Uniform", at, &nonce, 0, &no_collision).unwrap();
+            let hash = id.trim_start_matches("rbd-");
+            assert_eq!(hash.len(), 4, "{id}");
+            let first = hash.as_bytes()[0] as char;
+            let slot = DIGITS
+                .iter()
+                .position(|&digit| digit as char == first)
+                .unwrap_or_else(|| panic!("{first:?} is not a base-36 digit in {id}"));
+            first_counts[slot] += 1;
+            distinct.insert(hash.to_string());
+        }
+        assert!(
+            first_counts.iter().all(|&count| count > 0),
+            "every first character must appear: {first_counts:?}"
+        );
+        // Each first character should appear about 10,000 / 36 = 278 times.
+        let rarest = *first_counts.iter().min().expect("36 buckets");
+        assert!(
+            rarest > 120,
+            "first-character distribution looks skewed: {first_counts:?}"
+        );
+        assert!(
+            distinct.len() >= 9_900,
+            "distinct 4-character hashes: {} of 10,000 (space is 1,679,616)",
+            distinct.len()
+        );
     }
 
     #[test]
