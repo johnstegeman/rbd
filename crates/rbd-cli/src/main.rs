@@ -83,7 +83,8 @@ fn run() -> Result<(), Error> {
 fn cmd_where(cli: &Cli) -> Result<(), Error> {
     let cwd = std::env::current_dir()
         .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
-    let request = ResolveRequest::new(cwd, cli.dir.clone(), std::env::var_os("RBD_DIR"));
+    let env_dir = std::env::var_os("RBD_DIR").filter(|value| !value.is_empty());
+    let request = ResolveRequest::new(cwd, cli.dir.clone(), env_dir);
     let output = resolve_store(&request)?;
     if cli.json {
         println!("{}", Envelope::success(&output).to_json());
@@ -103,7 +104,7 @@ fn cmd_init(
 ) -> Result<(), Error> {
     let cwd = std::env::current_dir()
         .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
-    let env_dir = std::env::var_os("RBD_DIR");
+    let env_dir = std::env::var_os("RBD_DIR").filter(|value| !value.is_empty());
     let explicit = cli.dir.is_some() || env_dir.is_some();
     let options = InitOptions {
         cwd,

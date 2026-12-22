@@ -15,11 +15,12 @@ fn scheme_prefix_len(s: &str) -> Option<usize> {
 }
 
 /// Redact one URL: for `http`/`https` only, find the authority after `//`
-/// (it ends at the first `/`, `?` or `#`); if the authority contains `@`,
-/// replace everything before the last `@` in that authority with `***`.
-/// Host, port and path stay unchanged; a URL without userinfo, and every
-/// other scheme or form (including `ssh://` and `git@host:path`), is
-/// returned unchanged.
+/// (it ends at the first `/`; a password may contain an unencoded `#` or
+/// `?`, so those do not end the userinfo search); if the authority contains
+/// `@`, replace everything before the last `@` in that authority with `***`.
+/// Host, port and path stay unchanged; a URL without userinfo, an `@` only in
+/// a path or query, and every other scheme or form (including `ssh://` and
+/// `git@host:path`), is returned unchanged.
 pub fn redact_url(url: &str) -> String {
     redacted(url).unwrap_or_else(|| url.to_string())
 }
@@ -27,7 +28,7 @@ pub fn redact_url(url: &str) -> String {
 fn redacted(url: &str) -> Option<String> {
     let prefix_len = scheme_prefix_len(url)?;
     let rest = &url[prefix_len..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest.find('/').unwrap_or(rest.len());
     let at = rest[..authority_end].rfind('@')?;
     let mut out = String::with_capacity(url.len());
     out.push_str(&url[..prefix_len]);

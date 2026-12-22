@@ -384,6 +384,16 @@ const PLACEMENTS: &[Placement] = &[
         project: None,
     },
     Placement {
+        id: "I5 (primary sub)",
+        build: layout_j3,
+        cwd: "J/main/sub",
+        store: "J/main/.rbd",
+        prefix: "main",
+        forbidden: &["J/main/sub/.rbd"],
+        remote: None,
+        project: None,
+    },
+    Placement {
         id: "I6",
         build: layout_j1,
         cwd: "J",
@@ -1926,4 +1936,105 @@ fn rerun_remote_does_not_walk_up_to_the_project_origin_and_keeps_remote_and_sync
         data["sync_available"], false,
         "remote: null and sync_available: true must never disagree"
     );
+}
+
+#[test]
+fn empty_rbd_dir_is_treated_as_unset_for_where_and_init() {
+    // `rbd where` with `RBD_DIR=""` walks up instead of treating cwd itself as
+    // the named store directory.
+    let f = Fixture::new("empty-rbd-dir-where").expect("fixture");
+    layout_a(&f).expect("layout");
+    f.store("A/.rbd").expect("store");
+    let run = run_with_home(
+        &f,
+        "A/sub",
+        &f.home,
+        &["where", "--json"],
+        &[("RBD_DIR", "")],
+    );
+    let data = run.data();
+    assert_eq!(data["resolved_by"], "walk_up");
+    assert_eq!(
+        data["store"],
+        canonicalize(&f.path("A/.rbd")).display().to_string()
+    );
+
+    // `rbd init` with `RBD_DIR=""` places the store as if the variable were
+    // unset (not at the cwd).
+    let g = Fixture::new("empty-rbd-dir-init").expect("fixture");
+    layout_a(&g).expect("layout");
+    let run = run_with_home(&g, "A/sub", &g.home, &["init"], &[("RBD_DIR", "")]);
+    run.ok();
+    assert_created_store(&g, "A/.rbd", "a");
+    assert!(
+        !g.path("A/sub/.rbd").exists(),
+        "an empty RBD_DIR must not make the cwd the store directory"
+    );
+}
+
+#[test]
+fn init_from_the_home_directory_refuses_to_create_home_rbd() {
+    let f = Fixture::new("init-home-refusal").expect("fixture");
+    let run = run_in(&f, "h", &["init"]);
+    run.failed(2);
+    let message = run.error_message();
+    assert!(message.contains("~/.rbd"), "{message}");
+    assert!(message.contains("RBD_DIR"), "{message}");
+    assert!(message.contains("--dir"), "{message}");
+    assert!(
+        !f.path("h/.rbd").exists(),
+        "the automatic placement must not create $HOME/.rbd"
+    );
+    assert_no_staging_in(&canonicalize(&f.path("h")));
+
+    // An explicit `--dir` naming ~/.rbd remains allowed (D7).
+    let explicit = f.path("h/.rbd");
+    let run = run_in(&f, "h", &["init", "--dir", &explicit.display().to_string()]);
+    run.ok();
+    assert_created_store(&f, "h/.rbd", "h");
+
+    // A repository whose root is the home directory itself (a dotfiles repo)
+    // is the D9 exception: automatic placement at $HOME/.rbd is allowed.
+    let g = Fixture::new("init-home-repo").expect("fixture");
+    layout_a_at(&g, "h").expect("layout");
+    let run = run_in(&g, "h/sub/deep", &["init"]);
+    run.ok();
+    assert_created_store(&g, "h/.rbd", "h");
+}
+
+#[test]
+fn init_ignores_a_global_remote_origin_url() {
+    let f = Fixture::new("init-global-origin").expect("fixture");
+    layout_a(&f).expect("layout");
+    f.write(
+        "h/.gitconfig",
+        "[remote \"origin\"]\n\turl = https://global@host/global.git\n",
+    )
+    .expect("write global config");
+    let run = run_in(&f, "A/sub", &["init"]);
+    run.ok();
+    let store = canonicalize(&f.path("A/.rbd"));
+    assert_eq!(run.stdout, first_run_text(&store, "a"));
+    assert_created_store(&f, "A/.rbd", "a");
+    let data = store.join("data");
+    let listed = f
+        .git(&data, &["config", "--local", "--list"])
+        .expect("list the data config");
+    assert!(
+        !listed.contains("remote.origin.url"),
+        "a global remote.origin.url must not be adopted: {listed}"
+    );
+
+    // The rerun path reads the data repository's local config only as well:
+    // the store records `remote: origin` and its data repository has no
+    // origin, while the global config does.
+    std::fs::write(
+        store.join("config.yaml"),
+        "schema_version: 1\nprefix: a\nremote: origin\nbranch: rbd-data\n",
+    )
+    .expect("write config.yaml");
+    let rerun = run_in(&f, "A/sub", &["init", "--json"]);
+    let data_json = rerun.data();
+    assert_eq!(data_json["remote"], serde_json::Value::Null);
+    assert_eq!(data_json["sync_available"], false);
 }

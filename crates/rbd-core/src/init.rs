@@ -19,8 +19,10 @@ use crate::config::{
 use crate::error::{Error, Result};
 use crate::git::{git_command, git_stdout_allow_failure};
 use crate::resolve::{
-    account_home_dir, canonicalize, classify_rbd, find_jj_workspace, resolve_jj_primary,
-    resolve_with, shared_store_from_git, GitCliProbe, GitProbe, RbdDir, ResolveRequest,
+    account_home_dir, canonicalize, classify_rbd, explicit_no_store_prefix, explicit_root_hint,
+    find_jj_workspace, home_store_allowed, is_linked_worktree, path_eq, resolve_for_init,
+    resolve_jj_primary, shared_store_from_git, GitCliProbe, GitProbe, InitResolution, RbdDir,
+    ResolveRequest,
 };
 use crate::store::{open_store, OpenMode};
 use crate::url::{redact_url, redact_urls};
@@ -107,6 +109,16 @@ pub struct InitOutcome {
     pub redirected_from: Option<PathBuf>,
 }
 
+/// `RBD_DIR` with an empty value treated as unset (as `HOME` is): an exported
+/// but empty value must not name the cwd itself as the store directory.
+fn env_dir_path(options: &InitOptions) -> Option<PathBuf> {
+    options
+        .env_dir
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Create the store for `options`, or report the store resolution already
 /// found (design doc sections 3.2 and 4b). Uses the real git probe.
 pub fn init_store(options: &InitOptions) -> Result<InitOutcome> {
@@ -137,15 +149,15 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
     }
     let cwd = canonicalize(&options.cwd);
     let project_root = project_root_for(&cwd, probe);
-    let env_dir: Option<PathBuf> = options.env_dir.clone().map(PathBuf::from);
+    let env_dir = env_dir_path(options);
     let request = ResolveRequest {
         cwd: cwd.clone(),
         dir_flag: options.dir_flag.clone(),
         env_dir: env_dir.clone(),
     };
     let home = account_home_dir();
-    let missing = match resolve_with(&request, probe, home.as_deref()) {
-        Ok(resolved) => {
+    let failed = match resolve_for_init(&request, probe, home.as_deref())? {
+        InitResolution::Found(resolved) => {
             return rerun_outcome(
                 options,
                 &resolved.store,
@@ -153,8 +165,8 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
                 &project_root,
             );
         }
-        Err(Error::NotFound(message)) => message,
-        Err(other) => return Err(other),
+        InitResolution::NothingFound => None,
+        InitResolution::Failed(err) => Some(err),
     };
 
     let explicit: Option<&str> = if options.dir_flag.is_some() {
@@ -165,6 +177,20 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
         None
     };
     let target = init_placement(options, &cwd, probe)?;
+    // D9: an automatic placement at `$HOME/.rbd` would never be adopted by
+    // the resolver unless the repository root is the home directory itself,
+    // so refuse to create it. An explicit `--dir`/`RBD_DIR` may name it (D7).
+    if explicit.is_none() {
+        if let Some(home) = home.as_deref() {
+            let home_rbd = home.join(".rbd");
+            if path_eq(&target, &home_rbd) && !home_store_allowed(&cwd, probe, home) {
+                return Err(Error::Usage(format!(
+                    "refusing to create a store at {}: ~/.rbd is never adopted from the account home directory; set RBD_DIR or pass --dir to name a store",
+                    home_rbd.display()
+                )));
+            }
+        }
+    }
     let target_kind = classify_rbd(&target);
 
     // A `.rbd` redirect stub whose target is missing or not a store (a working
@@ -179,12 +205,8 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
         )));
     }
 
-    // Only a plain "nothing found" answer licenses creating a store; any other
-    // resolution failure (a broken redirect reached during the walk, an
-    // unresolvable jj pointer) is reported as it is.
-    if !missing.starts_with("no rbd store found from") && !missing.starts_with("no store found at ")
-    {
-        return Err(Error::NotFound(missing));
+    if let Some(err) = failed {
+        return Err(err);
     }
 
     match target_kind {
@@ -194,13 +216,10 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
         RbdDir::Broken => {
             if !is_empty_dir(&target) {
                 if let Some(source) = explicit {
-                    let dot_rbd = target.join(".rbd");
-                    if matches!(classify_rbd(&dot_rbd), RbdDir::Store | RbdDir::Stub(_)) {
+                    if let Some(hint) = explicit_root_hint(&target) {
                         return Err(Error::Usage(format!(
-                            "no store found at {} (set by {}); did you mean {}?",
-                            target.display(),
-                            source,
-                            dot_rbd.display()
+                            "{}{hint}",
+                            explicit_no_store_prefix(&target, source)
                         )));
                     }
                     return Err(Error::Usage(format!(
@@ -222,26 +241,33 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
 
 /// The placement path for a new store (D13, section 3.2): the explicit
 /// `--dir`/`RBD_DIR` directory itself, the shared store of the git repository
-/// found from `cwd`, `<primary>/.rbd` for a jj secondary workspace, or
+/// found from `cwd`, `<primary>/.rbd` for a jj secondary workspace,
+/// `<workspace root>/.rbd` for a primary jj workspace with no git answer, or
 /// `<cwd>/.rbd` outside any repository.
 pub(crate) fn init_placement(
     options: &InitOptions,
     cwd: &Path,
     probe: &dyn GitProbe,
 ) -> Result<PathBuf> {
-    if let Some(raw) = options
-        .dir_flag
-        .as_deref()
-        .or_else(|| options.env_dir.as_deref().map(Path::new))
-    {
+    if let Some(raw) = options.dir_flag.clone().or_else(|| env_dir_path(options)) {
         // The named directory is the store itself: no `.rbd` suffix and no
         // layout lookup; a relative path is resolved against the cwd.
-        return Ok(canonicalize(&join_cwd(cwd, raw)));
+        return Ok(canonicalize(&join_cwd(cwd, &raw)));
     }
-    if let Some(info) = probe.probe(cwd) {
+    let raw_git = probe.probe(cwd);
+    let jj = find_jj_workspace(cwd);
+    let jj_secondary = jj.as_ref().is_some_and(|workspace| workspace.is_secondary);
+    // D2: a bare-container or plain-repository git answer from inside a jj
+    // secondary workspace does not count; the jj pointer rule applies. A
+    // colocated linked-worktree answer still lets git win.
+    let git = match raw_git {
+        Some(info) if jj_secondary && !is_linked_worktree(&info) => None,
+        other => other,
+    };
+    if let Some(info) = git {
         return Ok(shared_store_from_git(&info));
     }
-    if let Some(workspace) = find_jj_workspace(cwd) {
+    if let Some(workspace) = jj {
         if workspace.is_secondary {
             let primary = resolve_jj_primary(&workspace)?;
             return Ok(match probe.probe(&primary) {
@@ -249,6 +275,7 @@ pub(crate) fn init_placement(
                 None => primary.join(".rbd"),
             });
         }
+        return Ok(workspace.root.join(".rbd"));
     }
     Ok(cwd.join(".rbd"))
 }
@@ -340,12 +367,15 @@ fn select_remote(
     Ok(url.map(|url| resolve_remote_url(&url, project_root)))
 }
 
-/// `git config --get remote.origin.url` of the repository `cwd` is in, run in
-/// the probe's common directory so a bare container works too.
+/// `git config --local --get remote.origin.url` of the repository `cwd` is
+/// in, run in the probe's common directory so a bare container works too. The
+/// global and system git config are never consulted.
 fn inferred_origin_url(cwd: &Path, probe: &dyn GitProbe) -> Option<String> {
     let info = probe.probe(cwd)?;
-    let url =
-        git_stdout_allow_failure(&info.common_dir, &["config", "--get", "remote.origin.url"])?;
+    let url = git_stdout_allow_failure(
+        &info.common_dir,
+        &["config", "--local", "--get", "remote.origin.url"],
+    )?;
     if url.is_empty() {
         None
     } else {
@@ -354,7 +384,7 @@ fn inferred_origin_url(cwd: &Path, probe: &dyn GitProbe) -> Option<String> {
 }
 
 /// The URL a store records in its data repository's `remote.origin.url`, read
-/// unredacted (D16).
+/// unredacted (D16) from that repository's local config only.
 fn recorded_remote_url(store: &Path) -> Option<String> {
     let data = store.join("data");
     // Only trust the store's own data repository: without its `.git`, git
@@ -362,7 +392,8 @@ fn recorded_remote_url(store: &Path) -> Option<String> {
     if !data.join(".git").exists() {
         return None;
     }
-    let url = git_stdout_allow_failure(&data, &["config", "--get", "remote.origin.url"])?;
+    let url =
+        git_stdout_allow_failure(&data, &["config", "--local", "--get", "remote.origin.url"])?;
     if url.is_empty() {
         None
     } else {
@@ -845,9 +876,10 @@ fn run_git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
         stderr
     };
     Err(Error::Unexpected(format!(
-        "git {} failed in {}: {detail}",
-        args.join(" "),
-        dir.display()
+        "git {} failed in {}: {}",
+        redact_urls(&args.join(" ")),
+        dir.display(),
+        redact_urls(&detail)
     )))
 }
 
@@ -1022,12 +1054,14 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, is_local_path_url,
-        is_scp_like, lock_path_for_stage, normalize_remote_url, remote_change_message,
-        remote_unavailable, rerun_outcome, resolve_remote_url, InitOptions, PrefixSource,
+        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, init_placement,
+        is_local_path_url, is_scp_like, lock_path_for_stage, normalize_remote_url,
+        remote_change_message, remote_unavailable, rerun_outcome, resolve_remote_url, run_git,
+        InitOptions, PrefixSource,
     };
     use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
     use crate::error::Error;
+    use crate::resolve::{canonicalize, GitInfo, GitProbe};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1513,11 +1547,23 @@ mod tests {
         let root = temp_parent("recorded-origin");
         let project = root.join("project");
         std::fs::create_dir_all(&project).expect("create the project dir");
+        // Pin HOME to a fixture home whose global config also has an origin,
+        // so neither the project's nor the global config can supply the URL.
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("create the fixture home");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[remote \"origin\"]\n\turl = https://global@host/global.git\n",
+        )
+        .expect("write the global git config");
         for args in [
             vec!["init", "-q"],
             vec!["remote", "add", "origin", "https://token@host/project.git"],
         ] {
             let output = crate::git::git_command(&project, &args)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("run git");
             assert!(
@@ -1567,6 +1613,112 @@ mod tests {
             ),
             other => panic!("expected a usage error, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_git_redacts_credentials_in_its_error_message() {
+        let dir = temp_parent("run-git-redaction");
+        run_git(&dir, &["init", "-q"], &[]).expect("git init");
+        let err = run_git(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "--upload-pack=https://user:s3cret@host/r",
+            ],
+            &[],
+        )
+        .expect_err("an option-like remote URL must fail");
+        let message = match err {
+            Error::Unexpected(message) => message,
+            other => panic!("expected an unexpected error, got {other:?}"),
+        };
+        assert!(message.contains("https://***@host/r"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FixedProbe {
+        answers: Vec<(PathBuf, GitInfo)>,
+    }
+
+    impl GitProbe for FixedProbe {
+        fn probe(&self, dir: &Path) -> Option<GitInfo> {
+            let dir = canonicalize(dir);
+            self.answers
+                .iter()
+                .find(|(answer_dir, _)| crate::resolve::path_eq(answer_dir, &dir))
+                .map(|(_, info)| info.clone())
+        }
+    }
+
+    #[test]
+    fn init_placement_ignores_a_plain_git_answer_inside_a_jj_secondary() {
+        let root = temp_parent("jj-secondary-placement");
+        let primary = root.join("primary");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(primary.join(".jj").join("repo")).expect("primary .jj/repo");
+        std::fs::create_dir_all(workspace.join(".jj")).expect("ws .jj");
+        std::fs::write(
+            workspace.join(".jj").join("repo"),
+            "../../primary/.jj/repo\n",
+        )
+        .expect("write pointer");
+        let outer = root.join("outer");
+        let outer_git = outer.join(".git");
+        std::fs::create_dir_all(&outer_git).expect("outer git");
+        let probe = FixedProbe {
+            answers: vec![(
+                canonicalize(&workspace),
+                GitInfo {
+                    git_dir: outer_git.clone(),
+                    common_dir: outer_git.clone(),
+                    is_bare: false,
+                    toplevel: Some(canonicalize(&outer)),
+                },
+            )],
+        };
+        let options = InitOptions {
+            cwd: workspace.clone(),
+            dir_flag: None,
+            env_dir: None,
+            prefix: None,
+            remote: None,
+            local: false,
+        };
+        let target = init_placement(&options, &canonicalize(&workspace), &probe)
+            .expect("placement for a jj secondary");
+        assert_eq!(
+            target,
+            canonicalize(&primary).join(".rbd"),
+            "a plain git answer inside a jj secondary must not choose <outer>/.rbd"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_placement_uses_the_primary_jj_workspace_root_without_git() {
+        let root = temp_parent("jj-primary-placement");
+        let primary = root.join("primary");
+        let sub = primary.join("sub");
+        std::fs::create_dir_all(primary.join(".jj").join("repo")).expect("primary .jj/repo");
+        std::fs::create_dir_all(&sub).expect("sub");
+        let probe = FixedProbe {
+            answers: Vec::new(),
+        };
+        let options = InitOptions {
+            cwd: sub.clone(),
+            dir_flag: None,
+            env_dir: None,
+            prefix: None,
+            remote: None,
+            local: false,
+        };
+        let target =
+            init_placement(&options, &canonicalize(&sub), &probe).expect("placement for a primary");
+        assert_eq!(target, canonicalize(&primary).join(".rbd"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -57,3 +57,32 @@ fn redacts_multiple_urls_in_one_text() {
         "first https://***@one/x and second http://***@two/y?z=1 done"
     );
 }
+
+#[test]
+fn redacts_passwords_containing_unencoded_hash_or_question_mark() {
+    assert_eq!(
+        redact_url("https://user:p#ss@host/repo.git"),
+        "https://***@host/repo.git"
+    );
+    assert_eq!(
+        redact_url("https://user:p?ss@host/repo.git"),
+        "https://***@host/repo.git"
+    );
+    assert_eq!(
+        redact_urls("fatal: unable to access 'https://user:p#ss@host/r.git': failed"),
+        "fatal: unable to access 'https://***@host/r.git': failed"
+    );
+}
+
+#[test]
+fn leaves_an_at_sign_in_a_path_or_query_unchanged() {
+    assert_eq!(redact_url("https://host/a@b"), "https://host/a@b");
+    assert_eq!(
+        redact_url("https://host/repo.git?user=a@b"),
+        "https://host/repo.git?user=a@b"
+    );
+    assert_eq!(
+        redact_urls("see https://host/a@b and https://host/x?u=a@b done"),
+        "see https://host/a@b and https://host/x?u=a@b done"
+    );
+}

@@ -373,6 +373,7 @@ pub fn layout_j2(f: &Fixture) -> Result<(), String> {
 /// anywhere.
 pub fn layout_j3(f: &Fixture) -> Result<(), String> {
     f.mkdir("J/main/.jj/repo")?;
+    f.mkdir("J/main/sub")?;
     f.mkdir("J/ws/sub")?;
     f.write("J/ws/.jj/repo", "../../main/.jj/repo\n")
 }

@@ -221,7 +221,7 @@ impl ResolveRequest {
         ResolveRequest {
             cwd,
             dir_flag,
-            env_dir: env_dir.map(PathBuf::from),
+            env_dir: env_dir.filter(|value| !value.is_empty()).map(PathBuf::from),
         }
     }
 }
@@ -344,6 +344,20 @@ pub(crate) fn follow_redirect(target: &Path, stub: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// The D7 error prefix when an explicit `--dir`/`RBD_DIR` directory is not a
+/// store: `no store found at <dir> (set by <source>)`.
+pub(crate) fn explicit_no_store_prefix(named: &Path, source: &str) -> String {
+    format!("no store found at {} (set by {source})", named.display())
+}
+
+/// The D7 `did you mean <dir>/.rbd?` hint when an explicit directory names a
+/// project root that holds a `.rbd` store or pointer stub.
+pub(crate) fn explicit_root_hint(named: &Path) -> Option<String> {
+    let dot_rbd = named.join(".rbd");
+    matches!(classify_rbd(&dot_rbd), RbdDir::Store | RbdDir::Stub(_))
+        .then(|| format!("; did you mean {}?", dot_rbd.display()))
+}
+
 /// The shared store location from a git answer (step 3): `<parent>/.rbd` when
 /// the common directory is named `.git`, otherwise `<common>/.rbd` (a true
 /// bare repository).
@@ -382,14 +396,69 @@ pub fn resolve_store(request: &ResolveRequest) -> Result<WhereOutput> {
     Ok(WhereOutput::new(resolved, cwd))
 }
 
+/// How resolution ended (internal): a found store, or one of the two
+/// "nothing found" outcomes `init` may act on.
+enum Outcome {
+    Found(Resolved),
+    /// Step 7: nothing was found anywhere.
+    NothingFound {
+        message: String,
+    },
+    /// Step 1 (D7): the explicit `--dir`/`RBD_DIR` directory is not a store.
+    ExplicitMissing {
+        message: String,
+    },
+}
+
+/// What resolving for `init` produced (D13): a found store, nothing found
+/// (which licenses placing and creating a new store), or a `NotFound`
+/// resolution failure `init` reports after its own placement checks.
+pub(crate) enum InitResolution {
+    Found(Resolved),
+    NothingFound,
+    /// A `NotFound` resolution failure (a broken redirect reached in the walk,
+    /// an unresolvable jj pointer). `init` still classifies the placement path
+    /// first, so a broken redirect stub there gets its own usage error (D13).
+    Failed(Error),
+}
+
+/// Resolve for `init` (D13): a structured "nothing found" signal instead of
+/// error-text matching.
+pub(crate) fn resolve_for_init(
+    request: &ResolveRequest,
+    probe: &dyn GitProbe,
+    home: Option<&Path>,
+) -> Result<InitResolution> {
+    match resolve_outcome(request, probe, home) {
+        Ok(Outcome::Found(resolved)) => Ok(InitResolution::Found(resolved)),
+        Ok(Outcome::NothingFound { .. }) | Ok(Outcome::ExplicitMissing { .. }) => {
+            Ok(InitResolution::NothingFound)
+        }
+        Err(Error::NotFound(message)) => Ok(InitResolution::Failed(Error::NotFound(message))),
+        Err(other) => Err(other),
+    }
+}
+
 /// Resolve the store against an injected git probe and home directory (the
-/// test seam). Implements steps 1-4, 6 and 7 of the algorithm; jj pointer
-/// resolution (step 5) is a later step.
+/// test seam). Implements the algorithm of section 3.
 pub fn resolve_with(
     request: &ResolveRequest,
     probe: &dyn GitProbe,
     home: Option<&Path>,
 ) -> Result<Resolved> {
+    match resolve_outcome(request, probe, home)? {
+        Outcome::Found(resolved) => Ok(resolved),
+        Outcome::NothingFound { message } | Outcome::ExplicitMissing { message } => {
+            Err(Error::NotFound(message))
+        }
+    }
+}
+
+fn resolve_outcome(
+    request: &ResolveRequest,
+    probe: &dyn GitProbe,
+    home: Option<&Path>,
+) -> Result<Outcome> {
     let cwd = canonicalize(&request.cwd);
     let home = home.map(canonicalize);
     let context = Context::new(&cwd, probe);
@@ -400,7 +469,13 @@ pub fn resolve_with(
         .dir_flag
         .as_deref()
         .map(|path| (path, "--dir"))
-        .or_else(|| request.env_dir.as_deref().map(|path| (path, "RBD_DIR")))
+        .or_else(|| {
+            request
+                .env_dir
+                .as_deref()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| (path, "RBD_DIR"))
+        })
     {
         let named = canonicalize(&join_cwd(&cwd, raw));
         match classify_rbd(&named) {
@@ -423,12 +498,11 @@ pub fn resolve_with(
             }
             RbdDir::Broken | RbdDir::Absent => {}
         }
-        let mut message = format!("no store found at {} (set by {source})", named.display());
-        let dot_rbd = named.join(".rbd");
-        if matches!(classify_rbd(&dot_rbd), RbdDir::Store | RbdDir::Stub(_)) {
-            message.push_str(&format!("; did you mean {}?", dot_rbd.display()));
+        let mut message = explicit_no_store_prefix(&named, source);
+        if let Some(hint) = explicit_root_hint(&named) {
+            message.push_str(&hint);
         }
-        return Err(Error::NotFound(message));
+        return Ok(Outcome::ExplicitMissing { message });
     }
 
     let mut skipped: Vec<PathBuf> = Vec::new();
@@ -568,7 +642,7 @@ pub fn resolve_with(
             ));
         }
     }
-    Err(Error::NotFound(message))
+    Ok(Outcome::NothingFound { message })
 }
 
 struct Found {
@@ -621,8 +695,21 @@ impl Context {
     }
 }
 
-fn is_linked_worktree(info: &GitInfo) -> bool {
+pub(crate) fn is_linked_worktree(info: &GitInfo) -> bool {
     !info.is_bare && !path_eq(&info.git_dir, &info.common_dir)
+}
+
+/// Whether D9 allows adopting `~/.rbd` from `cwd`: only when the repository
+/// (or jj workspace) root is the account home directory itself (a dotfiles
+/// repository). Mirrors the resolver's own rule so `init` does not create a
+/// store the resolver would never adopt.
+pub(crate) fn home_store_allowed(cwd: &Path, probe: &dyn GitProbe, home: &Path) -> bool {
+    let cwd = canonicalize(cwd);
+    let home = canonicalize(home);
+    Context::new(&cwd, probe)
+        .boundary
+        .as_deref()
+        .is_some_and(|boundary| path_eq(boundary, &home))
 }
 
 /// A jj workspace found from the working directory (D2): the nearest
@@ -739,14 +826,14 @@ fn check_candidate(
 }
 
 /// Load the prefix from the store's `config.yaml` and build the result.
-fn finish(found: Found) -> Result<Resolved> {
+fn finish(found: Found) -> Result<Outcome> {
     let config = Config::load(&found.store)?;
-    Ok(Resolved {
+    Ok(Outcome::Found(Resolved {
         data: canonicalize(&found.store.join("data")),
         store: found.store,
         prefix: config.prefix,
         kind: found.kind,
         resolved_by: found.resolved_by,
         redirected_from: found.redirected_from,
-    })
+    }))
 }
