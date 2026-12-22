@@ -9,6 +9,7 @@ mod git;
 pub mod ids;
 pub mod init;
 pub mod issues;
+pub mod readiness;
 pub mod resolve;
 pub mod store;
 pub mod time;
@@ -36,6 +37,7 @@ pub use issues::{
     ListFilter, NewIssue, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES,
     UPDATABLE_STATUSES,
 };
+pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
     ResolveRequest, Resolved, ResolvedBy, WhereOutput,

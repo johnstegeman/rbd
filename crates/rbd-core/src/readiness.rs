@@ -1,0 +1,143 @@
+//! Readiness (docs/design/readiness.md): the reasons an open issue is
+//! blocked, `ready` and `blocked` lists, and the digest's `blocked_by`.
+//!
+//! An open issue with no reason is ready; with at least one it is blocked.
+//! The reasons query 3.1 is the single definition; `blocked_by` comes from
+//! query 3.4 and carries direct reasons only.
+
+use std::collections::BTreeMap;
+
+use relate::Connection;
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::issues::{list_issues, opt_str, run, Digest, ListFilter};
+
+/// The reasons query, copied verbatim from readiness.md 3.1.
+const REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue {status: 'open'}) WHERE b.status <> 'closed'
+RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
+UNION ALL
+MATCH (i:Issue {status: 'open'})-[:WAITS_FOR]->(a:Issue) WHERE a.status <> 'closed'
+RETURN i.name AS issue, 'awaiting' AS kind, a.name AS ref
+UNION ALL
+MATCH (g:Gate)-[:GATES]->(i:Issue {status: 'open'}) WHERE g.state <> 'passed'
+RETURN i.name AS issue, 'gate' AS kind, g.name AS ref
+UNION ALL
+MATCH (p:Issue)-[:PARENT_OF*1..]->(i:Issue {status: 'open'})
+WHERE p.status <> 'closed' AND (
+        EXISTS { MATCH (b:Issue)-[:BLOCKS]->(p) WHERE b.status <> 'closed' }
+     OR EXISTS { MATCH (p)-[:WAITS_FOR]->(a:Issue) WHERE a.status <> 'closed' }
+     OR EXISTS { MATCH (g:Gate)-[:GATES]->(p) WHERE g.state <> 'passed' } )
+RETURN DISTINCT i.name AS issue, 'ancestor' AS kind, p.name AS ref
+UNION ALL
+MATCH (p:Issue {status: 'deferred'})-[:PARENT_OF*1..]->(i:Issue {status: 'open'})
+RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
+
+/// The digest `blocked_by` query, copied verbatim from readiness.md 3.4.
+const BLOCKED_BY_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE i.status <> 'closed' AND b.status <> 'closed'
+RETURN i.name AS issue, b.name AS ref
+UNION ALL
+MATCH (i:Issue)-[:WAITS_FOR]->(a:Issue) WHERE i.status <> 'closed' AND a.status <> 'closed'
+RETURN i.name AS issue, a.name AS ref
+UNION ALL
+MATCH (g:Gate)-[:GATES]->(i:Issue) WHERE i.status <> 'closed' AND g.state <> 'passed'
+RETURN i.name AS issue, g.name AS ref";
+
+/// One reason an open issue is blocked: its kind (`blocker`, `awaiting`,
+/// `gate`, `ancestor`, `deferred_ancestor`) and the id it points at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Reason {
+    pub kind: String,
+    pub id: String,
+}
+
+/// One blocked issue: the digest fields plus its sorted, deduplicated reasons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockedIssue {
+    #[serde(flatten)]
+    pub digest: Digest,
+    pub reasons: Vec<Reason>,
+}
+
+/// The open issues with no reason, in `list` order, `limit` applied after
+/// ordering. No default limit.
+pub fn ready_issues(conn: &mut Connection, limit: Option<usize>) -> Result<Vec<Digest>> {
+    let reasons = reasons_map(conn)?;
+    let mut digests = list_issues(
+        conn,
+        &ListFilter {
+            status: Some("open".to_string()),
+            ..ListFilter::default()
+        },
+    )?;
+    digests.retain(|digest| !reasons.contains_key(&digest.id));
+    if let Some(limit) = limit {
+        digests.truncate(limit);
+    }
+    Ok(digests)
+}
+
+/// Every open issue with at least one reason, in `list` order, each with its
+/// reasons sorted by (kind, id) and deduplicated.
+pub fn blocked_issues(conn: &mut Connection) -> Result<Vec<BlockedIssue>> {
+    let reasons = reasons_map(conn)?;
+    let digests = list_issues(
+        conn,
+        &ListFilter {
+            status: Some("open".to_string()),
+            ..ListFilter::default()
+        },
+    )?;
+    let mut blocked = Vec::new();
+    for digest in digests {
+        if let Some(issue_reasons) = reasons.get(&digest.id) {
+            blocked.push(BlockedIssue {
+                digest,
+                reasons: issue_reasons.clone(),
+            });
+        }
+    }
+    Ok(blocked)
+}
+
+/// Issue id → sorted, deduplicated direct blocker ids for the whole graph
+/// (readiness.md 3.4). Closed issues are absent.
+pub(crate) fn blocked_by_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    let rows = run(conn, BLOCKED_BY_QUERY, BTreeMap::new())?;
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &rows.rows {
+        let (Some(issue), Some(reference)) =
+            (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
+        else {
+            continue;
+        };
+        map.entry(issue).or_default().push(reference);
+    }
+    for references in map.values_mut() {
+        references.sort();
+        references.dedup();
+    }
+    Ok(map)
+}
+
+/// Issue id → its reasons for the whole graph (readiness.md 3.1), each list
+/// sorted by (kind, id) and deduplicated.
+pub(crate) fn reasons_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<Reason>>> {
+    let rows = run(conn, REASONS_QUERY, BTreeMap::new())?;
+    let mut map: BTreeMap<String, Vec<Reason>> = BTreeMap::new();
+    for row in &rows.rows {
+        let (Some(issue), Some(kind), Some(id)) = (
+            row.first().and_then(opt_str),
+            row.get(1).and_then(opt_str),
+            row.get(2).and_then(opt_str),
+        ) else {
+            continue;
+        };
+        map.entry(issue).or_default().push(Reason { kind, id });
+    }
+    for reasons in map.values_mut() {
+        reasons.sort();
+        reasons.dedup();
+    }
+    Ok(map)
+}

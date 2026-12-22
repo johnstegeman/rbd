@@ -1031,6 +1031,7 @@ dependencies = [
  "relate",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2",
 ]
 

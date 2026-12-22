@@ -215,11 +215,11 @@ pub fn resolve_actor(
 
 // --- Value helpers ---------------------------------------------------------
 
-fn text(value: &str) -> Value {
+pub(crate) fn text(value: &str) -> Value {
     Value::String(Arc::from(value))
 }
 
-fn opt_str(value: &Value) -> Option<String> {
+pub(crate) fn opt_str(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.to_string()),
         _ => None,
@@ -240,7 +240,7 @@ fn list_of_strings(value: &Value) -> Vec<String> {
     }
 }
 
-fn run(
+pub(crate) fn run(
     conn: &mut Connection,
     cypher: &str,
     params: BTreeMap<String, Value>,
@@ -530,6 +530,10 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
 
     let edges = read_edges(conn, &id)?;
     let parent = edges.parent_of.inbound.first().map(|edge| edge.id.clone());
+    let blocked_by = crate::readiness::blocked_by_map(conn)?
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
 
     Ok(FullIssue {
         id: id.to_string(),
@@ -552,7 +556,7 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
         claimed_by: opt_str(cell(16)),
         claimed_at: opt_str(cell(17)),
         parent,
-        blocked_by: Vec::new(), // TODO(step 4): ids of open BLOCKS/WAITS_FOR blockers
+        blocked_by,
         edges,
         comment_count: 0, // TODO(step 6): ON edges from Comment notes
     })
@@ -684,7 +688,7 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
             type_,
             assignee,
             parent: None,
-            blocked_by: Vec::new(), // TODO(step 4)
+            blocked_by: Vec::new(),
         };
         picked.push((priority, created_at, digest));
     }
@@ -699,8 +703,10 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     }
 
     let parents = parent_map(conn)?;
+    let blocked_by = crate::readiness::blocked_by_map(conn)?;
     for digest in &mut digests {
         digest.parent = parents.get(&digest.id).cloned();
+        digest.blocked_by = blocked_by.get(&digest.id).cloned().unwrap_or_default();
     }
     Ok(digests)
 }
@@ -717,7 +723,15 @@ fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
         if let (Some(child), Some(parent)) =
             (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
         {
-            map.insert(child, parent);
+            // An issue has at most one parent; when a merge leaves two edges,
+            // the digest reports the lowest parent id.
+            map.entry(child)
+                .and_modify(|current| {
+                    if parent < *current {
+                        *current = parent.clone();
+                    }
+                })
+                .or_insert(parent);
         }
     }
     Ok(map)
@@ -941,6 +955,7 @@ fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         .first()
         .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
     let parents = parent_map(conn)?;
+    let blocked_by = crate::readiness::blocked_by_map(conn)?;
     Ok(Digest {
         id: id.to_string(),
         title: row.first().and_then(opt_str).unwrap_or_default(),
@@ -952,15 +967,15 @@ fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
             .unwrap_or_else(|| DEFAULT_TYPE.to_string()),
         assignee: row.get(4).and_then(opt_str),
         parent: parents.get(id).cloned(),
-        blocked_by: Vec::new(), // TODO(step 4)
+        blocked_by: blocked_by.get(id).cloned().unwrap_or_default(),
     })
 }
 
-fn texts(values: &[String]) -> Vec<Value> {
+pub(crate) fn texts(values: &[String]) -> Vec<Value> {
     values.iter().map(|value| text(value)).collect()
 }
 
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+pub(crate) fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
     pairs
         .iter()
         .map(|(key, value)| (key.to_string(), value.clone()))
