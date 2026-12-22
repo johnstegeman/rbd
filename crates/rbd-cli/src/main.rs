@@ -6,10 +6,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    close_issue, create_issue, git_user_name, init_store, list_issues, now_rfc3339_millis,
-    reopen_issue, resolve_actor, resolve_store, show_issue, update_issue, with_store_read,
-    with_store_write, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate,
-    ListFilter, NewIssue, ResolveRequest, WhereOutput,
+    blocked_issues, close_issue, create_issue, dep_add, dep_list, dep_remove, git_user_name,
+    init_store, list_issues, now_rfc3339_millis, ready_issues, reopen_issue, resolve_actor,
+    resolve_store, show_issue, update_issue, with_store_read, with_store_write, Digest, EdgeRef,
+    Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
+    ResolveRequest, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -159,6 +160,39 @@ enum Command {
         /// The issue id.
         id: String,
     },
+    /// Add, remove or list dependency edges.
+    Dep {
+        #[command(subcommand)]
+        command: DepCommand,
+    },
+    /// List the open issues that are ready to pick up.
+    Ready {
+        /// Stop after this many issues.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// List the open issues that are blocked, with the reasons.
+    Blocked,
+}
+
+#[derive(Subcommand)]
+enum DepCommand {
+    /// Add an edge from one issue to another.
+    Add {
+        from: String,
+        #[arg(value_name = "TYPE")]
+        type_: String,
+        to: String,
+    },
+    /// Remove an edge.
+    Rm {
+        from: String,
+        #[arg(value_name = "TYPE")]
+        type_: String,
+        to: String,
+    },
+    /// List the edges of one issue.
+    List { id: String },
 }
 
 fn run() -> Result<(), Error> {
@@ -259,6 +293,13 @@ fn run() -> Result<(), Error> {
         ),
         Some(Command::Close { id, reason }) => cmd_close(&cli, id, reason.clone()),
         Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
+        Some(Command::Dep { command }) => match command {
+            DepCommand::Add { from, type_, to } => cmd_dep_add(&cli, from, type_, to),
+            DepCommand::Rm { from, type_, to } => cmd_dep_rm(&cli, from, type_, to),
+            DepCommand::List { id } => cmd_dep_list(&cli, id),
+        },
+        Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
+        Some(Command::Blocked) => cmd_blocked(&cli),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -362,10 +403,7 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<(), Error> {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
         for digest in &digests {
-            println!(
-                "{} {} p{} {} {}",
-                digest.id, digest.status, digest.priority, digest.type_, digest.title
-            );
+            print_digest_line(digest);
         }
     }
     Ok(())
@@ -410,6 +448,134 @@ fn cmd_reopen(cli: &Cli, id: &str) -> Result<(), Error> {
         println!("reopened {}", digest.id);
     }
     Ok(())
+}
+
+/// `rbd dep add`: one transaction; the text form says whether the edge is new.
+fn cmd_dep_add(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let edge = with_store_write(&where_out.data, |conn| {
+        dep_add(conn, from, type_, to, &actor, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&edge).to_json());
+    } else if edge.changed {
+        println!("added {} {} {}", edge.from, edge.type_, edge.to);
+    } else {
+        println!("exists {} {} {}", edge.from, edge.type_, edge.to);
+    }
+    Ok(())
+}
+
+/// `rbd dep rm`: one transaction.
+fn cmd_dep_rm(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let edge = with_store_write(&where_out.data, |conn| {
+        dep_remove(conn, from, type_, to, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&edge).to_json());
+    } else {
+        println!("removed {} {} {}", edge.from, edge.type_, edge.to);
+    }
+    Ok(())
+}
+
+/// `rbd dep list`: one issue's edges.
+fn cmd_dep_list(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let edges = with_store_read(&where_out.data, |conn| dep_list(conn, id))?;
+    if cli.json {
+        println!("{}", Envelope::success(&edges).to_json());
+    } else {
+        print_edges(&edges);
+    }
+    Ok(())
+}
+
+/// `rbd ready`: open digests with no reason, in `list` order.
+fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, limit))?;
+    if cli.json {
+        println!("{}", Envelope::success(&digests).to_json());
+    } else {
+        for digest in &digests {
+            print_digest_line(digest);
+        }
+    }
+    Ok(())
+}
+
+/// `rbd blocked`: open digests with their reasons, in `list` order.
+fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let blocked = with_store_read(&where_out.data, blocked_issues)?;
+    if cli.json {
+        println!("{}", Envelope::success(&blocked).to_json());
+    } else {
+        for issue in &blocked {
+            let mut line = digest_line(&issue.digest);
+            if !issue.reasons.is_empty() {
+                let reasons: Vec<String> = issue
+                    .reasons
+                    .iter()
+                    .map(|reason| format!("{}: {}", reason.kind, reason.id))
+                    .collect();
+                line.push_str(&format!(" ({})", reasons.join(", ")));
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
+fn digest_line(digest: &Digest) -> String {
+    format!(
+        "{} {} p{} {} {}",
+        digest.id, digest.status, digest.priority, digest.type_, digest.title
+    )
+}
+
+/// Print one `list` digest line.
+fn print_digest_line(digest: &Digest) {
+    println!("{}", digest_line(digest));
+}
+
+/// Print one issue's edges: one line per edge type that has any, in the
+/// canonical type order, with `out:` and `in:` ids.
+fn print_edges(edges: &Edges) {
+    for (name, sides) in [
+        ("BLOCKS", &edges.blocks),
+        ("WAITS_FOR", &edges.waits_for),
+        ("PARENT_OF", &edges.parent_of),
+        ("RELATED", &edges.related),
+        ("DISCOVERED_FROM", &edges.discovered_from),
+        ("GATES", &edges.gates),
+        ("ON", &edges.on),
+    ] {
+        let mut line = String::from(name);
+        if !sides.outbound.is_empty() {
+            line.push_str(&format!(" out: {}", join_edge_ids(&sides.outbound)));
+        }
+        if !sides.inbound.is_empty() {
+            line.push_str(&format!(" in: {}", join_edge_ids(&sides.inbound)));
+        }
+        if line != name {
+            println!("{line}");
+        }
+    }
+}
+
+/// The ids of edge entries joined with `, `.
+fn join_edge_ids(refs: &[EdgeRef]) -> String {
+    refs.iter()
+        .map(|edge| edge.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The text form of `init` (section 4b): the result line goes to stdout, a
