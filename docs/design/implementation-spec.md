@@ -32,20 +32,22 @@ Dependencies: relate from crates.io, pinned as `relate = { version = "1.7.0", de
 
 ## 2. Store resolution (verified against bd)
 
-bd resolves its workspace in this order, and rbd follows the same order with `.rbd` in place of `.beads`:
+The full algorithm, decisions and 70-odd test scenarios are in `store-resolution-tests.md` (decided in ADR 0003); this section is the summary. rbd follows bd's resolution (read from bd's source) with `.rbd` in place of `.beads`, and departs from it only where noted.
 
-1. **`RBD_DIR` environment variable (or `--dir`).** Authoritative. If it names a directory that is not a store, rbd reports "no store found" and does not walk up or fall back. (bd does the same; walking up after an explicit setting would bind an unrelated store.)
-2. **Walk up from the current directory** to the boundary, checking each directory for `.rbd`. The boundary is the worktree root for a linked worktree and the repository root otherwise. A user-level `~/.rbd` is skipped.
-3. **Shared location for linked worktrees.** Ask git for the common git directory (`git rev-parse --git-dir --git-common-dir`; they differ in a linked worktree). If the common directory is named `.git`, the shared store is `<parent of .git>/.rbd`. Otherwise, as in a true bare repository, it is `<common dir>/.rbd`.
+1. **`--dir`, then `RBD_DIR`.** Authoritative. The named directory (after following a redirect) must be a store, otherwise rbd reports "no store found" and does not walk up or fall back. If it names a project root that holds a `.rbd` store, the error says so.
+2. **Walk up** from the current directory to the boundary, checking each directory for `.rbd`. A working directory inside a store (for example `.rbd/data/Issue/`) resolves to that store. The boundary is the worktree root for a linked worktree and the repository root otherwise. The walk ends at the account home directory: `~/.rbd` is never accepted and nothing above `$HOME` is adopted, unless the repository root is the home directory itself.
+3. **Shared location through git.** Ask git for the common git directory (`git rev-parse --git-dir --git-common-dir`, relative output resolved by rbd, git's routing environment variables removed). If the common directory is named `.git`, the shared store is `<parent of .git>/.rbd`. Otherwise, as in a true bare repository, it is `<common dir>/.rbd`.
 4. **Extended walk** from the worktree root up to the main repository root.
+5. **jj pointer fallback** when git gives no answer: a jj secondary workspace's `.jj/repo` file names the primary's `.jj/repo`; the primary root is two levels above it, and step 3 is applied from there. rbd never runs `jj`.
+6. **Redirects.** A `.rbd` with no `config.yaml` and a `redirect` file (one path, relative to the project root, `#` comments allowed) is followed one level.
 
 Consequences:
 
-- With the layout used for `rbd` and `pi-whetstone` (a top-level folder holding `.git` and worktrees such as `main/`), the store is `<top-level folder>/.rbd`. It sits beside the worktrees, not inside any of them, so no ignore rule is needed. In an ordinary checkout, `rbd init` adds `.rbd` to `.git/info/exclude`.
-- **The PRD said "the primary checkout's `.rbd`". That is wrong for bare-repository layouts and is replaced by this rule.** This also settles the open question about the default store location.
-- **Deliberately simpler than bd:** rbd has no per-worktree store and no separate-database mode.
-- **Jujutsu (verified on the rbd repository and on pi-whetstone):** the project folder is a git repository with `bare = true` whose `.git` directory sits inside the folder, and `main/` is a git linked worktree that is also a jj workspace (a `.jj` directory beside a `.git` file). Git resolution therefore works unchanged: the common directory is `rbd/.git`, so the store is `rbd/.rbd`, beside `main/`. A jj secondary workspace created with `jj workspace add` has no `.git` in general, so git cannot answer there. In that case rbd reads `.jj/repo` (a file holding a path, relative to `.jj/`, to the primary workspace's `.jj/repo` directory, for example `../../main/.jj/repo`), takes the primary workspace root two levels above it, and applies the rule above from there. In pi-whetstone the secondary workspace `feat-0u5` also has a `.git` file, so the git rule resolves first and the jj pointer is only a fallback. A test covers both cases. A worktree-local `.rbd` is never created. bd's per-worktree `redirect` file is supported as one thing only: a file `.rbd/redirect` containing one path, followed one level, so a user can point a workspace at a shared store.
-- `rbd where` prints: store path, `redirected_from` if any, issue prefix, data checkout path, and whether the current directory is the primary checkout, a linked worktree, or outside git. With `--json` the same fields.
+- With the layout used for `rbd` and `pi-whetstone` (a top-level folder holding `.git` and worktrees such as `main/`), the store is `<top-level folder>/.rbd`. It sits beside the worktrees, not inside any of them. `rbd init` writes `.rbd/.gitignore` containing `*`, so the store ignores itself in git and jj and no file outside `.rbd` is edited.
+- **The PRD said "the primary checkout's `.rbd`". That is wrong for bare-repository layouts and is replaced by this rule.**
+- **Deliberately simpler than bd:** rbd has no per-worktree store (it never creates one; an existing one is found first by the walk-up and `doctor` warns about it) and no separate-database mode.
+- **Jujutsu:** colocated workspaces are a git repository or worktree with a `.jj` directory beside `.git`, so the git rules apply unchanged; since jj 0.46 secondary workspaces are colocated worktrees too. In the `rbd` and `pi-whetstone` layout `main/` is a git linked worktree that is also a jj workspace and the store is `rbd/.rbd`, beside `main/`. Older or `--no-colocate` secondary workspaces use the pointer in step 5. A pointer that cannot be resolved exits 3 and says to run `jj git colocation enable` or set `RBD_DIR`.
+- `rbd where` prints: store path, `redirected_from` if any, issue prefix, data checkout path, `kind` (primary, linked_worktree, bare_repository, jj_workspace, outside_repo), `resolved_by` (explicit, walk_up, git_common_dir, extended_walk, jj_pointer) and the working directory. With `--json` the same fields.
 
 ## 3. Store layout
 
@@ -54,6 +56,7 @@ Consequences:
   config.yaml          prefix, schema version, remote name, data branch name
   lock                 advisory lock file (section 8); relate's own writer lock is data/.relate.writer
   conflicts.jsonl      merge conflicts reported but not fatal
+  .gitignore           contains `*`: the store never appears in the project's git or jj status
   data/                the relate markdown vault AND a git working tree
     .git               independent single-branch clone of the project remote, branch rbd-data
                        (not a git worktree, so `git worktree list` and jj never see it)
@@ -240,7 +243,7 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 
 - Claim race: 20 processes, one winner.
 - Two-clone sync: concurrent edits to different issues merge cleanly; concurrent edits to one field resolve by the rule; delete versus modify keeps the file; wisps never reach the remote.
-- Worktrees: a bare-layout repository with two linked worktrees, an ordinary checkout, a jj workspace colocated with a git worktree, and a jj secondary workspace; every command run from the top, from each worktree, from a subdirectory and with `RBD_DIR` set resolves the expected store; `rbd where` reports it.
+- Worktrees: a bare-layout repository with two linked worktrees, an ordinary checkout, a jj workspace colocated with a git worktree, and a jj secondary workspace resolved through its pointer; every command run from the top, from each worktree, from a subdirectory and with `RBD_DIR` set resolves the expected store; `rbd where` reports it.
 - Agents in two worktrees writing at the same time: no lost writes, no exit 5 under normal load.
 
 **Spike order:** Spike 0 (language and binding, section 1), then Spike 1 (init, create, dep add, ready, show against a markdown store, plus the regression suite above), then the two-clone sync experiment.

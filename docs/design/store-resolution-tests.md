@@ -1,0 +1,166 @@
+# Store resolution: algorithm, `where` output and test scenarios
+
+Status: design for step 2 (bead rbd-n1v), decided in ADR 0003. The implementation bead (rbd-aoe) builds the resolver, `rbd init`, `rbd where` and the fixture generator from this document. It refines section 2 of `implementation-spec.md`; the spec is updated in the same change.
+
+Sources: bd's resolution code (`internal/beads/beads.go` and `internal/git/gitdir.go` in `~/Projects/_ai/beads`, read only), git's own output on the layouts below, and the layouts of `~/Projects/_ai/rbd` and `~/Projects/_ai/pi-whetstone`. Where this document departs from bd it says so and why. bd is mature: when in doubt, do what bd does.
+
+## 1. Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | The resolver shells out to `git`, behind a small `GitProbe` interface (git dir, common dir, bare flag, toplevel for a directory). No Rust git library in v0.1. It always resolves relative output itself (against the directory the command ran in) and never depends on `--path-format`. It removes git's routing variables from the child environment (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_NAMESPACE`, `GIT_PREFIX`; the implementer takes the full list from bd's `gitenv.ScrubRouting`). | `git` is a hard runtime requirement anyway (sync, merge driver). `git2` is a C library (ADR 0001); `gix` cannot replace the CLI for sync and its weight is unmeasured. The interface allows a later swap. Git prints relative paths (`../../.git`, or `.` from inside a bare repo), so one manual resolution path beats a version-dependent flag. A stray `GIT_DIR` must not redirect resolution. bd does the same. |
+| D2 | rbd never runs `jj`. Colocated jj workspaces resolve through git. For a jj secondary workspace that has no git worktree, it reads the `.jj/repo` pointer file the way bd does (section 3, step 5), and as a last resort exits 3 with a fix hint. | jj 0.46 (2026-10-07) colocates secondary workspaces by default, but workspaces made earlier, with `--no-colocate`, or with `git.colocate = false` still use the pointer, and bd supports them. |
+| D3 | Paths are canonicalised before they are compared: symlinks resolved, the Windows verbatim prefix (`\\?\`) removed, case differences on case-insensitive filesystems ignored. `where` prints the canonical path. | bd fixed a real bug here: `/var/...` against `/private/var/...` on macOS made its boundary check never match and the walk overshot the worktree root. |
+| D4 | `where --json` reports `resolved_by` (the rule that matched) and a `kind` of `primary`, `linked_worktree`, `bare_repository`, `jj_workspace` or `outside_repo`. | Debugging, and the spec's three kinds do not describe running from the top of the `rbd` layout. |
+| D5 | A working directory inside a store (for example `.rbd/data/Issue/`) resolves to that store. | `.rbd/data` is its own git clone, so without this rule an agent that `cd`s there gets "no store found". bd has no equivalent because its data is not a git clone. |
+| D6 | `rbd init` writes `.rbd/.gitignore` containing `*`. It does not edit `.git/info/exclude`. | The store then ignores itself in git and jj with no edit outside `.rbd`. bd's `.beads` is partly tracked; ours never is. |
+| D7 | An explicit `--dir` (which wins over `RBD_DIR`) or `RBD_DIR` is authoritative: the named directory is used, a redirect in it is followed one level (bd does the same), and nothing else is tried. If it names a project root that holds a `.rbd` store, the error says "did you mean `<dir>/.rbd`?". | Walking up after an explicit setting would bind an unrelated store. The hint follows bd (GH#7034). |
+| D8 | A worktree-local `.rbd` that is a store wins over the shared store (the walk-up runs before git is asked). rbd never creates one; `doctor` (step 7) warns about it. A `.rbd` that is not a store is skipped. | bd's "separate database" mode behaves the same, and bd also ignores a worktree-local directory that is not a real store. |
+| D9 | The walk-up ends at the account home directory: `~/.rbd` is never accepted, and nothing above `$HOME` is adopted, unless the repository root is the home directory itself (a dotfiles repository). A walk that starts outside `$HOME` goes up to the filesystem root. | Exactly bd's rule (GH#4402): a user-global store must not capture writes from unrelated directories. |
+| D10 | `.rbd/redirect` holds one path. Blank lines and `#` comments are ignored; the first other line is the path. A relative path is resolved from the parent of the `.rbd` directory (the project root), not from `.rbd`. The target must be a store. One level only: a redirect inside the target is ignored with a warning on stderr. | bd's contract (`FollowRedirect`). |
+
+Windows: all path handling uses `std::path` and accepts forward slashes and backslashes. Everything in this document applies on macOS, Linux and Windows.
+
+## 2. Terms
+
+- **Store**: a directory containing `config.yaml`. A `.rbd` directory with neither `config.yaml` nor a usable `redirect` is not a store and is skipped.
+- **Pointer stub**: a `.rbd` directory with no `config.yaml` but a `redirect` file (D10).
+- **Boundary**: where the walk-up stops. Inside git it is the worktree root (`git rev-parse --show-toplevel`). Inside a jj workspace with no git answer it is the workspace root (the nearest ancestor containing `.jj`). In a bare repository, or outside both, the walk continues until D9 stops it. bd excludes the boundary directory from its walk because its `.beads` is tracked in the repository and a worktree checkout carries a database-less copy; our store is never tracked, so the boundary directory is included.
+
+## 3. The algorithm
+
+Inputs: working directory `cwd`, `--dir`, `RBD_DIR`. Output: `{store, data, prefix, kind, resolved_by, redirected_from}` or exit 3.
+
+1. **Explicit (D7).** If `--dir` or `RBD_DIR` is set, the named directory, after following a redirect (D10), must be a store; otherwise exit 3 with `no store found at <path> (set by --dir|RBD_DIR)`, plus the hint when it applies. `resolved_by = explicit`.
+2. **Walk up.** First (D5): if `cwd` or any ancestor, regardless of the boundary, is a directory named `.rbd` that is a store, that is the hit. Then walk from `cwd` to the boundary inclusive, stopping early where D9 says: at each directory `d`, if `d/.rbd` is a store or a pointer stub, that is the hit. `resolved_by = walk_up`.
+3. **Git common directory.** Run the probe in `cwd` (D1). If git answers: `common` is the absolute, canonical common directory. If its final component is `.git`, the shared store is `<parent of common>/.rbd`; otherwise (a true bare repository) it is `<common>/.rbd`. A store or pointer stub there is the hit. `resolved_by = git_common_dir`.
+4. **Extended walk.** Only for a linked worktree: walk from the worktree root up to the primary root (the parent of `common` when it is named `.git`), checking each directory's `.rbd`. This matches only when a store sits between a nested worktree and its primary. `resolved_by = extended_walk`.
+5. **jj pointer fallback**, only when git gave no answer. Find the nearest ancestor of `cwd` containing a `.jj` directory. If `.jj/repo` is a file, this is a secondary workspace: read the path in it (relative to the `.jj` directory, or absolute); it names the primary workspace's `.jj/repo` directory, and the primary workspace root is two levels above it (example: `../../main/.jj/repo` from `ws/.jj` is `<top>/main/.jj/repo`, so the root is `<top>/main`). Apply step 3 from the primary root; if git gives no answer there, the store is `<primary root>/.rbd`. `resolved_by = jj_pointer`. If `.jj/repo` is a directory, this is a primary workspace and the walk-up (step 2, bounded by the `.jj` directory) already covered it. If the pointer cannot be resolved or the primary is missing, exit 3 with `this is a jj workspace whose primary workspace cannot be found; run jj git colocation enable (jj 0.46 or later), or set RBD_DIR`. rbd reads no jj file other than this pointer.
+6. **Redirect.** A hit that is a pointer stub is followed (D10); the target must be a store, otherwise exit 3 naming the target. `redirected_from` holds the stub. (Step 1 follows redirects too.)
+7. **Nothing found**: exit 3, `no rbd store found from <cwd>; run rbd init`. The message also names a `.rbd` that was passed over because it was not a store, and the skipped `~/.rbd` when D9 applied.
+
+`rbd init` creates the store where this algorithm would look: at the primary root (`<parent of common>/.rbd`, or `<common>/.rbd` for a true bare repository, or `<primary root>/.rbd` for a jj secondary), from whichever directory it is run. Outside any repository it creates `<cwd>/.rbd` (a local-only store; sync is unavailable).
+
+## 4. `rbd where`
+
+Text form: one `label: value` line per field. `--json` gives the envelope with:
+
+```json
+{
+  "store": "/work/rbd/.rbd",
+  "data": "/work/rbd/.rbd/data",
+  "prefix": "rbd",
+  "kind": "linked_worktree",
+  "resolved_by": "git_common_dir",
+  "redirected_from": null,
+  "cwd": "/work/rbd/main/crates"
+}
+```
+
+`kind`: `primary`, `linked_worktree`, `bare_repository`, `jj_workspace`, `outside_repo`. `resolved_by`: `explicit`, `walk_up`, `git_common_dir`, `extended_walk`, `jj_pointer`. Paths are absolute and canonical. `where` is the debugging tool for "why did it pick that store".
+
+## 5. Fixture layouts
+
+Every scenario runs in a fresh temporary directory `T`; nothing outside `T` is read or written, and the harness removes `GIT_*` variables (and sets `HOME` where a scenario says so). Stores are created with `rbd init` where it exists and otherwise by writing `config.yaml`. No test needs the `jj` binary: jj layouts are hand-built directories.
+
+| Layout | Shape | How it is built |
+|---|---|---|
+| **A** ordinary | `T/A` with `.git/` and `sub/deep/`; linked worktree at `T/A-wt` | `git init`, one commit, `git worktree add` |
+| **A2** nested worktree | linked worktree at `T/A/.worktrees/wt` | `git worktree add` |
+| **B** bare container (the `rbd` layout) | `T/B/.git` with `core.bare=true`; linked worktrees `T/B/main`, `T/B/feat` | `git init`, commit, `git config core.bare true`, `git worktree add --detach main`, `git worktree add feat` |
+| **C** true bare | `T/C.git` (bare); linked worktree `T/C-wt` | `git init --bare`, then add a worktree |
+| **N** nested repo | layout A with a second repository at `T/A/vendor/inner` | `git init` inside it |
+| **X** no repository | `T/X`, a plain directory | `mkdir` |
+| **J1** colocated jj | layout A plus an empty `.jj/` beside `.git/` | `mkdir .jj` |
+| **J2** jj in the container layout (the `pi-whetstone` layout) | layout B where `main` and `feat` also hold `.jj/`; `main/.jj/repo` is a directory, `feat/.jj/repo` is a file containing `../../main/.jj/repo`; both keep their `.git` file (`gitdir: <abs>/.git/worktrees/main`, and a relative `gitdir: ../.git/worktrees/feat`, as observed) | git worktrees first, then the `.jj` files |
+| **J3** jj without git | `T/J/main/.jj/repo` (a directory) and `T/J/ws/.jj/repo` (a file containing `../../main/.jj/repo`); no `.git` anywhere | files only |
+
+## 6. Scenarios
+
+Unless stated, the exit code is 0. "Store" is relative to `T`.
+
+### E: explicit, walk-up and the home directory (layout A with a store at `A/.rbd`)
+
+| ID | Setup and cwd | Expected | `resolved_by` | `kind` |
+|---|---|---|---|---|
+| E1 | cwd `A` | `A/.rbd` | walk_up | primary |
+| E2 | cwd `A/sub/deep` | `A/.rbd` | walk_up | primary |
+| E3 | cwd `A/.rbd` and `A/.rbd/data/Issue` (D5) | `A/.rbd` | walk_up | primary |
+| E4 | `RBD_DIR=A/.rbd`, cwd `A/sub` | `A/.rbd` | explicit | primary |
+| E5 | `RBD_DIR=T/missing` | exit 3, `no store found at ... (set by RBD_DIR)`; no fallback although `A/.rbd` exists | | |
+| E6 | `RBD_DIR=A` (a project root holding the store) | exit 3 with the "did you mean `A/.rbd`" hint | | |
+| E7 | `RBD_DIR=T/missing` and `--dir A/.rbd` | `A/.rbd` (the flag wins) | explicit | primary |
+| E8 | a broken `A/sub/.rbd` (no `config.yaml`, no `redirect`), cwd `A/sub` | `A/.rbd`; the broken directory is skipped | walk_up | primary |
+| E9 | `HOME=T/h`, store `T/h/.rbd`, repository `T/h/proj` without a store, cwd `T/h/proj` | exit 3; the message names the skipped `~/.rbd` | | |
+| E10 | same `HOME`, plain directory `T/h/plain`, cwd there | exit 3, same message | | |
+| E11 | `HOME=T/h` is itself a repository (dotfiles) with a store `T/h/.rbd`, cwd `T/h/sub` | `T/h/.rbd` | walk_up | primary |
+| E12 | `HOME=T/h`, a store at `T/.rbd` above home, cwd `T/h/plain` | exit 3 (the walk ends at home) | | |
+| E13 | `HOME=T/h`, plain directory `T/x` outside home, a store at `T/.rbd`, cwd `T/x` | `T/.rbd` | walk_up | outside_repo |
+| E14 | cwd reached through a symlink (a macOS `/var` versus `/private/var` style link; a junction on Windows) to `A/sub` | `A/.rbd`, printed as the canonical path | walk_up | primary |
+| E15 | `GIT_DIR` and `GIT_WORK_TREE` set in the environment to an unrelated repository, cwd `A-wt` (see W1) | same result as W1 | git_common_dir | linked_worktree |
+
+### W: git worktrees and bare repositories
+
+| ID | Layout and cwd | Expected | `resolved_by` | `kind` |
+|---|---|---|---|---|
+| W1 | A with linked worktree, cwd `A-wt` (store `A/.rbd`) | `A/.rbd` | git_common_dir | linked_worktree |
+| W2 | same, cwd `A-wt/sub` | `A/.rbd` | git_common_dir | linked_worktree |
+| W3 | A2, cwd `A/.worktrees/wt` | `A/.rbd` | git_common_dir | linked_worktree |
+| W4 | A2 with a store at `A/.worktrees/.rbd` and none at `A/.rbd` | `A/.worktrees/.rbd` | extended_walk | linked_worktree |
+| W5 | B (store `B/.rbd`), cwd `B` | `B/.rbd` | walk_up | bare_repository |
+| W6 | B, cwd `B/main` | `B/.rbd` | git_common_dir | linked_worktree |
+| W7 | B, cwd `B/main/x/y` and `B/feat` | `B/.rbd` from every directory | git_common_dir | linked_worktree |
+| W8 | B with a stray store `B/main/.rbd` | `B/main/.rbd` (D8) | walk_up | linked_worktree |
+| W9 | C (store `C.git/.rbd`), cwd `C.git` (git prints `.`; the name of the absolute path is not `.git`) | `C.git/.rbd` | walk_up | bare_repository |
+| W10 | C, cwd `C-wt` | `C.git/.rbd` | git_common_dir | linked_worktree |
+| W11 | N, inner repository without a store, cwd `A/vendor/inner` | exit 3 (an inner repository does not inherit the outer store) | | |
+| W12 | N with a store `A/vendor/inner/.rbd` | `A/vendor/inner/.rbd` | walk_up | primary |
+| W13 | A and B built under a directory whose name has spaces and non-ASCII characters | same results as E2 and W6 | | |
+
+### J: jujutsu (no `jj` binary needed)
+
+| ID | Layout and cwd | Expected | `resolved_by` | `kind` |
+|---|---|---|---|---|
+| J1 | J1 (colocated), cwd `J` and `J/sub`, store `J/.rbd` | `J/.rbd` | walk_up | primary |
+| J2 | J2 (store `B/.rbd`), cwd `main`, `feat` and subdirectories | `B/.rbd` from every directory (git answers first) | git_common_dir | linked_worktree |
+| J3 | J2 with `feat`'s `.git` file removed, cwd `feat` | `B/.rbd` (pointer to `main`, then step 3 from `main`) | jj_pointer | jj_workspace |
+| J4 | J3 (no git; store `J/main/.rbd`), cwd `J/ws` and `J/ws/sub` | `J/main/.rbd` | jj_pointer | jj_workspace |
+| J5 | J3, cwd `J/main` | `J/main/.rbd` | walk_up | jj_workspace |
+| J6 | J3 with the pointer written as an absolute path | same as J4 | jj_pointer | jj_workspace |
+| J7 | J3 with the pointer naming a missing primary | exit 3, the message names the pointer and `jj git colocation enable` | | |
+| J8 | J3 with no store anywhere, cwd `J/ws` | exit 3 `no rbd store found...; run rbd init` | | |
+
+### R: redirects
+
+| ID | Setup | Expected | `resolved_by` |
+|---|---|---|---|
+| R1 | `A/.rbd` is a stub whose `redirect` holds `../shared/.rbd` (relative to the project root `A`), and `T/shared/.rbd` is a store | `T/shared/.rbd`, `redirected_from = A/.rbd` | walk_up |
+| R2 | the same with an absolute path | same | walk_up |
+| R3 | `redirect` begins with a blank line and `#` comments before the path | same | walk_up |
+| R4 | `RBD_DIR=A/.rbd` where `A/.rbd` is a stub (D7) | `T/shared/.rbd` | explicit |
+| R5 | the target store also contains a `redirect` file | the target is used; a warning goes to stderr; the second redirect is ignored | walk_up |
+| R6 | the target holds no `config.yaml` (it is another stub) | exit 3, `redirect target is not a store`, names the target | |
+| R7 | the target directory does not exist | exit 3, names the target | |
+| R8 | an empty `redirect` file | the directory is skipped as not a store | |
+
+### O and I: other and `rbd init` placement
+
+| ID | Setup | Expected |
+|---|---|---|
+| O1 | layout X, `HOME` elsewhere, no store anywhere | exit 3, `no rbd store found from <cwd>; run rbd init` |
+| I1 | A, `init` from `A/sub` | creates `A/.rbd` (`config.yaml`, `lock`, `conflicts.jsonl`, `data/`, and `.gitignore` containing `*`); `git status` in `A` shows nothing new |
+| I2 | A with linked worktree, `init` from `A-wt` | creates `A/.rbd` (never inside the worktree) |
+| I3 | B, `init` from `B` and from `B/main` | creates `B/.rbd`, beside the worktrees |
+| I4 | C, `init` from `C-wt` | creates `C.git/.rbd` |
+| I5 | J3, `init` from `J/ws` | creates `J/main/.rbd` |
+| I6 | J1, `init` from `J` | creates `J/.rbd`; the self-ignoring `.gitignore` keeps it out of git |
+| I7 | X, `init` from `T/X` | creates `T/X/.rbd`; sync reports unavailable |
+| I8 | rerun `init` in any of I1 to I7 | no change, exit 0, says the store already exists |
+
+## 7. Acceptance for the implementation bead
+
+- Every scenario ID above is a test, table driven from one list, run on macOS, Linux and Windows. A scenario that cannot run somewhere is skipped by name with a message, never silently.
+- Every rule in section 3 is covered: step 1 (E4 to E7, R4), step 2 (E1 to E3, E8 to E14), step 3 (W1 to W3, W6 to W10, E15), step 4 (W4), step 5 (J3 to J8), step 6 (R1 to R8), step 7 (O1, E6, E9, E10, J7, J8).
+- The fixture generator is a Rust test helper in the workspace, not a script, and builds layouts A, A2, B, C, N, X, J1, J2 and J3 with real `git`.
+- Once, outside CI, the implementing agent records on the bead whether a real `jj workspace add --no-colocate` (jj 0.46 or later, if installed) produces the pointer layout J3 assumes. No test depends on it.
+- No test reads or writes outside its temporary directory.

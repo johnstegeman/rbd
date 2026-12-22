@@ -39,3 +39,7 @@ The merge driver's output therefore decides whether a merge with any change of o
 - The spec's validation list grows: deleting a node with no note file is not optional bookkeeping, it is the only thing that makes a deleted note stay deleted.
 - An open that fails on a bad note is recoverable in place: rbd can tell the user which file and line to fix, and does not need to delete `.relate/`.
 - No change to the store layout or to the ready query; the PRD is unchanged.
+
+## Erratum (2026-12-22)
+
+Decision 1 says frontmatter keys are in the order `type`, `name`, then the rest sorted. The golden note written by the step 1 canonical-form test (`tests/golden/issue-note.md`) shows the real order: `type` (the label) first, then every property sorted by name, with `name` in its sorted place. A property named `type` is written as `type_property` and read back as `type` (spec section 4). The decision itself is unchanged: the driver writes exactly what relate renders, and the golden file is the reference.
