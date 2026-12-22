@@ -116,3 +116,7 @@ mise run ci           # lint then test
 mise run spike-bench  # the measurements above
 mise run spike-linux  # the check inside docker rust:1.100.1
 ```
+
+## Note added in review (2026-12-22)
+
+The spike's `Cargo.toml` is left on relate's default features. The 35.4 MB figure above was measured with `default-features = false`; the product's `Cargo.toml` must set it, as ADR 0001 requires. The spike was not changed so that its `Cargo.lock` and the recorded measurements stay reproducible.

@@ -243,7 +243,7 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 
 | Question | Decision |
 |---|---|
-| Language and binding | Rust, in-process; Go with cgo is the fallback; decided by Spike 0 |
+| Language and binding | Rust, in-process from crates.io (ADR 0001) |
 | Default store location | Section 2: shared `.rbd` next to the git common directory, following bd's order |
 | Which MCP tools are always loaded | Section 9 |
 | Per-worktree stores | Not supported |

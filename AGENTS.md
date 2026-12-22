@@ -10,7 +10,7 @@ Status: design phase. There is no product code yet.
 
 ## Where things are
 
-- `docs/design/prd.md`: product requirements, decisions and risks.
+- `docs/design/prd.md`: product requirements, decisions and risks. This file is the authoritative PRD; the original Google Doc is no longer maintained.
 - `docs/design/implementation-spec.md`: the detailed specification (store resolution, data model, commands, merge rules, sync, concurrency, MCP, tests).
 - `docs/ADRs/`: architecture decision records (see below).
 - `spikes/`: throwaway proof-of-concept code with a `RESULTS.md` each. Read it, never extend it.

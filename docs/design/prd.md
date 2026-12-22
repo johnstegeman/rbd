@@ -1,8 +1,8 @@
 # **rbd (relate beads): Product Requirements Document**
 
-> Exported from the Google Doc "rbd (relate beads) PRD" on 2026-12-22. The implementation details are in implementation-spec.md in this folder.
+> This file is the authoritative PRD. It began as a Google Doc, "rbd (relate beads) PRD", exported on 2026-12-22; that Doc was the review copy and is no longer maintained. Implementation details are in implementation-spec.md in this folder, and decisions with evidence are in docs/ADRs/.
 
-Status: draft for review. Date: 2026-12-18. Owner: Steggy. Supersedes the scope brief in rbd.md where the two differ; decisions taken in this document are listed in the Decisions section.
+Status: draft for review. First written 2026-12-18; last updated 2026-12-22. Owner: Steggy. Supersedes the scope brief in rbd.md where the two differ; decisions taken in this document are listed in the Decisions section.
 
 ## **Executive summary**
 
@@ -66,7 +66,7 @@ rbd is a greenfield tool that keeps the good ideas and drops the rest. It is not
 | Beads interop | None. rbd does not read or write beads issues.jsonl and does not run beside bd as a companion. | Owner. |
 | Umbrella | Not in v0. No umbrella exists on the owner's machine, so there is no workspace registry, prefix routing or aggregate reads. | Owner. |
 | Issue IDs | Per-workspace prefix plus content-hash IDs, as in beads (for example hugin-rpe). | Owner. |
-| Language and binding | Rust (provisional), linking relate in-process. Go with relate's cgo client is the fallback. A one-day spike (bead rbd-g7u) decides; recorded as an ADR. | Owner. |
+| Language and binding | Rust, linking relate in-process from crates.io. Decided by Spike 0 (bead rbd-g7u); see ADR 0001. | Owner. |
 | Positioning | A standalone product that shows what relate can do, aimed at a substantial user base inside and outside Neo4j. Polish is a requirement, and it will not replace beads. | Owner. |
 
 ## **Users and primary use cases**
@@ -215,9 +215,9 @@ A workspace is one repository's store. Every worktree of that repository, and ev
 
 ## **Architecture**
 
-  - Language: Rust (provisional), linking relate in-process to produce a single binary. Go with relate's cgo client is the fallback. A one-day spike decides; see the implementation specification.
+  - Language: Rust, linking relate in-process from crates.io to produce a single binary with no FFI (ADR 0001).
   - All storage access goes through one thin interface, so the relate binding can change without touching command code.
-  - Binding options if linking relate from Rust fails: shelling out to the relate CLI, relate serve with Bolt and a pure Go client, or the cgo client over the C ABI. The cgo client needs a per-platform native library and makes release builds harder, so it is the last resort for a tool aimed at users on macOS, Linux and Windows. Each command should issue as few relate calls as possible; show in particular must not fan out into many round trips.
+  - Each command should issue as few relate calls as possible; show in particular must not fan out into many round trips.
   - Schema version is stored in the workspace. A newer binary opening an older store migrates explicitly; an older binary opening a newer store refuses.
   - One core library implements every operation. The CLI and the MCP server are thin front ends over it, which keeps their behavior identical.
 
@@ -251,7 +251,7 @@ A workspace is one repository's store. Every worktree of that repository, and ev
 
 ## **Milestones**
 
-1.  Spike (one week, time-boxed): init, create, dep add, ready, show with json, against a markdown store through each candidate binding. Verify every item in the markdown mode risk row. Run a two-clone git sync experiment with concurrent edits, deletes and wisps. Measure latency. Gate: proceed only if the Cypher reads cleanly, the binding is acceptable, and merges behave as assumed.
+1.  Spikes. Spike 0 is done (language and binding, ADR 0001). Next: init, create, dep add, ready, show with json against a markdown store, and verify every item in the markdown mode risk row, including the cost of opening and checkpointing notes that changed on disk, as after a git pull. Run a two-clone git sync experiment with concurrent edits, deletes and wisps. Measure latency. Gate: proceed only if the Cypher reads cleanly, the binding is acceptable, and merges behave as assumed.
 2.  Core: workspace, issues, edges, ready and blocked, comments, claims, and the concurrency and readiness test harnesses.
 3.  Sync: sync, push, pull, merge driver, validation, doctor, wisp exclusion.
 4.  Workflow objects: gates (human, gh:pr, gh:run), formulas and molecules, promote, memories, stale and lint.
