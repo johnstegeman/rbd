@@ -1,0 +1,256 @@
+# rbd implementation specification
+
+Status: draft for review. Date: 2026-12-22. Companion to the rbd (relate beads) PRD. Where the two differ, this document wins for implementation detail; the PRD wins for scope and intent.
+
+Verified inputs: relate source at commit 18f0b04b and the relate-db 1.7.0 Python package (markdown mode tested); bd source at commit d021f43ba0 (workspace resolution read directly). Spike 0 (`spikes/0-rust-binding/RESULTS.md`) verified the markdown codec through relate 1.7.0 from crates.io.
+
+## 1. Language, repository and build
+
+**Language: Rust.** Relate is written in Rust, so rbd links the engine in-process: no cgo, no C layer, one static binary per platform. Spike 0 passed and is recorded in `docs/ADRs/0001-implementation-language-and-binding.md` (evidence in `spikes/0-rust-binding/RESULTS.md`); the Go fallback is dropped.
+
+**Spike 0 pass criteria (all must hold for Rust):**
+1. A Rust program outside the relate repository can depend on the relate engine crate (git dependency or crates.io) and open a markdown-codec store through `OpenOptions::snapshot_codec`.
+2. It can create two issues, one BLOCKS edge, run the ready query from section 4 and read the result as typed values.
+3. The build works on macOS and Linux without extra system libraries, and Windows is not ruled out.
+
+Spike 0 met all three (2026-12-22). Had any failed, the fallback was Go with the cgo client (`clients/go`, native library from the release archive) with its distribution cost noted.
+
+**Repository layout** (`~/Projects/_ai/rbd`, a bare repository with the working copy in `main/`):
+
+- `crates/rbd-core`: model, id generation, store access, readiness, claims, sync, merge, validation. Every operation lives here.
+- `crates/rbd-cli`: argument parsing and output formatting only. Produces the `rbd` binary.
+- `crates/rbd-mcp`: the MCP server over stdio, a second thin front end over `rbd-core`.
+- `docs/`: this specification, the PRD export, and a changelog of decisions.
+- `tests/`: integration tests that drive the built binary against temporary stores and temporary git repositories.
+- `AGENTS.md`: build, test and style commands for agents.
+
+Dependencies: relate from crates.io, pinned as `relate = { version = "1.7.0", default-features = false }` (ADR 0001: only the markdown codec is used, so parquet, arrow and the tree's one C dependency, `zstd-sys`, stay out), opened with `snapshot_codec: Some(SnapshotCodecKind::Markdown)` and `markdown_body_properties: Some(MarkdownBodyProperties::parse("description,design,acceptance,notes"))`; a command-line parser; serde and serde_json; a hash crate for ids; an MCP SDK crate (rmcp or equivalent, chosen in the MCP milestone); `git` and `gh` invoked as subprocesses. No async runtime unless the MCP SDK requires one, and then only inside `rbd-mcp`.
+
+**CI:** format, lint and test on macOS, Linux and Windows for every change. A weekly job runs the relate regression suite (section 9) against the latest relate release and opens an issue on failure. Releases publish one archive per platform plus a one-command installer.
+
+**Pinning:** `Cargo.lock` pins the relate version. Upgrading it is a deliberate change that must pass the relate regression suite.
+
+## 2. Store resolution (verified against bd)
+
+bd resolves its workspace in this order, and rbd follows the same order with `.rbd` in place of `.beads`:
+
+1. **`RBD_DIR` environment variable (or `--dir`).** Authoritative. If it names a directory that is not a store, rbd reports "no store found" and does not walk up or fall back. (bd does the same; walking up after an explicit setting would bind an unrelated store.)
+2. **Walk up from the current directory** to the boundary, checking each directory for `.rbd`. The boundary is the worktree root for a linked worktree and the repository root otherwise. A user-level `~/.rbd` is skipped.
+3. **Shared location for linked worktrees.** Ask git for the common git directory (`git rev-parse --git-dir --git-common-dir`; they differ in a linked worktree). If the common directory is named `.git`, the shared store is `<parent of .git>/.rbd`. Otherwise, as in a true bare repository, it is `<common dir>/.rbd`.
+4. **Extended walk** from the worktree root up to the main repository root.
+
+Consequences:
+
+- With the layout used for `rbd` and `pi-whetstone` (a top-level folder holding `.git` and worktrees such as `main/`), the store is `<top-level folder>/.rbd`. It sits beside the worktrees, not inside any of them, so no ignore rule is needed. In an ordinary checkout, `rbd init` adds `.rbd` to `.git/info/exclude`.
+- **The PRD said "the primary checkout's `.rbd`". That is wrong for bare-repository layouts and is replaced by this rule.** This also settles the open question about the default store location.
+- **Deliberately simpler than bd:** rbd has no per-worktree store and no separate-database mode.
+- **Jujutsu (verified on the rbd repository and on pi-whetstone):** the project folder is a git repository with `bare = true` whose `.git` directory sits inside the folder, and `main/` is a git linked worktree that is also a jj workspace (a `.jj` directory beside a `.git` file). Git resolution therefore works unchanged: the common directory is `rbd/.git`, so the store is `rbd/.rbd`, beside `main/`. A jj secondary workspace created with `jj workspace add` has no `.git` in general, so git cannot answer there. In that case rbd reads `.jj/repo` (a file holding a path, relative to `.jj/`, to the primary workspace's `.jj/repo` directory, for example `../../main/.jj/repo`), takes the primary workspace root two levels above it, and applies the rule above from there. In pi-whetstone the secondary workspace `feat-0u5` also has a `.git` file, so the git rule resolves first and the jj pointer is only a fallback. A test covers both cases. A worktree-local `.rbd` is never created. bd's per-worktree `redirect` file is supported as one thing only: a file `.rbd/redirect` containing one path, followed one level, so a user can point a workspace at a shared store.
+- `rbd where` prints: store path, `redirected_from` if any, issue prefix, data checkout path, and whether the current directory is the primary checkout, a linked worktree, or outside git. With `--json` the same fields.
+
+## 3. Store layout
+
+```
+<shared>/.rbd/
+  config.yaml          prefix, schema version, remote name, data branch name
+  lock                 advisory lock file (section 8); relate's own writer lock is data/.relate.writer
+  conflicts.jsonl      merge conflicts reported but not fatal
+  data/                the relate markdown vault AND a git working tree
+    .git               independent single-branch clone of the project remote, branch rbd-data
+                       (not a git worktree, so `git worktree list` and jj never see it)
+    .gitignore         .relate/  .relate.lock  .relate.writer  Wisp/  index.md  log.md
+                       **/index.md   (relate also writes a per-label index, e.g. Issue/index.md)
+    .gitattributes     *.md merge=rbd
+    Issue/<id>.md
+    Gate/<id>.md
+    Comment/<id>.md
+    Memory/<key>.md
+    Wisp/<id>.md       local only, never committed
+    .relate/           relate's WAL and manifest: a disposable cache
+```
+
+Rules established by testing:
+
+- Notes are written only at checkpoint, so every command ends by closing the store.
+- `.relate/` is never committed. If it is missing or damaged, deleting it and reopening rebuilds the store from the notes.
+- Notes with links to missing notes create stub nodes; validation removes them (section 7).
+- The vault is created with the body property set to `description`, with `design`, `acceptance` and `notes` as additional body sections (`--markdown-body-properties description,design,acceptance,notes`), so long text reads as prose in the files.
+
+## 4. Data model
+
+**Ids.** Format `<prefix>-<hash>`, where the prefix is set at `rbd init` (lowercase letters and digits, up to 8 characters) and the hash is lowercase base 36 of a digest of title, creation time and a random nonce, starting at 4 characters and growing by one on collision with an existing id. Child issues use `<parent id>.<n>`. Every id must match `^[a-z0-9][a-z0-9.-]*$` and be at most 64 characters, and is validated before any write. Relate treats names differing only in case as one, and a case collision fails at checkpoint, so ids are always lowercase.
+
+**Timestamps** are RFC 3339 strings in UTC. `updated_at` is set on every change and drives merge decisions.
+
+**Labels and properties** (key property `name` holds the id on every label):
+
+| Label | Properties |
+|---|---|
+| Issue | name, title, status (open, in_progress, closed, deferred), type (task, bug, feature, epic, chore), priority (0 to 4), assignee, labels (list), created_at, updated_at, closed_at, close_reason, created_by, claimed_by, claimed_at, external_ref; body sections description, design, acceptance, notes |
+| Gate | name, type (human, gh:pr, gh:run), state (pending, passed, failed), repo, target (PR number or run id), checked_at, created_at, updated_at |
+| Comment | name, author, created_at; body is the text |
+| Memory | name (the key), updated_at; body is the text |
+| Wisp | same properties as Issue, label Wisp, never committed |
+
+**Relationships** (stored in the source note's frontmatter, one list per type):
+
+| Type | Direction | Meaning |
+|---|---|---|
+| BLOCKS | blocker to blocked | blocked issue is not ready while the blocker is open |
+| WAITS_FOR | waiter to awaited | same readiness effect, kept separate for display |
+| PARENT_OF | parent to child | hierarchy; a child of a blocked parent is not ready |
+| RELATED | either | informational |
+| DISCOVERED_FROM | new to origin | provenance |
+| GATES | Gate to Issue | issue is not ready while the gate is pending |
+| ON | Comment to Issue | comment belongs to the issue |
+
+BLOCKS, WAITS_FOR, PARENT_OF, RELATED and DISCOVERED_FROM carry `created_at`, `created_by` and optional `metadata` (a JSON string). Comments are separate notes with an ON edge so that two people adding comments never edit the same file.
+
+**Readiness** is computed, never stored. Tested form:
+
+```
+MATCH (i:Issue {status: 'open'})
+WHERE NOT EXISTS { MATCH (b:Issue)-[:BLOCKS|WAITS_FOR]->(i) WHERE b.status <> 'closed' }
+  AND NOT EXISTS { MATCH (:Gate {state: 'pending'})-[:GATES]->(i) }
+  AND NOT EXISTS { MATCH (p:Issue)-[:PARENT_OF*1..8]->(i)
+                   WHERE EXISTS { MATCH (b:Issue)-[:BLOCKS|WAITS_FOR]->(p) WHERE b.status <> 'closed' } }
+RETURN i.name
+```
+
+The first two clauses are tested against relate; the parent clause must be added to the readiness test suite as a case of its own (blocked epic with children).
+
+## 5. Command reference (v0)
+
+Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then git user name). Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | unexpected failure |
+| 2 | usage error |
+| 3 | not found (issue, gate, store) |
+| 4 | conflict (already claimed, status transition not allowed) |
+| 5 | busy (could not take the store lock within the wait) |
+| 6 | validation failed (bad id, dangling edge, cycle, merge conflict needing a person) |
+
+**JSON envelope.** Success: `{"ok": true, "data": ...}`. Failure: `{"ok": false, "error": {"code": "conflict", "message": "...", "retryable": false}}`. `retryable` is true only for busy.
+
+**Digest** (returned by list, ready, blocked and MCP reads): id, title, status, priority, type, assignee, parent, blocked_by (ids). **Full issue** (show): every property, edges in both directions, gates, comment count; comments only with `--comments`.
+
+| Command | Behavior |
+|---|---|
+| `init [--prefix p]` | Create the store, data branch and git configuration. Idempotent. |
+| `where` | Section 2. |
+| `create <title> [-t type] [-p n] [-d text] [--parent id] [--label l]` | New issue; prints the id. |
+| `show <id>` | Full issue. |
+| `list [--status s] [--assignee a] [--label l] [--limit n]` | Digests. |
+| `update <id> [--title ...] [--status ...] [--priority ...] [--assignee ...] [--notes ...]` | Changes fields; sets `updated_at`. |
+| `close <id> [--reason text]` / `reopen <id>` | Status transitions. |
+| `claim <id>` | Atomic: succeeds only if `claimed_by` is empty; sets claimed_by, claimed_at and status in_progress. Exit 4 if already claimed. |
+| `dep add <from> <type> <to>` / `dep rm ...` / `dep list <id>` | Edges. Adding an edge that would create a BLOCKS or PARENT_OF cycle fails with exit 6. |
+| `ready [--limit n]` / `blocked` | Digests from the readiness query; blocked includes what blocks each issue. |
+| `comment add <id> <text>` / `comment list <id>` | Comments. |
+| `gate add <issue> --type human|gh:pr|gh:run [--repo r] [--target t]` / `gate check [<id>]` / `gate resolve <id>` | `check` runs the `gh` CLI for gh gates and updates state; human gates are resolved by `resolve`. |
+| `wisp create ...` / `wisp promote <id>` | Local-only issues; promote relabels to Issue. |
+| `remember <key> <text>` / `recall [<key>]` / `forget <key>` | Memories. |
+| `prime` | Compact briefing for agents: resolved workspace, ready digests, claimed issues, rules. |
+| `sync [--dry-run]` | Section 7. |
+| `doctor [--fix]` | Validation (section 7), rebuilds `.relate/`, reports conflicts. |
+| `export [--format jsonl]` | Plain-file export of all durable data, so data is never stuck. |
+| `merge-driver %O %A %B %P` | Called by git; not for people. |
+| `mcp` | MCP server over stdio. |
+
+Formulas, molecules, stale and lint come in the workflow milestone and are not specified here.
+
+## 6. Merge rules
+
+The `rbd` merge driver is registered by `init` in the clone's git config (`merge.rbd.driver = rbd merge-driver %O %A %B %P`); `.gitattributes` on the data branch selects it for `*.md`. It runs a three-way merge on the parsed note:
+
+- **Scalar property:** if only one side changed it, take that side. If both changed it, take the value from the side with the later `updated_at`, ties broken by the larger value so the result is deterministic, and append a record to `conflicts.jsonl`.
+- **Claim fields** (`claimed_by`, `claimed_at`): if both sides claimed, the earlier `claimed_at` wins and the loser is recorded as a conflict.
+- **Relationship lists:** set semantics. Result = entries added by either side, minus entries removed by either side. Entry properties follow the scalar rule.
+- **Body sections:** the scalar rule, per section.
+- **Deleted on one side, modified on the other:** keep the file (modification wins) and record a conflict.
+- **Both deleted:** deleted.
+
+The driver never leaves conflict markers in a note. If it cannot parse a file, it exits non-zero and `sync` stops with exit 6 and the file name.
+
+## 7. Sync and validation
+
+`rbd sync`:
+
+1. Take the lock. Open and close the store so the vault is fully checkpointed.
+2. In `data/`: commit any changes (`rbd: <actor> <timestamp>`).
+3. `git fetch <remote> rbd-data`. If the branch does not exist remotely, create it from the local branch and push, then stop.
+4. Merge the remote branch. Notes differing on both sides go through the merge driver; a failure stops with exit 6.
+5. Reopen the store (relate loads the changed files; the WAL is clean because every command checkpoints), then run validation. Fix problems in place.
+6. Commit fixes, then push. If the push is rejected because the remote moved, repeat steps 3 to 6 once, then report.
+7. Release the lock and print a summary: notes added, changed, removed, conflicts recorded, validation fixes.
+
+**Validation** (also run by `doctor`):
+
+- Delete stub nodes (a note with only a name and no title or type) and any edge to a missing note.
+- Reject an edge from a durable issue to a wisp (delete it and report).
+- Detect BLOCKS and PARENT_OF cycles; report and leave the data unchanged.
+- Check ids against the id rule; report bad names.
+- Report an issue claimed by two assignees after merge (should not occur given the claim rule).
+
+If `data/` has unmerged changes that git cannot resolve, `sync` leaves git's state alone and explains what to do. The repository's source branches are never touched.
+
+## 8. Concurrency
+
+- **Lock.** An exclusive advisory lock on `.rbd/lock` (file lock) is held for the whole of a command: open store, one transaction, close store. Waiting is bounded at 10 seconds with short sleeps; on timeout, exit 5 (busy, retryable).
+- **Why not rely on relate:** a second writer on the same store fails immediately with a storage-locked error that relate itself marks as not retryable. The rbd lock makes processes queue instead.
+- **Write conflicts.** If relate still reports a write-write conflict (retryable), retry the whole command up to 3 times with short random delays.
+- **Claim.** Inside the transaction: match the issue where `claimed_by` is empty and set the claim fields; zero rows updated means someone else holds it, exit 4. The claim test starts 20 processes claiming one issue and requires exactly one success.
+- **Cross-machine claims** are resolved only at sync, by the merge rule above.
+- **Crash recovery.** If a store fails to open because files changed under uncheckpointed writes, `doctor --fix` deletes `.relate/` and rebuilds from the notes. Because every command checkpoints on close, an interrupted command can lose only its own change.
+- Reads take the same lock briefly. Read-only opens can coexist with a writer in relate, but rbd does not depend on that.
+
+## 9. MCP server
+
+`rbd mcp` runs over stdio, resolves its workspace from the directory it starts in (section 2) and calls `rbd-core` directly.
+
+**Always loaded (12):** `ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep` (add, remove, list), `comment`, `context` (the same content as `prime`), `stats`.
+
+**Behind `discover_tools` and `get_tool_info`:** `reopen`, gate tools, wisp tools, memory tools, `sync`, `doctor`, `export`, and (later) formula and molecule tools.
+
+Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP resource and prompt, there is no raw Cypher tool, destructive tools require a `confirm` argument, and every error carries the same code and `retryable` flag as the CLI.
+
+## 10. Test plan and acceptance gates
+
+**Relate regression suite** (automated; first written as a port of the checks already run by hand):
+
+- Create two issues and a BLOCKS edge with properties; close the store; the notes match the expected text byte for byte.
+- Change one issue; only that file changes.
+- Edit, add and delete notes while the store is closed; reopen; results match.
+- Link to a missing note; reopen; a stub node exists and validation removes it.
+- Relabel Issue to Wisp; the file moves.
+- A case-only id collision is refused by rbd before any write.
+- Readiness queries from section 4, including a blocked epic with children and a pending gate.
+- Second writer fails with a storage-locked error; the rbd lock queues instead.
+- Time and memory at 2,000 and 10,000 issues stay under 1 second to open and 200 MB.
+
+**Behavior tests:**
+
+- Claim race: 20 processes, one winner.
+- Two-clone sync: concurrent edits to different issues merge cleanly; concurrent edits to one field resolve by the rule; delete versus modify keeps the file; wisps never reach the remote.
+- Worktrees: a bare-layout repository with two linked worktrees, an ordinary checkout, a jj workspace colocated with a git worktree, and a jj secondary workspace; every command run from the top, from each worktree, from a subdirectory and with `RBD_DIR` set resolves the expected store; `rbd where` reports it.
+- Agents in two worktrees writing at the same time: no lost writes, no exit 5 under normal load.
+
+**Spike order:** Spike 0 (language and binding, section 1), then Spike 1 (init, create, dep add, ready, show against a markdown store, plus the regression suite above), then the two-clone sync experiment.
+
+## 11. Decisions closed by this document
+
+| Question | Decision |
+|---|---|
+| Language and binding | Rust, in-process; Go with cgo is the fallback; decided by Spike 0 |
+| Default store location | Section 2: shared `.rbd` next to the git common directory, following bd's order |
+| Which MCP tools are always loaded | Section 9 |
+| Per-worktree stores | Not supported |
+| Fallback if markdown mode proves unstable | Not adopted; pin the relate version, keep `export`, run the regression suite |
+
+## 12. Still open
+
+- Whether relate promises a stable markdown layout (question sent to the relate team).
+- Whether relate can offer a lock wait with timeout, and refuse case-only collisions at write time.
+- Whether the MCP SDK crate for Rust is mature enough; checked at the start of the MCP milestone.

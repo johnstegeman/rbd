@@ -1,0 +1,13 @@
+[package]
+name = "spike-rust-binding"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+# The whole point of the spike: depend on relate from crates.io, outside the
+# relate repository, and link the engine in-process.
+relate = "1.7.0"
+# Peak-RSS measurement only (getrusage).
+libc = "0.2"

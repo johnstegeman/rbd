@@ -1,0 +1,55 @@
+min_version = "2026.10.4"
+
+[tools]
+# The toolchain relate 1.99 MSRV needs, pinned exactly; mise.lock carries the checksums.
+rust = "1.100.1"
+
+[tasks.spike]
+description = "Run Spike 0: create a markdown store, reopen it, run the ready query, check the notes and the cross-process lock."
+run = "cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check"
+
+[tasks.test]
+description = "Run the test suite. No credentials and no network."
+run = "cargo run --release --manifest-path spikes/0-rust-binding/Cargo.toml -- check"
+
+[tasks.lint]
+description = "Format and lint the workspace."
+run = """
+cargo fmt --check --manifest-path spikes/0-rust-binding/Cargo.toml
+cargo clippy --release --manifest-path spikes/0-rust-binding/Cargo.toml -- -D warnings
+"""
+
+[tasks.ci]
+description = "What CI runs: lint, then test."
+depends = ["lint", "test"]
+
+[tasks.spike-bench]
+description = "Measure open time, peak memory and binary size at 2,000 and 10,000 issues (release build)."
+run = """
+set -eu
+cd spikes/0-rust-binding
+cargo build --release
+bin=target/release/spike-rust-binding
+echo "binary_size_bytes=$(stat -f%z "$bin" 2>/dev/null || stat -c%s "$bin")"
+for n in 2000 10000; do
+  dir="$(mktemp -d)/vault"
+  "$bin" bench-build "$dir" "$n"
+  "$bin" bench-open "$dir"
+  "$bin" bench-update "$dir"
+  rm -rf "$(dirname "$dir")"
+done
+"""
+
+[tasks.spike-linux]
+description = "Build and run the spike on Linux in Docker (official Rust image), including the cross-process lock check."
+run = """
+set -eu
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/work -w /work/spikes/0-rust-binding \
+  rust:1.100.1 rustc --version
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/work -w /work/spikes/0-rust-binding \
+  rust:1.100.1 cargo run --release -- check
+"""
