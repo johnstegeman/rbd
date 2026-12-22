@@ -5,6 +5,7 @@
 //! resolution finds nothing is the placement path computed and the store built
 //! in `<store>.tmp-<pid>` beside the target, then renamed into place last.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -264,10 +265,6 @@ fn rerun_outcome(
 /// Build the store in `<store>.tmp-<pid>` beside `target` and rename it into
 /// place (D13). Any failure removes only the staging directory.
 fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
-    let (prefix, prefix_source) = match options.prefix.as_deref() {
-        Some(prefix) => (prefix.to_string(), PrefixSource::Flag),
-        None => (default_prefix(target), PrefixSource::Derived),
-    };
     let parent = target.parent().ok_or_else(|| {
         Error::Unexpected(format!(
             "the store path {} has no parent directory",
@@ -287,7 +284,7 @@ fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
     }
     clean_leftovers(parent, store_name)?;
     let mut staging = Staging::begin(parent, store_name)?;
-    build_staged_store(&staging.stage, &prefix)?;
+    let decision = build_staged_store(&staging.stage, target, options)?;
 
     if target.exists() {
         if is_store(target) {
@@ -325,38 +322,167 @@ fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
     Ok(InitOutcome {
         store,
         data,
-        prefix,
+        prefix: decision.prefix,
         branch: DEFAULT_BRANCH.to_string(),
         remote: None,
         sync_available: false,
         created: true,
-        prefix_source,
+        prefix_source: decision.source,
         redirected_from: None,
     })
 }
 
-/// Build the store's files inside `stage`: `config.yaml`, `lock`,
-/// `conflicts.jsonl`, `.gitignore` and `data/` with its deterministic root
-/// commit (D15).
-fn build_staged_store(stage: &Path, prefix: &str) -> Result<()> {
+/// What choosing the prefix for a new store decided, with any warnings to
+/// print on stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrefixDecision {
+    pub prefix: String,
+    pub source: PrefixSource,
+    pub warnings: Vec<String>,
+}
+
+/// Count the issue prefixes on a checked-out data branch (D12): direct
+/// `Issue/*.md` entries only, each file stem taken as `<prefix>-<rest>` where
+/// the prefix matches `^[a-z0-9]+$` and the rest is non-empty. Anything else
+/// (`index.md`, `-foo.md`, `abc-.md`, `Abc-x.md`, a directory) is ignored.
+/// Sorted by count descending, then prefix ascending. Never opens the store.
+pub(crate) fn branch_prefix_candidates(data_dir: &Path) -> Vec<(String, usize)> {
+    let entries = match std::fs::read_dir(data_dir.join("Issue")) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".md") else {
+            continue;
+        };
+        let Some((prefix, rest)) = stem.split_once('-') else {
+            continue;
+        };
+        if rest.is_empty() || validate_prefix(prefix).is_err() {
+            continue;
+        }
+        *counts.entry(prefix.to_string()).or_insert(0) += 1;
+    }
+    let mut candidates: Vec<(String, usize)> = counts.into_iter().collect();
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates
+}
+
+/// Choose the prefix for a new store (D12): an explicit `--prefix` wins and
+/// warns when the branch holds issues under other or mixed prefixes; without
+/// one, issues on the branch adopt the most common prefix (ties alphabetically
+/// first) and warn with the counts when mixed; a branch with no issues
+/// derives the default from the store's parent directory.
+pub(crate) fn decide_prefix(
+    explicit: Option<&str>,
+    candidates: &[(String, usize)],
+    target: &Path,
+) -> Result<PrefixDecision> {
+    if let Some(prefix) = explicit {
+        validate_prefix(prefix)?;
+    }
+    let mixed = candidates.len() > 1;
+    let counts = format_prefix_counts(candidates);
+    match explicit {
+        Some(prefix) => {
+            let mut warnings = Vec::new();
+            if let Some((top, _)) = candidates.first() {
+                if mixed {
+                    warnings.push(format!(
+                        "data branch issues use mixed prefixes ({counts}); using --prefix {prefix}"
+                    ));
+                } else if top != prefix {
+                    warnings.push(format!(
+                        "data branch issues use prefix {top} ({counts}); using --prefix {prefix}"
+                    ));
+                }
+            }
+            Ok(PrefixDecision {
+                prefix: prefix.to_string(),
+                source: PrefixSource::Flag,
+                warnings,
+            })
+        }
+        None => match candidates.first() {
+            Some((top, _)) => {
+                let mut warnings = Vec::new();
+                if mixed {
+                    warnings.push(format!(
+                        "data branch issues use mixed prefixes ({counts}); adopting {top}"
+                    ));
+                }
+                Ok(PrefixDecision {
+                    prefix: top.clone(),
+                    source: PrefixSource::Adopted,
+                    warnings,
+                })
+            }
+            None => Ok(PrefixDecision {
+                prefix: default_prefix(target),
+                source: PrefixSource::Derived,
+                warnings: Vec::new(),
+            }),
+        },
+    }
+}
+
+fn format_prefix_counts(candidates: &[(String, usize)]) -> String {
+    candidates
+        .iter()
+        .map(|(prefix, count)| format!("{prefix}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Pick the prefix for a new store from the notes already present in the
+/// staging data directory, print any warnings on stderr, and write the store's
+/// `config.yaml` with that prefix (`prefix_source` is never stored).
+pub(crate) fn adopt_prefix(
+    stage: &Path,
+    data: &Path,
+    target: &Path,
+    explicit: Option<&str>,
+) -> Result<PrefixDecision> {
+    let candidates = branch_prefix_candidates(data);
+    let decision = decide_prefix(explicit, &candidates, target)?;
+    for warning in &decision.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Config {
+        schema_version: SCHEMA_VERSION,
+        prefix: decision.prefix.clone(),
+        remote: String::new(),
+        branch: DEFAULT_BRANCH.to_string(),
+        unknown: Vec::new(),
+    }
+    .write(stage)?;
+    Ok(decision)
+}
+
+/// Build the store's files inside `stage`: the data repository with its
+/// deterministic root commit (D15), the prefix chosen from any notes already
+/// in `data` (D12), and `config.yaml`, `lock`, `conflicts.jsonl` and
+/// `.gitignore`.
+fn build_staged_store(
+    stage: &Path,
+    target: &Path,
+    options: &InitOptions,
+) -> Result<PrefixDecision> {
     std::fs::create_dir(stage).map_err(|err| {
         Error::Unexpected(format!(
             "cannot create the staging directory {}: {err}",
             stage.display()
         ))
     })?;
-    Config {
-        schema_version: SCHEMA_VERSION,
-        prefix: prefix.to_string(),
-        remote: String::new(),
-        branch: DEFAULT_BRANCH.to_string(),
-        unknown: Vec::new(),
-    }
-    .write(stage)?;
-    write_file(&stage.join("lock"), "")?;
-    write_file(&stage.join("conflicts.jsonl"), "")?;
-    write_file(&stage.join(".gitignore"), STORE_GITIGNORE)?;
-
     let data = stage.join("data");
     std::fs::create_dir(&data)
         .map_err(|err| Error::Unexpected(format!("cannot create {}: {err}", data.display())))?;
@@ -372,6 +498,13 @@ fn build_staged_store(stage: &Path, prefix: &str) -> Result<()> {
         &["config", "merge.rbd.driver", &merge_driver_command()],
         &[],
     )?;
+    // The prefix is chosen after the data directory exists, so the notes on a
+    // checked-out branch are visible here without opening the store.
+    let decision = adopt_prefix(stage, &data, target, options.prefix.as_deref())?;
+    write_file(&stage.join("lock"), "")?;
+    write_file(&stage.join("conflicts.jsonl"), "")?;
+    write_file(&stage.join(".gitignore"), STORE_GITIGNORE)?;
+
     open_store(&data, OpenMode::Writable)?.close()?;
     // Every behavior that could come from the user's git config is overridden
     // on each git call in the data repository, so init works with no identity
@@ -415,7 +548,7 @@ fn build_staged_store(stage: &Path, prefix: &str) -> Result<()> {
         ],
         COMMIT_ENV,
     )?;
-    Ok(())
+    Ok(decision)
 }
 
 /// Run git in `dir` (routing environment scrubbed) with extra `env` pairs;
@@ -612,7 +745,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{clean_leftovers, lock_path_for_stage};
+    use std::path::Path;
+
+    use super::{
+        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix,
+        lock_path_for_stage, rerun_outcome, InitOptions, PrefixSource,
+    };
+    use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
+    use crate::error::Error;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -683,5 +823,254 @@ mod tests {
         );
         assert!(!lock.exists(), "and so is its lock file");
         let _ = std::fs::remove_dir_all(&parent);
+    }
+    fn issue_dir(data: &Path) -> PathBuf {
+        let issue = data.join("Issue");
+        std::fs::create_dir_all(&issue).expect("create Issue dir");
+        issue
+    }
+
+    fn write_note(data: &Path, name: &str, body: &str) {
+        let issue = issue_dir(data);
+        std::fs::write(issue.join(name), body).expect("write note");
+    }
+
+    #[test]
+    fn single_prefix_is_adopted() {
+        let data = temp_parent("single-prefix");
+        write_note(&data, "abc-1.md", "one");
+        write_note(&data, "abc-2.md", "two");
+
+        let candidates = branch_prefix_candidates(&data);
+        assert_eq!(candidates, vec![("abc".to_string(), 2)]);
+
+        let decision = decide_prefix(None, &candidates, Path::new("proj/.rbd"))
+            .expect("an adopted prefix is never an error");
+        assert_eq!(decision.prefix, "abc");
+        assert_eq!(decision.source, PrefixSource::Adopted);
+        assert!(decision.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn mixed_prefixes_pick_most_common_and_tie_alphabetically() {
+        let data = temp_parent("mixed-common");
+        write_note(&data, "abc-1.md", "one");
+        write_note(&data, "abc-2.md", "two");
+        write_note(&data, "xyz-1.md", "three");
+        let candidates = branch_prefix_candidates(&data);
+        assert_eq!(
+            candidates,
+            vec![("abc".to_string(), 2), ("xyz".to_string(), 1)]
+        );
+
+        let decision = decide_prefix(None, &candidates, Path::new("proj/.rbd")).expect("decide");
+        assert_eq!(decision.prefix, "abc");
+        assert_eq!(decision.source, PrefixSource::Adopted);
+        assert_eq!(decision.warnings.len(), 1, "{:?}", decision.warnings);
+        let warning = &decision.warnings[0];
+        assert!(warning.contains("abc: 2"), "{warning}");
+        assert!(warning.contains("xyz: 1"), "{warning}");
+        assert!(warning.contains("adopting abc"), "{warning}");
+        let _ = std::fs::remove_dir_all(&data);
+
+        // A one-each tie adopts the alphabetically first prefix.
+        let tie = temp_parent("mixed-tie");
+        write_note(&tie, "xyz-1.md", "one");
+        write_note(&tie, "abc-1.md", "two");
+        let candidates = branch_prefix_candidates(&tie);
+        assert_eq!(
+            candidates,
+            vec![("abc".to_string(), 1), ("xyz".to_string(), 1)]
+        );
+        let decision = decide_prefix(None, &candidates, Path::new("proj/.rbd")).expect("decide");
+        assert_eq!(decision.prefix, "abc");
+        assert_eq!(decision.source, PrefixSource::Adopted);
+        assert_eq!(decision.warnings.len(), 1, "{:?}", decision.warnings);
+        let _ = std::fs::remove_dir_all(&tie);
+    }
+
+    #[test]
+    fn ignores_non_issue_names_and_malformed_stems() {
+        let data = temp_parent("ignore-names");
+        write_note(&data, "index.md", "index");
+        write_note(&data, "-foo.md", "empty prefix");
+        write_note(&data, "abc-.md", "empty rest");
+        write_note(&data, "Abc-x.md", "uppercase prefix");
+        write_note(&data, "note.md", "no hyphen");
+        write_note(&data, "abc-1.txt", "not markdown");
+        write_note(&data, "abc-ok.md", "counted");
+        std::fs::create_dir_all(issue_dir(&data).join("dir-1.md")).expect("create directory entry");
+        // A note outside Issue/ is not a top-level issue note.
+        std::fs::write(data.join("zzz-1.md"), "outside").expect("write outside note");
+
+        assert_eq!(
+            branch_prefix_candidates(&data),
+            vec![("abc".to_string(), 1)]
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn missing_or_empty_issue_dir_returns_empty() {
+        let data = temp_parent("missing-issue");
+        assert!(branch_prefix_candidates(&data).is_empty());
+        issue_dir(&data);
+        assert!(branch_prefix_candidates(&data).is_empty());
+        assert!(branch_prefix_candidates(&data.join("absent")).is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+
+        // No issues and no --prefix derives from the store's parent directory.
+        let decision = decide_prefix(None, &[], Path::new("MyProject/.rbd")).expect("decide");
+        assert_eq!(decision.prefix, "myprojec");
+        assert_eq!(decision.source, PrefixSource::Derived);
+        assert!(decision.warnings.is_empty());
+    }
+
+    #[test]
+    fn disagreeing_prefix_warns_and_wins() {
+        let root = temp_parent("disagree");
+        let stage = root.join("stage");
+        std::fs::create_dir(&stage).expect("create stage");
+        let data = root.join("data");
+        write_note(&data, "abc-1.md", "first\n");
+        write_note(&data, "abc-2.md", "second\n");
+
+        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), Some("zzz"))
+            .expect("a disagreeing --prefix warns but still succeeds");
+        assert_eq!(decision.prefix, "zzz");
+        assert_eq!(decision.source, PrefixSource::Flag);
+        assert_eq!(decision.warnings.len(), 1, "{:?}", decision.warnings);
+        let warning = &decision.warnings[0];
+        assert!(warning.contains("zzz"), "{warning}");
+        assert!(warning.contains("abc"), "{warning}");
+
+        let config = Config::load(&stage).expect("load config");
+        assert_eq!(config.prefix, "zzz");
+        let text = std::fs::read_to_string(stage.join("config.yaml")).expect("read config");
+        assert!(
+            !text.contains("prefix_source"),
+            "prefix_source must never be stored: {text:?}"
+        );
+        // The existing note files are untouched.
+        assert_eq!(
+            std::fs::read_to_string(data.join("Issue").join("abc-1.md")).expect("read note"),
+            "first\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("Issue").join("abc-2.md")).expect("read note"),
+            "second\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn matching_explicit_prefix_does_not_warn() {
+        let data = temp_parent("matching-flag");
+        write_note(&data, "abc-1.md", "one");
+        let decision = decide_prefix(
+            Some("abc"),
+            &branch_prefix_candidates(&data),
+            Path::new("proj/.rbd"),
+        )
+        .expect("decide");
+        assert_eq!(decision.prefix, "abc");
+        assert_eq!(decision.source, PrefixSource::Flag);
+        assert!(decision.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn mixed_prefix_warning_does_not_fail_and_config_keeps_adopted_prefix() {
+        let root = temp_parent("mixed-config");
+        let stage = root.join("stage");
+        std::fs::create_dir(&stage).expect("create stage");
+        let data = root.join("data");
+        write_note(&data, "abc-1.md", "one");
+        write_note(&data, "abc-2.md", "two");
+        write_note(&data, "xyz-1.md", "three");
+
+        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), None)
+            .expect("a mixed branch warns but is not an error");
+        assert_eq!(decision.prefix, "abc");
+        assert_eq!(decision.source, PrefixSource::Adopted);
+        assert_eq!(decision.warnings.len(), 1, "{:?}", decision.warnings);
+
+        let config = Config::load(&stage).expect("load config");
+        assert_eq!(config.prefix, "abc");
+        assert_eq!(config.branch, DEFAULT_BRANCH);
+        let text = std::fs::read_to_string(stage.join("config.yaml")).expect("read config");
+        assert!(!text.contains("prefix_source"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rerun_with_a_differing_prefix_is_usage_and_writes_nothing() {
+        let root = temp_parent("rerun-prefix");
+        let store = root.join("store");
+        std::fs::create_dir(&store).expect("create store");
+        std::fs::create_dir(store.join("data")).expect("create data");
+        Config {
+            schema_version: SCHEMA_VERSION,
+            prefix: "abc".to_string(),
+            remote: String::new(),
+            branch: DEFAULT_BRANCH.to_string(),
+            unknown: Vec::new(),
+        }
+        .write(&store)
+        .expect("write config");
+        let options = |prefix: Option<&str>| InitOptions {
+            cwd: root.clone(),
+            dir_flag: None,
+            env_dir: None,
+            prefix: prefix.map(str::to_string),
+            remote: None,
+            local: false,
+        };
+
+        let err = rerun_outcome(&options(Some("zzz")), &store, None).expect_err("differing prefix");
+        match err {
+            Error::Usage(message) => assert_eq!(
+                message,
+                "store exists with prefix abc; edit config.yaml to change it"
+            ),
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+
+        let rerun = rerun_outcome(&options(Some("abc")), &store, None).expect("equal prefix");
+        assert!(!rerun.created);
+        assert_eq!(rerun.prefix, "abc");
+        assert_eq!(rerun.prefix_source, PrefixSource::Config);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_prefix_longer_than_eight_characters_is_accepted_verbatim() {
+        let prefix = "abcdefghijklmnop";
+        validate_prefix(prefix).expect("long explicit prefixes are valid");
+        let decision = decide_prefix(Some(prefix), &[], Path::new("proj/.rbd")).expect("decide");
+        assert_eq!(decision.prefix, prefix);
+        assert_eq!(decision.source, PrefixSource::Flag);
+        // The derived default is still capped at eight characters.
+        let derived =
+            decide_prefix(None, &[], Path::new("averylongdirectoryname/.rbd")).expect("decide");
+        assert_eq!(derived.prefix, "averylon");
+        assert_eq!(derived.source, PrefixSource::Derived);
+    }
+
+    #[test]
+    fn invalid_prefixes_are_rejected() {
+        for bad in ["a-b", "AB", "", "abc-", "has space"] {
+            assert!(
+                validate_prefix(bad).is_err(),
+                "validate_prefix must reject {bad:?}"
+            );
+            match decide_prefix(Some(bad), &[], Path::new("proj/.rbd")) {
+                Err(Error::Usage(message)) => {
+                    assert!(message.contains("invalid prefix"), "{message}");
+                }
+                other => panic!("expected a usage error for {bad:?}, got {other:?}"),
+            }
+        }
     }
 }
