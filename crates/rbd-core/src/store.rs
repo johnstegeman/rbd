@@ -46,7 +46,9 @@ fn open_options(mode: OpenMode) -> OpenOptions {
     }
 }
 
-fn map_open_error(err: relate::Error) -> Error {
+/// Map a relate error to the rbd error vocabulary: relate's lock is `Busy`
+/// (retryable), a missing store is `NotFound`, everything else is unexpected.
+pub(crate) fn map_relate_error(err: relate::Error) -> Error {
     match err {
         relate::Error::Locked(message) => Error::Busy(message),
         relate::Error::StoreNotFound { detail } => {
@@ -66,7 +68,7 @@ pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     let uri = path.to_str().ok_or_else(|| {
         Error::Unexpected(format!("store path is not valid UTF-8: {}", path.display()))
     })?;
-    let db = Database::open_with(uri, open_options(mode)).map_err(map_open_error)?;
+    let db = Database::open_with(uri, open_options(mode)).map_err(map_relate_error)?;
     Ok(Store {
         db,
         mode,
@@ -108,4 +110,43 @@ impl Drop for Store {
             let _ = self.db.checkpoint_if_pending();
         }
     }
+}
+
+/// Run `f` inside one writable transaction on the store at `data`, commit it,
+/// close the store so relate checkpoints its notes, and return `f`'s value.
+/// An error rolls the transaction back and leaves the store unchanged.
+///
+/// Step 3's stub for the shape every mutation uses: open, one transaction,
+/// close. Step 5 replaces the TODO with the real `.rbd/lock`.
+pub fn with_store_write<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    // TODO(step 5): hold the exclusive `.rbd/lock` from open to close.
+    let store = open_store(data, OpenMode::Writable)?;
+    let mut conn = store.connect()?;
+    conn.begin().map_err(map_relate_error)?;
+    match f(&mut conn) {
+        Ok(value) => {
+            if let Err(err) = conn.commit() {
+                let _ = conn.rollback();
+                return Err(map_relate_error(err));
+            }
+            drop(conn);
+            store.close()?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// Run `f` against a read-only open of the store at `data`.
+pub fn with_store_read<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    // TODO(step 5): reads take the lock briefly too (spec section 8).
+    let store = open_store(data, OpenMode::ReadOnly)?;
+    let mut conn = store.connect()?;
+    let value = f(&mut conn);
+    drop(conn);
+    store.close()?;
+    value
 }

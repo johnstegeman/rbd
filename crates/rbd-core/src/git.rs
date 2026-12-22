@@ -121,6 +121,24 @@ pub(crate) fn git_remote_command<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Com
     cmd
 }
 
+/// `git config --get user.name` in `dir`, with only the repository-routing
+/// variables scrubbed (the `--actor` fallback, spec section 5). `None` when
+/// git fails or the name is empty.
+pub fn git_user_name(dir: &Path) -> Option<String> {
+    let output = git_remote_command(dir, &["config", "--get", "user.name"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 /// Run git in `dir` and return its trimmed stdout on a zero exit; `None` on a
 /// non-zero exit or when git cannot be spawned.
 pub(crate) fn git_stdout_allow_failure<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Option<String> {

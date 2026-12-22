@@ -6,13 +6,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    init_store, resolve_store, Envelope, Error, InitOptions, InitOutcome, ResolveRequest,
-    WhereOutput,
+    close_issue, create_issue, git_user_name, init_store, list_issues, now_rfc3339_millis,
+    reopen_issue, resolve_actor, resolve_store, show_issue, update_issue, with_store_read,
+    with_store_write, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate,
+    ListFilter, NewIssue, ResolveRequest, WhereOutput,
 };
 
-/// The global flags are parsed and carried; the commands that consume them
-/// arrive with their milestones.
-#[allow(dead_code)]
 #[derive(Parser)]
 #[command(
     name = "rbd",
@@ -36,7 +35,6 @@ struct Cli {
     command: Option<Command>,
 }
 
-/// The subcommands available so far.
 #[derive(Subcommand)]
 enum Command {
     /// Show which store rbd resolves from this directory.
@@ -53,6 +51,113 @@ enum Command {
         /// Create a local-only store without a remote.
         #[arg(long)]
         local: bool,
+    },
+    /// Create an issue; the text form prints its id.
+    Create {
+        /// The issue title.
+        title: String,
+        /// The issue type: task, bug, feature, epic or chore.
+        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+        /// The priority, 0 (highest) to 4 (lowest).
+        #[arg(short = 'p', long, value_name = "N")]
+        priority: Option<i64>,
+        /// The body text.
+        #[arg(short = 'd', long = "description", value_name = "TEXT")]
+        description: Option<String>,
+        /// The design section.
+        #[arg(long, value_name = "TEXT")]
+        design: Option<String>,
+        /// The acceptance criteria section.
+        #[arg(long, value_name = "TEXT")]
+        acceptance: Option<String>,
+        /// The notes section.
+        #[arg(long, value_name = "TEXT")]
+        notes: Option<String>,
+        /// Create the issue as a child of this parent id.
+        #[arg(long, value_name = "ID")]
+        parent: Option<String>,
+        /// Add a label (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        /// An external reference (an issue tracker URL or key).
+        #[arg(long = "external-ref", value_name = "REF")]
+        external_ref: Option<String>,
+    },
+    /// Show one issue in full.
+    Show {
+        /// The issue id.
+        id: String,
+    },
+    /// List issue digests.
+    List {
+        /// Only issues with this status (closed included when named).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Only issues of this type.
+        #[arg(long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+        /// Only issues assigned to this name.
+        #[arg(long, value_name = "NAME")]
+        assignee: Option<String>,
+        /// Only issues carrying this label.
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+        /// Only issues with this priority.
+        #[arg(long, value_name = "N")]
+        priority: Option<i64>,
+        /// Only closed issues; the default excludes them.
+        #[arg(long)]
+        all: bool,
+        /// Stop after this many issues.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// Change an issue's fields.
+    Update {
+        /// The issue id.
+        id: String,
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        design: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        acceptance: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        notes: Option<String>,
+        /// The new status: open, in_progress or deferred (use `rbd close`).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        #[arg(long, value_name = "N")]
+        priority: Option<i64>,
+        #[arg(long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+        /// Set the assignee; an empty value clears it.
+        #[arg(long, value_name = "NAME")]
+        assignee: Option<String>,
+        /// Add a label (repeatable).
+        #[arg(long = "add-label", value_name = "LABEL")]
+        add_labels: Vec<String>,
+        /// Remove a label (repeatable).
+        #[arg(long = "remove-label", value_name = "LABEL")]
+        remove_labels: Vec<String>,
+        #[arg(long = "external-ref", value_name = "REF")]
+        external_ref: Option<String>,
+    },
+    /// Close an issue (a closed issue is a no-op success).
+    Close {
+        /// The issue id.
+        id: String,
+        /// Why the issue is closed.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Reopen a closed issue.
+    Reopen {
+        /// The issue id.
+        id: String,
     },
 }
 
@@ -73,19 +178,119 @@ fn run() -> Result<(), Error> {
             remote,
             local,
         }) => cmd_init(&cli, prefix.clone(), remote.clone(), *local),
+        Some(Command::Create {
+            title,
+            type_,
+            priority,
+            description,
+            design,
+            acceptance,
+            notes,
+            parent,
+            labels,
+            external_ref,
+        }) => cmd_create(
+            &cli,
+            NewIssue {
+                title: title.clone(),
+                type_: type_.clone(),
+                priority: *priority,
+                description: description.clone(),
+                design: design.clone(),
+                acceptance: acceptance.clone(),
+                notes: notes.clone(),
+                parent: parent.clone(),
+                labels: labels.clone(),
+                external_ref: external_ref.clone(),
+            },
+        ),
+        Some(Command::Show { id }) => cmd_show(&cli, id),
+        Some(Command::List {
+            status,
+            type_,
+            assignee,
+            label,
+            priority,
+            all,
+            limit,
+        }) => cmd_list(
+            &cli,
+            ListFilter {
+                status: status.clone(),
+                type_: type_.clone(),
+                assignee: assignee.clone(),
+                label: label.clone(),
+                priority: *priority,
+                all: *all,
+                limit: *limit,
+            },
+        ),
+        Some(Command::Update {
+            id,
+            title,
+            description,
+            design,
+            acceptance,
+            notes,
+            status,
+            priority,
+            type_,
+            assignee,
+            add_labels,
+            remove_labels,
+            external_ref,
+        }) => cmd_update(
+            &cli,
+            IssueUpdate {
+                id: id.clone(),
+                title: title.clone(),
+                description: description.clone(),
+                design: design.clone(),
+                acceptance: acceptance.clone(),
+                notes: notes.clone(),
+                status: status.clone(),
+                priority: *priority,
+                type_: type_.clone(),
+                assignee: assignee.clone(),
+                add_labels: add_labels.clone(),
+                remove_labels: remove_labels.clone(),
+                external_ref: external_ref.clone(),
+            },
+        ),
+        Some(Command::Close { id, reason }) => cmd_close(&cli, id, reason.clone()),
+        Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
     }
 }
 
-/// `rbd where`: resolve the store for the current directory and print it.
-fn cmd_where(cli: &Cli) -> Result<(), Error> {
+/// The resolved store for the current directory: `--dir`, then `RBD_DIR`,
+/// then the usual resolution rules.
+fn resolved(cli: &Cli) -> Result<WhereOutput, Error> {
     let cwd = std::env::current_dir()
         .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
     let env_dir = std::env::var_os("RBD_DIR").filter(|value| !value.is_empty());
     let request = ResolveRequest::new(cwd, cli.dir.clone(), env_dir);
-    let output = resolve_store(&request)?;
+    resolve_store(&request)
+}
+
+/// The actor for this command: `--actor`, then `RBD_ACTOR`, then the git
+/// user name, else `unknown` (spec section 5).
+fn actor(cli: &Cli) -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let env_actor = std::env::var("RBD_ACTOR").ok();
+    let git_name = git_user_name(&cwd);
+    resolve_actor(
+        cli.actor.as_deref(),
+        env_actor.as_deref(),
+        git_name.as_deref(),
+    )
+}
+
+/// `rbd where`: resolve the store for the current directory and print it.
+fn cmd_where(cli: &Cli) -> Result<(), Error> {
+    let output = resolved(cli)?;
     if cli.json {
         println!("{}", Envelope::success(&output).to_json());
     } else {
@@ -119,6 +324,93 @@ fn cmd_init(
         println!("{}", Envelope::success(&outcome).to_json());
     } else {
         print_init(&outcome, explicit);
+    }
+    Ok(())
+}
+
+/// `rbd create`: one transaction; the text form prints the id, `--json` the
+/// digest.
+fn cmd_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| {
+        create_issue(conn, &new, &where_out.prefix, &actor, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("{}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd show`: the full issue.
+fn cmd_show(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id))?;
+    if cli.json {
+        println!("{}", Envelope::success(&issue).to_json());
+    } else {
+        print_full(&issue);
+    }
+    Ok(())
+}
+
+/// `rbd list`: digest rows.
+fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let digests = with_store_read(&where_out.data, |conn| list_issues(conn, &filter))?;
+    if cli.json {
+        println!("{}", Envelope::success(&digests).to_json());
+    } else {
+        for digest in &digests {
+            println!(
+                "{} {} p{} {} {}",
+                digest.id, digest.status, digest.priority, digest.type_, digest.title
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `rbd update`: one transaction.
+fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| update_issue(conn, &update, &now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("updated {}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd close`: one transaction; closing a closed issue writes nothing.
+fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| {
+        close_issue(conn, id, reason.as_deref(), &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("closed {}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd reopen`: one transaction.
+fn cmd_reopen(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| reopen_issue(conn, id, &now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("reopened {}", digest.id);
     }
     Ok(())
 }
@@ -160,6 +452,55 @@ fn print_where(output: &WhereOutput) {
         println!("redirected_from: {}", from.display());
     }
     println!("cwd: {}", output.cwd.display());
+}
+
+/// The text form of `show`: one `label: value` line per set property, then
+/// the body sections.
+fn print_full(issue: &FullIssue) {
+    println!("id: {}", issue.id);
+    println!("title: {}", issue.title);
+    println!("status: {}", issue.status);
+    println!("priority: {}", issue.priority);
+    println!("type: {}", issue.type_);
+    if let Some(value) = &issue.assignee {
+        println!("assignee: {value}");
+    }
+    if !issue.labels.is_empty() {
+        println!("labels: {}", issue.labels.join(", "));
+    }
+    if let Some(value) = &issue.parent {
+        println!("parent: {value}");
+    }
+    println!("created_by: {}", issue.created_by);
+    println!("created_at: {}", issue.created_at);
+    println!("updated_at: {}", issue.updated_at);
+    if let Some(value) = &issue.closed_at {
+        println!("closed_at: {value}");
+    }
+    if let Some(value) = &issue.close_reason {
+        println!("close_reason: {value}");
+    }
+    if let Some(value) = &issue.external_ref {
+        println!("external_ref: {value}");
+    }
+    if let Some(value) = &issue.claimed_by {
+        println!("claimed_by: {value}");
+    }
+    if let Some(value) = &issue.claimed_at {
+        println!("claimed_at: {value}");
+    }
+    if let Some(text) = &issue.description {
+        println!("\n{text}");
+    }
+    for (name, value) in [
+        ("design", &issue.design),
+        ("acceptance", &issue.acceptance),
+        ("notes", &issue.notes),
+    ] {
+        if let Some(text) = value {
+            println!("\n## {name}\n\n{text}");
+        }
+    }
 }
 
 /// Clap's rendered error without its own `error: ` prefix, which `report`

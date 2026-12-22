@@ -16,6 +16,11 @@ run = "cargo build --workspace --release"
 description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network."
 run = "cargo fetch --locked && cargo test --workspace"
 
+
+[tasks.perf-issues]
+description = "Step 3 acceptance: `rbd list` cold at 2,000 issues (release build) stays under 500 ms. Seeds 2,000 issues in one transaction and prints the measured time."
+run = "cargo test --release -p rbd-cli --test issues -- --ignored --nocapture perf_list"
+
 [tasks.lint]
 description = "Format and lint the workspace. This is what CI runs on all three platforms."
 run = "cargo fmt --check --all && cargo clippy --workspace --all-targets --release -- -D warnings"

@@ -6,14 +6,14 @@ rbd (relate beads) is a small, graph-native issue tracker for AI-supervised deve
 
 It is not a drop-in replacement for bd and does not version issues. It is meant to be polished and to show what relate can do.
 
-Status: first milestone in progress. The workspace, the store open, the error and JSON envelope types and the canonical-form golden test exist, and the first two commands work: `rbd where` resolves the store for a directory and `rbd init` creates one (in a staging directory, renamed into place last), resolving first so a rerun writes nothing. The remaining commands arrive with the next steps.
+Status: first milestone in progress; steps 1-3 are in. The workspace, the store open, the error and JSON envelope types and the canonical-form golden test exist; `rbd where` resolves the store for a directory, `rbd init` creates one (in a staging directory, renamed into place last), and the issue commands work: `create`, `show`, `list`, `update`, `close` and `reopen` (`ids`: adaptive-length SHA-256 ids, `issues`: the Issue model and operations, `time`: millisecond RFC 3339 timestamps, `store::with_store_write` / `with_store_read`). The remaining commands arrive with the next steps.
 
 ## Where things are
 
 - `docs/design/prd.md`: product requirements, decisions and risks. This file is the authoritative PRD; the original Google Doc is no longer maintained.
 - `docs/design/implementation-spec.md`: the detailed specification (store resolution, data model, commands, merge rules, sync, concurrency, MCP, tests).
 - `docs/ADRs/`: architecture decision records (see below).
-- `crates/rbd-core`: model, store access (`open_store`), errors, JSON envelope, `config.yaml` parsing and prefix rules (`config`), the store resolver behind `rbd where` (`resolve`), store creation behind `rbd init` (`init`), URL redaction (`url`), readiness, claims, sync, merge, validation. Every operation lives here.
+- `crates/rbd-core`: model, store access (`open_store`, `with_store_write`, `with_store_read`), errors, JSON envelope, `config.yaml` parsing and prefix rules (`config`), the store resolver behind `rbd where` (`resolve`), store creation behind `rbd init` (`init`), URL redaction (`url`), issue ids (`ids`), the Issue model and the issue operations behind `create`/`show`/`list`/`update`/`close`/`reopen` (`issues`), RFC 3339 timestamps (`time`), readiness, claims, sync, merge, validation. Every operation lives here.
 - `crates/rbd-cli`: argument parsing and output formatting only; produces the `rbd` binary.
 - `crates/rbd-mcp`: the MCP server over stdio, a second thin front end over `rbd-core` (a stub until the MCP milestone).
 - `tests/`: integration tests that drive the built binary, and `tests/golden/issue-note.md`, the canonical-form golden file.
@@ -46,6 +46,7 @@ Run from `main/`:
 - `mise run spike-pull` — Spike 1's local scenarios: non-canonical notes and bad notes.
 - `mise run spike-pull-git` — Spike 1's pull scenarios (2,000 and 10,000 issues); uses a temporary bare repository unless `RBD_SPIKE1_REMOTE` names one.
 - `mise run spike-pull-linux` — Spike 1's pull scenario on Linux in Docker.
+- `mise run perf-issues` — step 3's budget: seeds 2,000 issues in one transaction and times a cold `rbd list` (release build, must stay under 500 ms). Not part of `test` or `ci`.
 
 Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. The spike tasks and `lint-spikes` are not part of `test` or `ci`; run them locally when changing anything under `spikes/`.
 

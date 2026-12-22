@@ -1,0 +1,917 @@
+//! Issues (implementation spec sections 4 and 5): the `Issue` label's
+//! properties, the digest and full-issue shapes, and the create, show, list,
+//! update, close and reopen operations. Every function here runs inside a
+//! connection handed over by [`crate::store::with_store_write`] or
+//! [`crate::store::with_store_read`]; none of them opens a store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use relate::{Connection, QueryResult, Value};
+use serde::Serialize;
+
+use crate::error::{Error, Result};
+use crate::ids::{child_id, generate_id, random_nonce, validate_id};
+use crate::store::map_relate_error;
+
+/// Every issue status the data model knows (section 4). `blocked` is kept for
+/// notes that carry it; `update --status` accepts only the settable ones.
+pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "closed", "deferred"];
+
+/// The statuses `update` may set: `closed` goes through `rbd close`, and
+/// `blocked` is computed from edges rather than set.
+pub const UPDATABLE_STATUSES: &[&str] = &["open", "in_progress", "deferred"];
+
+/// Every issue type.
+pub const TYPES: &[&str] = &["task", "bug", "feature", "epic", "chore"];
+
+/// The default type for `create`.
+pub const DEFAULT_TYPE: &str = "task";
+
+/// The default priority for `create`.
+pub const DEFAULT_PRIORITY: i64 = 2;
+
+/// Every relationship type the edges shape carries (section 4).
+pub const EDGE_TYPES: &[&str] = &[
+    "BLOCKS",
+    "WAITS_FOR",
+    "PARENT_OF",
+    "RELATED",
+    "DISCOVERED_FROM",
+    "GATES",
+    "ON",
+];
+
+/// The digest (section 5): what `list` returns, what `create` returns as
+/// JSON data, and the cheap identity fields `show` carries too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Digest {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i64,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub assignee: Option<String>,
+    pub parent: Option<String>,
+    pub blocked_by: Vec<String>,
+}
+
+/// One side of an edge type: outgoing and incoming entries, with the target's
+/// id and the edge's properties.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct EdgeSides {
+    #[serde(rename = "out")]
+    pub outbound: Vec<EdgeRef>,
+    #[serde(rename = "in")]
+    pub inbound: Vec<EdgeRef>,
+}
+
+/// One edge end in `show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EdgeRef {
+    pub id: String,
+    pub created_at: Option<String>,
+    pub created_by: Option<String>,
+    pub metadata: Option<String>,
+}
+
+/// Every edge type, each with both directions, empty when the issue has no
+/// edges of that type. Forward compatible: a type that arrives later already
+/// has a key here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Edges {
+    #[serde(rename = "BLOCKS")]
+    pub blocks: EdgeSides,
+    #[serde(rename = "WAITS_FOR")]
+    pub waits_for: EdgeSides,
+    #[serde(rename = "PARENT_OF")]
+    pub parent_of: EdgeSides,
+    #[serde(rename = "RELATED")]
+    pub related: EdgeSides,
+    #[serde(rename = "DISCOVERED_FROM")]
+    pub discovered_from: EdgeSides,
+    #[serde(rename = "GATES")]
+    pub gates: EdgeSides,
+    #[serde(rename = "ON")]
+    pub on: EdgeSides,
+}
+
+impl Edges {
+    fn sides_mut(&mut self, edge_type: &str) -> Option<&mut EdgeSides> {
+        Some(match edge_type {
+            "BLOCKS" => &mut self.blocks,
+            "WAITS_FOR" => &mut self.waits_for,
+            "PARENT_OF" => &mut self.parent_of,
+            "RELATED" => &mut self.related,
+            "DISCOVERED_FROM" => &mut self.discovered_from,
+            "GATES" => &mut self.gates,
+            "ON" => &mut self.on,
+            _ => return None,
+        })
+    }
+}
+
+/// The full issue `show` returns: every property, the digest fields, every
+/// edge type in both directions, and the comment count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FullIssue {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: i64,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_by: String,
+    pub closed_at: Option<String>,
+    pub close_reason: Option<String>,
+    pub description: Option<String>,
+    pub design: Option<String>,
+    pub acceptance: Option<String>,
+    pub notes: Option<String>,
+    pub external_ref: Option<String>,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<String>,
+    pub parent: Option<String>,
+    pub blocked_by: Vec<String>,
+    pub edges: Edges,
+    pub comment_count: i64,
+}
+
+/// The fields `create` accepts (section 5 plus the step-3 additions).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewIssue {
+    pub title: String,
+    pub type_: Option<String>,
+    pub priority: Option<i64>,
+    pub description: Option<String>,
+    pub design: Option<String>,
+    pub acceptance: Option<String>,
+    pub notes: Option<String>,
+    pub parent: Option<String>,
+    pub labels: Vec<String>,
+    pub external_ref: Option<String>,
+}
+
+/// The fields `update` accepts; `None` leaves a field untouched. An empty
+/// `assignee` clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueUpdate {
+    pub id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub design: Option<String>,
+    pub acceptance: Option<String>,
+    pub notes: Option<String>,
+    pub status: Option<String>,
+    pub priority: Option<i64>,
+    pub type_: Option<String>,
+    pub assignee: Option<String>,
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+    pub external_ref: Option<String>,
+}
+
+/// The `list` filters; unset fields do not filter. Closed issues are excluded
+/// unless `status` names a status or `all` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    pub status: Option<String>,
+    pub type_: Option<String>,
+    pub assignee: Option<String>,
+    pub label: Option<String>,
+    pub priority: Option<i64>,
+    pub all: bool,
+    pub limit: Option<usize>,
+}
+
+/// Resolve the actor (section 5): `--actor`, then `RBD_ACTOR`, then the git
+/// user name, else `unknown`.
+pub fn resolve_actor(
+    flag: Option<&str>,
+    env_value: Option<&str>,
+    git_name: Option<&str>,
+) -> String {
+    for value in [flag, env_value, git_name].into_iter().flatten() {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+// --- Value helpers ---------------------------------------------------------
+
+fn text(value: &str) -> Value {
+    Value::String(Arc::from(value))
+}
+
+fn opt_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn opt_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+
+fn list_of_strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::List(items) => items.iter().filter_map(opt_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn run(
+    conn: &mut Connection,
+    cypher: &str,
+    params: BTreeMap<String, Value>,
+) -> Result<QueryResult> {
+    conn.query_with_params(cypher, params)
+        .map_err(map_relate_error)
+}
+
+fn validate_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() {
+        return Err(Error::Validation("title must not be empty".to_string()));
+    }
+    Ok(())
+}
+
+fn check_type(value: &str) -> Result<()> {
+    if TYPES.contains(&value) {
+        Ok(())
+    } else {
+        Err(Error::Usage(format!(
+            "unknown type {value:?}; expected one of {}",
+            TYPES.join(", ")
+        )))
+    }
+}
+
+fn check_priority(priority: i64) -> Result<()> {
+    if (0..=4).contains(&priority) {
+        Ok(())
+    } else {
+        Err(Error::Usage(format!(
+            "priority must be 0 to 4, got {priority}"
+        )))
+    }
+}
+
+// --- create ----------------------------------------------------------------
+
+/// Create a new issue and return its digest. All reads (existence of the
+/// parent, the issue count, collisions) and the write happen in the caller's
+/// one transaction, so the uniqueness check cannot race the create.
+///
+/// A title may contain newlines: relate writes such a value as a YAML
+/// double-quoted escape and reads it back unchanged (verified on 1.7.0).
+pub fn create_issue(
+    conn: &mut Connection,
+    new: &NewIssue,
+    prefix: &str,
+    actor: &str,
+    now: &str,
+) -> Result<Digest> {
+    validate_title(&new.title)?;
+    let type_ = new
+        .type_
+        .clone()
+        .unwrap_or_else(|| DEFAULT_TYPE.to_string());
+    check_type(&type_)?;
+    let priority = new.priority.unwrap_or(DEFAULT_PRIORITY);
+    check_priority(priority)?;
+    if let Some(parent) = &new.parent {
+        validate_id(parent)?;
+    }
+
+    let id = match &new.parent {
+        Some(parent) => {
+            // The parent must exist before any write (exit 3).
+            let found = run(
+                conn,
+                "MATCH (p:Issue {name: $id}) RETURN p.name",
+                params(&[("id", text(parent))]),
+            )?;
+            if found.rows.is_empty() {
+                return Err(Error::NotFound(format!("issue {parent} not found")));
+            }
+            let children = run(
+                conn,
+                "MATCH (p:Issue {name: $parent})-[:PARENT_OF]->(c:Issue) RETURN c.name",
+                params(&[("parent", text(parent))]),
+            )?;
+            let existing: Vec<String> = children
+                .rows
+                .iter()
+                .filter_map(|row| row.first().and_then(opt_str))
+                .collect();
+            child_id(parent, &existing)?
+        }
+        None => {
+            let rows = run(conn, "MATCH (i:Issue) RETURN i.name", BTreeMap::new())?;
+            let existing: BTreeSet<String> = rows
+                .rows
+                .iter()
+                .filter_map(|row| row.first().and_then(opt_str))
+                .collect();
+            let nonce = random_nonce();
+            let count = existing.len() as u64;
+            generate_id(prefix, &new.title, now, &nonce, count, &|candidate| {
+                Ok(existing.contains(candidate))
+            })?
+        }
+    };
+
+    let mut props: Vec<&str> = vec![
+        "name: $name",
+        "title: $title",
+        "status: 'open'",
+        "priority: $priority",
+        "type: $type",
+        "created_at: $created_at",
+        "updated_at: $updated_at",
+        "created_by: $created_by",
+    ];
+    let mut bound: BTreeMap<String, Value> = BTreeMap::new();
+    bound.insert("name".to_string(), text(&id));
+    bound.insert("title".to_string(), text(&new.title));
+    bound.insert("priority".to_string(), Value::Int(priority));
+    bound.insert("type".to_string(), text(&type_));
+    bound.insert("created_at".to_string(), text(now));
+    bound.insert("updated_at".to_string(), text(now));
+    bound.insert("created_by".to_string(), text(actor));
+
+    for (key, value) in [
+        ("description", new.description.as_ref()),
+        ("design", new.design.as_ref()),
+        ("acceptance", new.acceptance.as_ref()),
+        ("notes", new.notes.as_ref()),
+        ("external_ref", new.external_ref.as_ref()),
+    ] {
+        if let Some(value) = value {
+            props.push(match key {
+                "description" => "description: $description",
+                "design" => "design: $design",
+                "acceptance" => "acceptance: $acceptance",
+                "notes" => "notes: $notes",
+                _ => "external_ref: $external_ref",
+            });
+            bound.insert(key.to_string(), text(value));
+        }
+    }
+    if !new.labels.is_empty() {
+        props.push("labels: $labels");
+        bound.insert(
+            "labels".to_string(),
+            Value::List(Arc::new(texts(&new.labels))),
+        );
+    }
+
+    let cypher = format!("CREATE (i:Issue {{{}}})", props.join(", "));
+    run(conn, &cypher, bound)?;
+
+    if let Some(parent) = &new.parent {
+        run(
+            conn,
+            "MATCH (p:Issue {name: $parent}), (c:Issue {name: $child}) \
+             CREATE (p)-[:PARENT_OF {created_at: $at, created_by: $actor}]->(c)",
+            params(&[
+                ("parent", text(parent)),
+                ("child", text(&id)),
+                ("at", text(now)),
+                ("actor", text(actor)),
+            ]),
+        )?;
+    }
+
+    Ok(Digest {
+        id,
+        title: new.title.clone(),
+        status: "open".to_string(),
+        priority,
+        type_,
+        assignee: None,
+        parent: new.parent.clone(),
+        blocked_by: Vec::new(),
+    })
+}
+
+// --- show ------------------------------------------------------------------
+
+/// Read one issue in full: every property, the digest fields, all edges in
+/// both directions, and the comment count.
+pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
+    validate_id(id)?;
+    let rows = run(
+        conn,
+        "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, \
+         i.assignee, i.labels, i.created_at, i.updated_at, i.created_by, i.closed_at, \
+         i.close_reason, i.description, i.design, i.acceptance, i.notes, i.external_ref, \
+         i.claimed_by, i.claimed_at",
+        params(&[("id", text(id))]),
+    )?;
+    let row = rows
+        .rows
+        .first()
+        .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
+    let cell = |index: usize| -> &Value { row.get(index).unwrap_or(&Value::Null) };
+
+    let edges = read_edges(conn, id)?;
+    let parent = edges.parent_of.inbound.first().map(|edge| edge.id.clone());
+
+    Ok(FullIssue {
+        id: id.to_string(),
+        title: opt_str(cell(0)).unwrap_or_default(),
+        status: opt_str(cell(1)).unwrap_or_default(),
+        priority: opt_i64(cell(2)).unwrap_or(DEFAULT_PRIORITY),
+        type_: opt_str(cell(3)).unwrap_or_else(|| DEFAULT_TYPE.to_string()),
+        assignee: opt_str(cell(4)),
+        labels: list_of_strings(cell(5)),
+        created_at: opt_str(cell(6)).unwrap_or_default(),
+        updated_at: opt_str(cell(7)).unwrap_or_default(),
+        created_by: opt_str(cell(8)).unwrap_or_default(),
+        closed_at: opt_str(cell(9)),
+        close_reason: opt_str(cell(10)),
+        description: opt_str(cell(11)),
+        design: opt_str(cell(12)),
+        acceptance: opt_str(cell(13)),
+        notes: opt_str(cell(14)),
+        external_ref: opt_str(cell(15)),
+        claimed_by: opt_str(cell(16)),
+        claimed_at: opt_str(cell(17)),
+        parent,
+        blocked_by: Vec::new(), // TODO(step 4): ids of open BLOCKS/WAITS_FOR blockers
+        edges,
+        comment_count: 0, // TODO(step 6): ON edges from Comment notes
+    })
+}
+
+fn read_edges(conn: &mut Connection, id: &str) -> Result<Edges> {
+    let mut edges = Edges::default();
+    let outgoing = run(
+        conn,
+        "MATCH (i:Issue {name: $id})-[r]->(t) RETURN type(r), t.name, r.created_at, \
+         r.created_by, r.metadata",
+        params(&[("id", text(id))]),
+    )?;
+    for row in &outgoing.rows {
+        let Some(edge_type) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        let Some(sides) = edges.sides_mut(&edge_type) else {
+            continue;
+        };
+        sides.outbound.push(edge_ref(row));
+    }
+    let incoming = run(
+        conn,
+        "MATCH (s)-[r]->(i:Issue {name: $id}) RETURN type(r), s.name, r.created_at, \
+         r.created_by, r.metadata",
+        params(&[("id", text(id))]),
+    )?;
+    for row in &incoming.rows {
+        let Some(edge_type) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        let Some(sides) = edges.sides_mut(&edge_type) else {
+            continue;
+        };
+        sides.inbound.push(edge_ref(row));
+    }
+    // Deterministic order: entries sorted by the other end's id.
+    for sides in [
+        &mut edges.blocks,
+        &mut edges.waits_for,
+        &mut edges.parent_of,
+        &mut edges.related,
+        &mut edges.discovered_from,
+        &mut edges.gates,
+        &mut edges.on,
+    ] {
+        sides.outbound.sort_by(|a, b| a.id.cmp(&b.id));
+        sides.inbound.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    Ok(edges)
+}
+
+fn edge_ref(row: &[Value]) -> EdgeRef {
+    EdgeRef {
+        id: row.get(1).and_then(opt_str).unwrap_or_default(),
+        created_at: row.get(2).and_then(opt_str),
+        created_by: row.get(3).and_then(opt_str),
+        metadata: row.get(4).and_then(opt_str),
+    }
+}
+
+// --- list ------------------------------------------------------------------
+
+/// List issue digests with the filters, in a deterministic order: priority,
+/// then `created_at`, then id. Closed issues are excluded unless the filter
+/// names a status or sets `all`.
+pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {
+    if let Some(status) = &filter.status {
+        if !STATUSES.contains(&status.as_str()) {
+            return Err(Error::Usage(format!(
+                "unknown status {status:?}; expected one of {}",
+                STATUSES.join(", ")
+            )));
+        }
+    }
+    if let Some(type_) = &filter.type_ {
+        check_type(type_)?;
+    }
+    if let Some(priority) = filter.priority {
+        check_priority(priority)?;
+    }
+
+    let rows = run(
+        conn,
+        "MATCH (i:Issue) RETURN i.name, i.title, i.status, i.priority, i.type, \
+         i.assignee, i.created_at, i.labels",
+        BTreeMap::new(),
+    )?;
+
+    let mut picked: Vec<(i64, String, Digest)> = Vec::new();
+    for row in &rows.rows {
+        let status = row.get(2).and_then(opt_str).unwrap_or_default();
+        match &filter.status {
+            Some(wanted) if &status != wanted => continue,
+            None if !filter.all && status == "closed" => continue,
+            _ => {}
+        }
+        let type_ = row.get(4).and_then(opt_str).unwrap_or_default();
+        if let Some(wanted) = &filter.type_ {
+            if &type_ != wanted {
+                continue;
+            }
+        }
+        let assignee = row.get(5).and_then(opt_str);
+        if let Some(wanted) = &filter.assignee {
+            if assignee.as_deref() != Some(wanted.as_str()) {
+                continue;
+            }
+        }
+        let priority = row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY);
+        if let Some(wanted) = filter.priority {
+            if priority != wanted {
+                continue;
+            }
+        }
+        if let Some(label) = &filter.label {
+            let labels = row.get(7).map(list_of_strings).unwrap_or_default();
+            if !labels.iter().any(|value| value == label) {
+                continue;
+            }
+        }
+        let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
+        let digest = Digest {
+            id: row.first().and_then(opt_str).unwrap_or_default(),
+            title: row.get(1).and_then(opt_str).unwrap_or_default(),
+            status,
+            priority,
+            type_,
+            assignee,
+            parent: None,
+            blocked_by: Vec::new(), // TODO(step 4)
+        };
+        picked.push((priority, created_at, digest));
+    }
+    picked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+    let mut digests: Vec<Digest> = picked.into_iter().map(|(_, _, digest)| digest).collect();
+    if let Some(limit) = filter.limit {
+        digests.truncate(limit);
+    }
+
+    let parents = parent_map(conn)?;
+    for digest in &mut digests {
+        digest.parent = parents.get(&digest.id).cloned();
+    }
+    Ok(digests)
+}
+
+/// Every `PARENT_OF` edge as child id → parent id.
+fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
+    let rows = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) RETURN c.name, p.name",
+        BTreeMap::new(),
+    )?;
+    let mut map = BTreeMap::new();
+    for row in &rows.rows {
+        if let (Some(child), Some(parent)) =
+            (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
+        {
+            map.insert(child, parent);
+        }
+    }
+    Ok(map)
+}
+
+// --- update ----------------------------------------------------------------
+
+/// Change fields of an issue and return its digest. `update` never closes or
+/// reopens: `--status closed` is a usage error (exit 2, pointing at
+/// `rbd close`), and any update of a closed issue is a conflict (exit 4).
+pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> Result<Digest> {
+    validate_id(&update.id)?;
+    if let Some(title) = &update.title {
+        validate_title(title)?;
+    }
+    if let Some(status) = &update.status {
+        if status == "closed" {
+            return Err(Error::Usage(format!(
+                "status `closed` is not set with update; run `rbd close {}`",
+                update.id
+            )));
+        }
+        if !UPDATABLE_STATUSES.contains(&status.as_str()) {
+            return Err(Error::Usage(format!(
+                "unknown status {status:?} for update; expected one of {}",
+                UPDATABLE_STATUSES.join(", ")
+            )));
+        }
+    }
+    if let Some(priority) = update.priority {
+        check_priority(priority)?;
+    }
+    if let Some(type_) = &update.type_ {
+        check_type(type_)?;
+    }
+    let any_change = update.title.is_some()
+        || update.description.is_some()
+        || update.design.is_some()
+        || update.acceptance.is_some()
+        || update.notes.is_some()
+        || update.status.is_some()
+        || update.priority.is_some()
+        || update.type_.is_some()
+        || update.assignee.is_some()
+        || update.external_ref.is_some()
+        || !update.add_labels.is_empty()
+        || !update.remove_labels.is_empty();
+    if !any_change {
+        return Err(Error::Usage("no changes given to update".to_string()));
+    }
+
+    let current = run(
+        conn,
+        "MATCH (i:Issue {name: $id}) RETURN i.status, i.labels",
+        params(&[("id", text(&update.id))]),
+    )?;
+    let row = current
+        .rows
+        .first()
+        .ok_or_else(|| Error::NotFound(format!("issue {} not found", update.id)))?;
+    let current_status = row.first().and_then(opt_str).unwrap_or_default();
+    if current_status == "closed" {
+        return Err(Error::Conflict(format!(
+            "issue {} is closed; run `rbd reopen {}` first",
+            update.id, update.id
+        )));
+    }
+    let current_labels = row.get(1).map(list_of_strings).unwrap_or_default();
+
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut bound: BTreeMap<String, Value> = BTreeMap::new();
+    bound.insert("id".to_string(), text(&update.id));
+    bound.insert("updated_at".to_string(), text(now));
+
+    if let Some(title) = &update.title {
+        clauses.push("i.title = $title");
+        bound.insert("title".to_string(), text(title));
+    }
+    if let Some(description) = &update.description {
+        clauses.push("i.description = $description");
+        bound.insert("description".to_string(), text(description));
+    }
+    if let Some(design) = &update.design {
+        clauses.push("i.design = $design");
+        bound.insert("design".to_string(), text(design));
+    }
+    if let Some(acceptance) = &update.acceptance {
+        clauses.push("i.acceptance = $acceptance");
+        bound.insert("acceptance".to_string(), text(acceptance));
+    }
+    if let Some(notes) = &update.notes {
+        clauses.push("i.notes = $notes");
+        bound.insert("notes".to_string(), text(notes));
+    }
+    if let Some(status) = &update.status {
+        clauses.push("i.status = $status");
+        bound.insert("status".to_string(), text(status));
+    }
+    if let Some(priority) = update.priority {
+        clauses.push("i.priority = $priority");
+        bound.insert("priority".to_string(), Value::Int(priority));
+    }
+    if let Some(type_) = &update.type_ {
+        clauses.push("i.type = $type");
+        bound.insert("type".to_string(), text(type_));
+    }
+    if let Some(assignee) = &update.assignee {
+        if assignee.is_empty() {
+            clauses.push("i.assignee = null");
+        } else {
+            clauses.push("i.assignee = $assignee");
+            bound.insert("assignee".to_string(), text(assignee));
+        }
+    }
+    if let Some(external_ref) = &update.external_ref {
+        clauses.push("i.external_ref = $external_ref");
+        bound.insert("external_ref".to_string(), text(external_ref));
+    }
+    if !update.add_labels.is_empty() || !update.remove_labels.is_empty() {
+        let mut labels: BTreeSet<String> = current_labels.into_iter().collect();
+        for label in &update.add_labels {
+            if label.trim().is_empty() {
+                return Err(Error::Validation("label must not be empty".to_string()));
+            }
+            labels.insert(label.clone());
+        }
+        for label in &update.remove_labels {
+            labels.remove(label);
+        }
+        if labels.is_empty() {
+            clauses.push("i.labels = null");
+        } else {
+            let values: Vec<String> = labels.into_iter().collect();
+            clauses.push("i.labels = $labels");
+            bound.insert("labels".to_string(), Value::List(Arc::new(texts(&values))));
+        }
+    }
+
+    let cypher = format!(
+        "MATCH (i:Issue {{name: $id}}) SET {}, i.updated_at = $updated_at",
+        clauses.join(", ")
+    );
+    run(conn, &cypher, bound)?;
+    read_digest(conn, &update.id)
+}
+
+// --- close / reopen --------------------------------------------------------
+
+/// Close an issue: set `status`, `closed_at` and `updated_at`, and
+/// `close_reason` when given. The claim fields stay. Closing an already
+/// closed issue is an idempotent no-op: success, `updated_at` untouched.
+pub fn close_issue(
+    conn: &mut Connection,
+    id: &str,
+    reason: Option<&str>,
+    now: &str,
+) -> Result<Digest> {
+    validate_id(id)?;
+    let status = read_status(conn, id)?;
+    if status == "closed" {
+        return read_digest(conn, id);
+    }
+    let mut bound = params(&[
+        ("id", text(id)),
+        ("closed_at", text(now)),
+        ("updated_at", text(now)),
+    ]);
+    let mut set = vec![
+        "i.status = 'closed'",
+        "i.closed_at = $closed_at",
+        "i.updated_at = $updated_at",
+    ];
+    if let Some(reason) = reason {
+        set.push("i.close_reason = $close_reason");
+        bound.insert("close_reason".to_string(), text(reason));
+    }
+    let cypher = format!("MATCH (i:Issue {{name: $id}}) SET {}", set.join(", "));
+    run(conn, &cypher, bound)?;
+    read_digest(conn, id)
+}
+
+/// Reopen a closed issue: status back to `open`, and clear `closed_at`,
+/// `close_reason` and the claim fields. Reopening a non-closed issue is a
+/// conflict (exit 4).
+pub fn reopen_issue(conn: &mut Connection, id: &str, now: &str) -> Result<Digest> {
+    validate_id(id)?;
+    let status = read_status(conn, id)?;
+    if status != "closed" {
+        return Err(Error::Conflict(format!("issue {id} is not closed")));
+    }
+    run(
+        conn,
+        "MATCH (i:Issue {name: $id}) SET i.status = 'open', i.closed_at = null, \
+         i.close_reason = null, i.claimed_by = null, i.claimed_at = null, \
+         i.updated_at = $updated_at",
+        params(&[("id", text(id)), ("updated_at", text(now))]),
+    )?;
+    read_digest(conn, id)
+}
+
+// --- shared reads ----------------------------------------------------------
+
+fn read_status(conn: &mut Connection, id: &str) -> Result<String> {
+    let rows = run(
+        conn,
+        "MATCH (i:Issue {name: $id}) RETURN i.status",
+        params(&[("id", text(id))]),
+    )?;
+    let row = rows
+        .rows
+        .first()
+        .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
+    Ok(row.first().and_then(opt_str).unwrap_or_default())
+}
+
+fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
+    let rows = run(
+        conn,
+        "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, i.assignee",
+        params(&[("id", text(id))]),
+    )?;
+    let row = rows
+        .rows
+        .first()
+        .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
+    let parents = parent_map(conn)?;
+    Ok(Digest {
+        id: id.to_string(),
+        title: row.first().and_then(opt_str).unwrap_or_default(),
+        status: row.get(1).and_then(opt_str).unwrap_or_default(),
+        priority: row.get(2).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+        type_: row
+            .get(3)
+            .and_then(opt_str)
+            .unwrap_or_else(|| DEFAULT_TYPE.to_string()),
+        assignee: row.get(4).and_then(opt_str),
+        parent: parents.get(id).cloned(),
+        blocked_by: Vec::new(), // TODO(step 4)
+    })
+}
+
+fn texts(values: &[String]) -> Vec<Value> {
+    values.iter().map(|value| text(value)).collect()
+}
+
+fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actor_prefers_flag_then_env_then_git_then_unknown() {
+        assert_eq!(resolve_actor(Some("ada"), Some("env"), Some("git")), "ada");
+        assert_eq!(resolve_actor(None, Some("env"), Some("git")), "env");
+        assert_eq!(resolve_actor(None, None, Some("git")), "git");
+        assert_eq!(resolve_actor(None, None, None), "unknown");
+        assert_eq!(resolve_actor(Some("  "), Some(""), Some("  ")), "unknown");
+    }
+
+    #[test]
+    fn edges_cover_every_documented_type() {
+        let mut edges = Edges::default();
+        for edge_type in EDGE_TYPES {
+            assert!(
+                edges.sides_mut(edge_type).is_some(),
+                "{edge_type} must have a slot in the edges object"
+            );
+        }
+        assert!(edges.sides_mut("NOPE").is_none());
+    }
+
+    #[test]
+    fn digest_serializes_with_type_and_parent_and_blocked_by() {
+        let digest = Digest {
+            id: "rbd-a1b2".into(),
+            title: "A title".into(),
+            status: "open".into(),
+            priority: 2,
+            type_: "task".into(),
+            assignee: None,
+            parent: None,
+            blocked_by: Vec::new(),
+        };
+        let value = serde_json::to_value(&digest).unwrap();
+        assert_eq!(value["type"], "task");
+        assert!(value.get("parent").is_some());
+        assert_eq!(value["parent"], serde_json::Value::Null);
+        assert_eq!(value["blocked_by"], serde_json::json!([]));
+        assert!(value.get("type_").is_none());
+    }
+}

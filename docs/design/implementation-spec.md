@@ -89,9 +89,9 @@ Remote: `--local` and `--remote` together is exit 2; `--local` overrides an infe
 
 ## 4. Data model
 
-**Ids.** Format `<prefix>-<hash>`, where the prefix is set at `rbd init` (lowercase letters and digits; an explicit `--prefix` has no length cap beyond the 64-character id limit, while the derived default is capped at 8 characters) and the hash is lowercase base 36 of a digest of title, creation time and a random nonce, starting at 4 characters and growing by one on collision with an existing id. Child issues use `<parent id>.<n>`. Every id must match `^[a-z0-9][a-z0-9.-]*$` and be at most 64 characters, and is validated before any write. Relate treats names differing only in case as one, and a case collision fails at checkpoint, so ids are always lowercase.
+**Ids.** Format `<prefix>-<hash>`, where the prefix is set at `rbd init` (lowercase letters and digits; an explicit `--prefix` has no length cap beyond the 64-character id limit, while the derived default is capped at 8 characters) and the hash is lowercase base 36 of the SHA-256 digest (the pure-Rust `sha2` crate) of title, creation time and a random nonce. The hash length adapts to the issue count: the smallest `L >= 4` with `36^L >= 1000 * (issues + 1)`, where `issues` is the number of `Issue` nodes in the store before the create (4 characters up to 1,678 issues, 5 up to 60,465, and so on), so a cross-clone collision stays unlikely as a store grows (sync detects a same-id add/add in step 6); a local collision with an existing id still grows `L` by one. The uniqueness check and the create run in the same transaction. Uniqueness is enforced in code, not with a relate `CREATE CONSTRAINT`: a markdown store rebuilt from its notes loses constraints (verified on relate 1.7.0 — `SHOW CONSTRAINTS` is empty after deleting `.relate/` and a duplicate then inserts). Child issues use `<parent id>.<n>`, where `n` is the largest existing child number plus one (1 when there are none), written with a `PARENT_OF` edge from parent to child; the parent must exist (exit 3) and a child id over 64 characters is refused (exit 6). Every id must match `^[a-z0-9][a-z0-9.-]*$` and be at most 64 characters, and is validated before any write. Relate treats names differing only in case as one, and a case collision fails at checkpoint, so ids are always lowercase.
 
-**Timestamps** are RFC 3339 strings in UTC. `updated_at` is set on every change and drives merge decisions.
+**Timestamps** are RFC 3339 strings in UTC with millisecond precision and fixed width (for example `2026-12-22T17:52:01.123Z`), so string order is time order. `updated_at` is set on every change and drives merge decisions.
 
 **Labels and properties** (key property `name` holds the id on every label):
 
@@ -103,7 +103,7 @@ Remote: `--local` and `--remote` together is exit 2; `--local` overrides an infe
 | Memory | name (the key), updated_at; body is the text |
 | Wisp | same properties as Issue, label Wisp, never committed |
 
-**The `type` property.** Relate's markdown codec uses the frontmatter key `type` for the label, so a property named `type` is written to the note as `type_property` and read back as `type` (verified on relate 1.7.0; the canonical-form test pins the read-back). Code and queries always say `type`. The one rule that follows: a note must never carry both `type` and a property literally named `type_property`, because relate refuses to write it. The merge driver reads `type_property` as the property `type` and writes it back the same way.
+**The `type` property.** Relate's markdown codec uses the frontmatter key `type` for the label, so a property named `type` is written to the note as `type_property` and read back as `type` (verified on relate 1.7.0; the canonical-form test pins the read-back). Code and queries always say `type`. The one rule that follows: a note must never carry both `type` and a property literally named `type_property`, because relate refuses to write it. The merge driver reads `type_property` as the property `type` and writes it back the same way. A property named `labels` is written the same way, as `labels_property`, and read back as `labels`. Property values may contain newlines: relate writes such a value as a YAML double-quoted escape (`title: "a\nb"`) and reads it back unchanged (verified on relate 1.7.0), so a title or body may contain newlines and a newline in a title is not refused.
 
 **Relationships** (stored in the source note's frontmatter, one list per type):
 
@@ -134,7 +134,7 @@ The first two clauses are tested against relate; the parent clause must be added
 
 ## 5. Command reference (v0)
 
-Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then git user name). Exit codes:
+Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then the git user name read with the repository-routing scrub, else `unknown`). Exit codes:
 
 | Code | Meaning |
 |---|---|
@@ -149,17 +149,17 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 
 **JSON envelope.** Success: `{"ok": true, "data": ...}`. Failure: `{"ok": false, "error": {"code": "conflict", "message": "...", "retryable": false}}`. Error codes: `unexpected`, `usage`, `not_found`, `conflict`, `busy`, `validation`, `remote_unavailable`. `retryable` is true for `busy` and `remote_unavailable`; existing codes and exit numbers are unchanged (exit codes table above).
 
-**Digest** (returned by list, ready, blocked and MCP reads): id, title, status, priority, type, assignee, parent, blocked_by (ids). **Full issue** (show): every property, edges in both directions, gates, comment count; comments only with `--comments`.
+**Digest** (returned by list, ready, blocked, MCP reads, and `create --json`): id, title, status, priority, type, assignee, parent, blocked_by (ids). Forward compatible: `parent` (from `PARENT_OF`) and `blocked_by` (empty until the edges step) are always present, null and `[]` when unset. **Full issue** (show): every property, the digest fields, an `edges` object with every edge type (`BLOCKS`, `WAITS_FOR`, `PARENT_OF`, `RELATED`, `DISCOVERED_FROM`, `GATES`, `ON`), each `{"out": [...], "in": [...]}` with entries `{id, created_at, created_by, metadata}` sorted by the other end's id, empty arrays when there are none, and `comment_count` (0 until comments arrive); comments only with `--comments`.
 
 | Command | Behavior |
 |---|---|
 | `init [--prefix p] [--remote URL] [--local]` | Create the store, data branch and git configuration (design doc sections 3.2 and 4b; ADR 0004). Idempotent: a rerun never modifies anything and reports `store already exists`; `--dir`/`RBD_DIR` names the store directory itself. `--json` data: store, data, prefix, branch, remote, sync_available, created, prefix_source. |
 | `where` | Section 2. `--json` data: store, data, prefix, kind, resolved_by, redirected_from (always present, null when none), cwd; text form omits `redirected_from` when absent. |
-| `create <title> [-t type] [-p n] [-d text] [--parent id] [--label l]` | New issue; prints the id. |
-| `show <id>` | Full issue. |
-| `list [--status s] [--assignee a] [--label l] [--limit n]` | Digests. |
-| `update <id> [--title ...] [--status ...] [--priority ...] [--assignee ...] [--notes ...]` | Changes fields; sets `updated_at`. |
-| `close <id> [--reason text]` / `reopen <id>` | Status transitions. |
+| `create <title> [-t type] [-p n] [-d text] [--design text] [--acceptance text] [--notes text] [--parent id] [--label l] [--external-ref ref]` | New issue; the text form prints the id, `--json` data is the digest. Defaults: type `task`, priority 2, status `open`. A child (`--parent`) gets `<parent>.<n>` and a `PARENT_OF` edge; a missing parent is exit 3. An empty title, a bad id or a child id over 64 characters is exit 6; an unknown type or priority outside 0-4 is exit 2. |
+| `show <id>` | Full issue (`--json` data). A bad id is exit 6, a missing issue exit 3. |
+| `list [--status s] [--type t] [--assignee a] [--label l] [--priority p] [--all] [--limit n]` | Digests in a deterministic order: priority, then `created_at`, then id. Closed issues are excluded unless `--status` names a status or `--all` is set. |
+| `update <id> [--title ...] [--description ...] [--design ...] [--acceptance ...] [--notes ...] [--status ...] [--priority ...] [--type ...] [--assignee ...] [--add-label l] [--remove-label l] [--external-ref ...]` | Changes fields; sets `updated_at`; `--assignee ""` clears the assignee. `--status` accepts `open`, `in_progress` or `deferred`; `closed` is exit 2 ("use `rbd close`"). Updating a closed issue is exit 4 until it is reopened. Nothing to change is exit 2. |
+| `close <id> [--reason text]` / `reopen <id>` | `close` sets status `closed`, `closed_at`, `updated_at` and `close_reason`, and leaves the claim fields; closing an already closed issue is an idempotent no-op (success, `updated_at` untouched). `reopen` requires a closed issue (exit 4 otherwise), sets status `open` and clears `closed_at`, `close_reason`, `claimed_by` and `claimed_at`. |
 | `claim <id>` | Atomic: succeeds only if `claimed_by` is empty; sets claimed_by, claimed_at and status in_progress. Exit 4 if already claimed. |
 | `dep add <from> <type> <to>` / `dep rm ...` / `dep list <id>` | Edges. Adding an edge that would create a BLOCKS or PARENT_OF cycle fails with exit 6. |
 | `ready [--limit n]` / `blocked` | Digests from the readiness query; blocked includes what blocks each issue. |
@@ -217,7 +217,7 @@ If `data/` has unmerged changes that git cannot resolve, `sync` leaves git's sta
 
 ## 8. Concurrency
 
-- **Lock.** An exclusive advisory lock on `.rbd/lock` (file lock) is held for the whole of a command: open store, one transaction, close store. Waiting is bounded at 10 seconds with short sleeps; on timeout, exit 5 (busy, retryable).
+- **Lock.** An exclusive advisory lock on `.rbd/lock` (file lock) is held for the whole of a command: open store, one transaction, close store. Waiting is bounded at 10 seconds with short sleeps; on timeout, exit 5 (busy, retryable). Every mutation already runs through `with_store_write` in rbd-core (open, one transaction, set `updated_at`, close so the checkpoint writes notes); it is a stub until the lock goes inside it.
 - **Why not rely on relate:** a second writer on the same store fails immediately with a storage-locked error that relate itself marks as not retryable. The rbd lock makes processes queue instead.
 - **Write conflicts.** If relate still reports a write-write conflict (retryable), retry the whole command up to 3 times with short random delays.
 - **Claim.** Inside the transaction: match the issue where `claimed_by` is empty and set the claim fields; zero rows updated means someone else holds it, exit 4. The claim test starts 20 processes claiming one issue and requires exactly one success.

@@ -5,22 +5,35 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 mod git;
+pub mod ids;
 pub mod init;
+pub mod issues;
 pub mod resolve;
 pub mod store;
+pub mod time;
 pub mod url;
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
+pub use git::git_user_name;
+pub use ids::{
+    child_id, generate_id, hash_length, random_nonce, validate_id, MAX_ID_LEN, MIN_HASH_LEN,
+};
 pub use init::{
     init_store, init_store_with, merge_driver_command, InitOptions, InitOutcome, PrefixSource,
     COMMIT_MESSAGE, DATA_GITATTRIBUTES, DATA_GITIGNORE, STORE_GITIGNORE,
+};
+pub use issues::{
+    close_issue, create_issue, list_issues, reopen_issue, resolve_actor, show_issue, update_issue,
+    Digest, EdgeRef, EdgeSides, Edges, FullIssue, IssueUpdate, ListFilter, NewIssue,
+    DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
 };
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
     ResolveRequest, Resolved, ResolvedBy, WhereOutput,
 };
-pub use store::{open_store, OpenMode, Store, BODY_PROPERTIES};
+pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, BODY_PROPERTIES};
+pub use time::{format_rfc3339_millis, now_rfc3339_millis};
 pub use url::{redact_url, redact_urls};
