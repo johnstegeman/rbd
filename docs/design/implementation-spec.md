@@ -91,6 +91,8 @@ Rules established by testing:
 | Memory | name (the key), updated_at; body is the text |
 | Wisp | same properties as Issue, label Wisp, never committed |
 
+**The `type` property.** Relate's markdown codec uses the frontmatter key `type` for the label, so a property named `type` is written to the note as `type_property` and read back as `type` (verified on relate 1.7.0; the canonical-form test pins the read-back). Code and queries always say `type`. The one rule that follows: a note must never carry both `type` and a property literally named `type_property`, because relate refuses to write it. The merge driver reads `type_property` as the property `type` and writes it back the same way.
+
 **Relationships** (stored in the source note's frontmatter, one list per type):
 
 | Type | Direction | Meaning |
@@ -172,7 +174,7 @@ The `rbd` merge driver is registered by `init` in the clone's git config (`merge
 - **Deleted on one side, modified on the other:** keep the file (modification wins) and record a conflict.
 - **Both deleted:** deleted.
 
-**Output form (ADR 0002, Spike 1).** The driver writes the merged note in relate's exact canonical form, because relate rewrites *every* note whose bytes differ from its own rendering at the next checkpoint that writes anything: LF line endings and a trailing newline; frontmatter keys in relate's order (`type`, `name`, then the rest sorted); relationship keys sorted, entries sorted by target; values quoted only where YAML requires it; one blank line between the frontmatter and the body; `description` as the bare body and each further body property as a `## <name>` section. A relationship entry whose target has no note in the merge result is dropped and recorded as a conflict — a wikilink to a missing note makes a stub node in relate that no note describes.
+**Output form (ADR 0002, Spike 1).** The driver writes the merged note in relate's exact canonical form, because relate rewrites *every* note whose bytes differ from its own rendering at the next checkpoint that writes anything: LF line endings and a trailing newline; frontmatter keys in relate's order: `type` (the label) first, then every property sorted by name, `name` and the `type_property` mirror of our `type` property included, and no property is pulled to the front (the golden note `tests/golden/issue-note.md` is the reference, and the canonical-form test pins it); relationship keys sorted, entries sorted by target; values quoted only where YAML requires it; one blank line between the frontmatter and the body; `description` as the bare body and each further body property as a `## <name>` section. A relationship entry whose target has no note in the merge result is dropped and recorded as a conflict — a wikilink to a missing note makes a stub node in relate that no note describes.
 
 The driver never leaves conflict markers in a note: relate refuses to open a note that has them, naming the file and the line. If it cannot parse a file, it exits non-zero and `sync` stops with exit 6 and the file name.
 
