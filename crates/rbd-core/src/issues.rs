@@ -98,6 +98,20 @@ pub struct Edges {
 }
 
 impl Edges {
+    /// The sides of one edge type, or `None` for an unknown type.
+    pub fn sides(&self, edge_type: &str) -> Option<&EdgeSides> {
+        Some(match edge_type {
+            "BLOCKS" => &self.blocks,
+            "WAITS_FOR" => &self.waits_for,
+            "PARENT_OF" => &self.parent_of,
+            "RELATED" => &self.related,
+            "DISCOVERED_FROM" => &self.discovered_from,
+            "GATES" => &self.gates,
+            "ON" => &self.on,
+            _ => return None,
+        })
+    }
+
     fn sides_mut(&mut self, edge_type: &str) -> Option<&mut EdgeSides> {
         Some(match edge_type {
             "BLOCKS" => &mut self.blocks,
@@ -534,7 +548,15 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
     let cell = |index: usize| -> &Value { row.get(index).unwrap_or(&Value::Null) };
 
     let edges = read_edges(conn, &id)?;
-    let parent = edges.parent_of.inbound.first().map(|edge| edge.id.clone());
+    // The lowest parent id, the same rule as `parent_map`; a merge can leave
+    // more than one inbound PARENT_OF edge.
+    let parent = edges
+        .parent_of
+        .inbound
+        .iter()
+        .map(|edge| &edge.id)
+        .min()
+        .cloned();
     let blocked_by = crate::readiness::blocked_by_map(conn)?
         .get(&id)
         .cloned()

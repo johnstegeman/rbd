@@ -40,6 +40,118 @@ pub const DATA_GITIGNORE: &str =
 /// driver and is stored with LF line endings.
 pub const DATA_GITATTRIBUTES: &str = "*.md merge=rbd -text eol=lf\n";
 
+/// The data vault's committed ontology file (ADR 0007). Relate 1.7.0 refuses
+/// to reload a vault where a relationship type has only property-carrying
+/// (map-form) link entries and no file declares that type with a bare
+/// wikilink; this declaration travels with the notes in the vault.
+pub const ONTOLOGY_FILE: &str = "ontology.yaml";
+
+/// The committed ontology: the labels rbd writes and every endpoint
+/// combination of its relationship types that can carry properties, so a new
+/// property-carrying edge never breaks the load.
+pub const DATA_ONTOLOGY: &str = r#"schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json
+id: rbd-vault
+version: "1"
+nodes:
+  issue:
+    label: Issue
+  wisp:
+    label: Wisp
+  gate:
+    label: Gate
+  comment:
+    label: Comment
+relationships:
+  blocks_issue_issue:
+    type: BLOCKS
+    from: { node: issue }
+    to: { node: issue }
+  blocks_issue_wisp:
+    type: BLOCKS
+    from: { node: issue }
+    to: { node: wisp }
+  blocks_wisp_issue:
+    type: BLOCKS
+    from: { node: wisp }
+    to: { node: issue }
+  blocks_wisp_wisp:
+    type: BLOCKS
+    from: { node: wisp }
+    to: { node: wisp }
+  waits_for_issue_issue:
+    type: WAITS_FOR
+    from: { node: issue }
+    to: { node: issue }
+  waits_for_issue_wisp:
+    type: WAITS_FOR
+    from: { node: issue }
+    to: { node: wisp }
+  waits_for_wisp_issue:
+    type: WAITS_FOR
+    from: { node: wisp }
+    to: { node: issue }
+  waits_for_wisp_wisp:
+    type: WAITS_FOR
+    from: { node: wisp }
+    to: { node: wisp }
+  parent_of_issue_issue:
+    type: PARENT_OF
+    from: { node: issue }
+    to: { node: issue }
+  parent_of_issue_wisp:
+    type: PARENT_OF
+    from: { node: issue }
+    to: { node: wisp }
+  parent_of_wisp_issue:
+    type: PARENT_OF
+    from: { node: wisp }
+    to: { node: issue }
+  parent_of_wisp_wisp:
+    type: PARENT_OF
+    from: { node: wisp }
+    to: { node: wisp }
+  related_issue_issue:
+    type: RELATED
+    from: { node: issue }
+    to: { node: issue }
+  related_issue_wisp:
+    type: RELATED
+    from: { node: issue }
+    to: { node: wisp }
+  related_wisp_issue:
+    type: RELATED
+    from: { node: wisp }
+    to: { node: issue }
+  related_wisp_wisp:
+    type: RELATED
+    from: { node: wisp }
+    to: { node: wisp }
+  discovered_from_issue_issue:
+    type: DISCOVERED_FROM
+    from: { node: issue }
+    to: { node: issue }
+  discovered_from_issue_wisp:
+    type: DISCOVERED_FROM
+    from: { node: issue }
+    to: { node: wisp }
+  discovered_from_wisp_issue:
+    type: DISCOVERED_FROM
+    from: { node: wisp }
+    to: { node: issue }
+  discovered_from_wisp_wisp:
+    type: DISCOVERED_FROM
+    from: { node: wisp }
+    to: { node: wisp }
+  gates_gate_issue:
+    type: GATES
+    from: { node: gate }
+    to: { node: issue }
+  on_comment_issue:
+    type: ON
+    from: { node: comment }
+    to: { node: issue }
+"#;
+
 /// The deterministic root commit's message (ADR 0004, decision 5).
 pub const COMMIT_MESSAGE: &str = "rbd: initialize data store";
 
@@ -814,9 +926,10 @@ fn build_staged_store(
     };
 
     if !branch_present {
-        // The orphan branch's fixed contents (D15).
+        // The orphan branch's fixed contents (D15, ADR 0007).
         write_file(&data.join(".gitignore"), DATA_GITIGNORE)?;
         write_file(&data.join(".gitattributes"), DATA_GITATTRIBUTES)?;
+        write_file(&data.join(ONTOLOGY_FILE), DATA_ONTOLOGY)?;
     }
 
     // The prefix is chosen after the data directory exists, so the notes on a
@@ -831,7 +944,10 @@ fn build_staged_store(
     if !branch_present {
         run_git(
             &data,
-            &isolated_args(&isolated, &["add", "--", ".gitignore", ".gitattributes"]),
+            &isolated_args(
+                &isolated,
+                &["add", "--", ".gitignore", ".gitattributes", ONTOLOGY_FILE],
+            ),
             &[],
         )?;
         run_git(

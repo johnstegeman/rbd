@@ -18,17 +18,7 @@ fn pair(a: &str, b: &str) -> (String, String) {
 }
 
 fn empty_graph() -> Graph {
-    Graph {
-        issues: Vec::new(),
-        wisps: Vec::new(),
-        parents: Vec::new(),
-        extra_parents: Vec::new(),
-        blocks: Vec::new(),
-        waits_for: Vec::new(),
-        related: Vec::new(),
-        discovered_from: Vec::new(),
-        gates: Vec::new(),
-    }
+    Graph::default()
 }
 
 /// Create two issues (titles A and B) in one transaction.
@@ -316,6 +306,15 @@ fn a_dotted_id_child_must_come_from_its_immediate_dotted_parent() {
         removed.message(),
         "issue e.1 has a dotted id; its parent edge cannot be removed"
     );
+
+    // The existence check runs before the dotted-id rule: a missing parent
+    // edge on a dotted child is exit 3, not exit 6.
+    let missing = with_store_write(&data, |conn| {
+        dep_remove(conn, "x", "parent_of", "e.1", NOW2)
+    })
+    .expect_err("a missing edge is not found even on a dotted child");
+    assert_eq!(missing.exit_code(), 3, "{missing:?}");
+    assert_eq!(missing.message(), "edge x parent_of e.1 not found");
 
     let blocks = with_store_write(&data, |conn| {
         dep_add(conn, "e.1", "blocks", "x", "tester", NOW2)

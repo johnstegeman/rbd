@@ -43,3 +43,7 @@ The merge driver's output therefore decides whether a merge with any change of o
 ## Erratum (2026-12-22)
 
 Decision 1 says frontmatter keys are in the order `type`, `name`, then the rest sorted. The golden note written by the step 1 canonical-form test (`tests/golden/issue-note.md`) shows the real order: `type` (the label) first, then every property sorted by name, with `name` in its sorted place. A property named `type` is written as `type_property` and read back as `type` (spec section 4). The decision itself is unchanged: the driver writes exactly what relate renders, and the golden file is the reference.
+
+## Amendment (2026-12-22, ADR 0007)
+
+The vault layout gains `ontology.yaml`, a committed product file that `rbd init` writes and relate reads as the vault's ontology declaration (ADR 0007). It is not a note and the merge driver does not touch it. The consequence above that the store layout is unchanged held when this ADR was accepted; ADR 0007 supersedes that point.

@@ -135,14 +135,25 @@ pub fn dependency_cycle_message(cycle: &[String]) -> String {
 
 // --- the dep commands --------------------------------------------------------
 
+/// Every edge type `dep add` and `dep rm` accept, as the pair
+/// `(command-line name, relationship label)`: the one table both the type
+/// check and the label lookup consult, so they cannot drift.
+const DEP_EDGES: &[(&str, &str)] = &[
+    ("blocks", "BLOCKS"),
+    ("waits_for", "WAITS_FOR"),
+    ("parent_of", "PARENT_OF"),
+    ("related", "RELATED"),
+    ("discovered_from", "DISCOVERED_FROM"),
+];
+
 /// Every edge type `dep add` and `dep rm` accept, as spelled on the command
 /// line.
 pub const DEP_TYPES: &[&str] = &[
-    "blocks",
-    "waits_for",
-    "parent_of",
-    "related",
-    "discovered_from",
+    DEP_EDGES[0].0,
+    DEP_EDGES[1].0,
+    DEP_EDGES[2].0,
+    DEP_EDGES[3].0,
+    DEP_EDGES[4].0,
 ];
 
 /// The JSON data of `dep add` and `dep rm`: the resolved endpoints, the edge
@@ -237,7 +248,8 @@ pub fn dep_add(
 }
 
 /// Remove the stored edge from `from` to `to`, inside the caller's write
-/// transaction. A missing edge is exit 3; removing a `parent_of` edge from a
+/// transaction. The existence check runs first: a missing edge is exit 3,
+/// even on a dotted-id child. Removing an existing `parent_of` edge from a
 /// dotted-id child is exit 6 (the id would no longer match its parent). Closed
 /// issues are allowed, and a real removal moves `updated_at` on `from` only.
 pub fn dep_remove(
@@ -250,15 +262,15 @@ pub fn dep_remove(
     check_dep_type(type_)?;
     let from = resolve_endpoint(conn, from, IdMode::Write)?;
     let to = resolve_endpoint(conn, to, IdMode::Write)?;
-    if type_ == "parent_of" && to.contains('.') {
-        return Err(Error::Validation(format!(
-            "issue {to} has a dotted id; its parent edge cannot be removed"
-        )));
-    }
     let label = edge_label(type_);
     if !edge_exists(conn, label, &from, &to)? {
         return Err(Error::NotFound(format!(
             "edge {from} {type_} {to} not found"
+        )));
+    }
+    if type_ == "parent_of" && to.contains('.') {
+        return Err(Error::Validation(format!(
+            "issue {to} has a dotted id; its parent edge cannot be removed"
         )));
     }
     run(
@@ -368,14 +380,11 @@ fn check_dep_type(type_: &str) -> Result<()> {
 }
 
 fn edge_label(type_: &str) -> &'static str {
-    match type_ {
-        "blocks" => "BLOCKS",
-        "waits_for" => "WAITS_FOR",
-        "parent_of" => "PARENT_OF",
-        "related" => "RELATED",
-        "discovered_from" => "DISCOVERED_FROM",
-        other => unreachable!("{other} was checked against DEP_TYPES"),
-    }
+    DEP_EDGES
+        .iter()
+        .find(|(name, _)| *name == type_)
+        .map(|(_, label)| *label)
+        .unwrap_or_else(|| unreachable!("{type_} was checked against DEP_TYPES"))
 }
 
 fn edge_exists(conn: &mut Connection, label: &str, from: &str, to: &str) -> Result<bool> {

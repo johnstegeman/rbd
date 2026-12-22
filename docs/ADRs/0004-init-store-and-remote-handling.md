@@ -28,3 +28,7 @@ The step 2 design (ADR 0003) covered resolution, `rbd init` placement and `rbd w
 - The core gains `Error::RemoteUnavailable`, a URL redaction helper used everywhere a URL is shown, a flat `Config` reader/writer with unknown-key preservation, a staging-and-rename store creation path, deterministic root-commit creation and prefix adoption.
 - Tests add scenarios C1-C4, T1-T6 and I9-I36, including local bare remotes only (no network), the literal root commit hash and two independent inits with the same hash.
 - The store layout gains no new files beyond `config.yaml`, `lock`, `conflicts.jsonl`, `.gitignore` and `data/`; `data/.gitattributes` is exactly `*.md merge=rbd -text eol=lf` for the moment (step 6 may refine the merge-driver command form).
+
+## Amendment (2026-12-22, ADR 0007)
+
+Decision 5's deterministic root commit contents gain `data/ontology.yaml` alongside `data/.gitignore` and `data/.gitattributes` (ADR 0007). The consequence above that the store layout gains no new files beyond those listed no longer holds for the data store: it gains `ontology.yaml`. The deterministic root commit hash changes accordingly (the CLI test pins `037401e1db66cfd1c20c652ff687eaaa5d9d8aee`).

@@ -10,6 +10,8 @@
 //! `GIT_COMMON_DIR`), `RBD_DIR` removed, and `HOME`/`USERPROFILE` pointed at
 //! the fixture home.
 
+#![allow(dead_code)] // shared by several test binaries, each using a subset
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -268,4 +270,80 @@ pub fn layout_j3(f: &Fixture) -> Result<(), String> {
     f.mkdir("J/main/sub")?;
     f.mkdir("J/ws/sub")?;
     f.write("J/ws/.jj/repo", "../../main/.jj/repo\n")
+}
+
+/// Add one `created_by: 'bulk'` edge between two seeded Issues, for the scale
+/// fixtures.
+pub fn seed_edge(
+    conn: &mut relate::Connection,
+    from: &str,
+    to: &str,
+    label: &str,
+    at: &str,
+) -> Result<(), rbd_core::Error> {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("from".to_string(), relate::Value::String(from.into()));
+    params.insert("to".to_string(), relate::Value::String(to.into()));
+    params.insert("at".to_string(), relate::Value::String(at.into()));
+    conn.query_with_params(
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $at, created_by: 'bulk'}}]->(b)"
+        ),
+        params,
+    )
+    .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+    Ok(())
+}
+
+/// Seed the step 4 scale fixture in one transaction: 2,000 issues and 2,500
+/// edges (1,000 `BLOCKS`, 500 `WAITS_FOR`, 1,000 `PARENT_OF`). The fixture
+/// leaves 500 issues ready.
+pub fn seed_scale_graph(conn: &mut relate::Connection, now: &str) -> Result<(), rbd_core::Error> {
+    for index in 0..2_000 {
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "name".to_string(),
+            relate::Value::String(format!("rbd-{index:04x}").as_str().into()),
+        );
+        params.insert(
+            "title".to_string(),
+            relate::Value::String(format!("Issue number {index}").as_str().into()),
+        );
+        params.insert("at".to_string(), relate::Value::String(now.into()));
+        conn.query_with_params(
+            "CREATE (:Issue {name: $name, title: $title, status: 'open', priority: 2, \
+             type: 'task', created_at: $at, updated_at: $at, created_by: 'bulk'})",
+            params,
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+    }
+    for index in 0..1_000 {
+        seed_edge(
+            conn,
+            &format!("rbd-{index:04x}"),
+            &format!("rbd-{:04x}", index + 1000),
+            "BLOCKS",
+            now,
+        )?;
+    }
+    for index in 0..500 {
+        seed_edge(
+            conn,
+            &format!("rbd-{index:04x}"),
+            &format!("rbd-{:04x}", index + 1500),
+            "WAITS_FOR",
+            now,
+        )?;
+    }
+    for index in 0..1_000 {
+        seed_edge(
+            conn,
+            &format!("rbd-{index:04x}"),
+            &format!("rbd-{:04x}", index + 1000),
+            "PARENT_OF",
+            now,
+        )?;
+    }
+    Ok(())
 }

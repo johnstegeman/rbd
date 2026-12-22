@@ -159,13 +159,31 @@ fn assert_case(data: &Path, case: &Case) {
     );
 }
 
+/// The three cases with a named test of their own; the all-cases loop skips
+/// exactly these so every case runs once.
+const NAMED_CASES: [&str; 3] = [
+    "blocked_epic_with_children",
+    "parent_of_parent",
+    "deep_hierarchy",
+];
+
 #[test]
 fn every_readiness_case_has_its_expected_answer() {
     let cases = cases();
     assert_eq!(cases.len(), 37, "the corpus must have 37 readiness cases");
+    let mut ran = 0;
     for case in &cases {
+        if NAMED_CASES.contains(&case.name.as_str()) {
+            continue;
+        }
         check_case(case);
+        ran += 1;
     }
+    assert_eq!(
+        ran, 34,
+        "the all-cases loop runs the 34 cases without a named test"
+    );
+    assert_eq!(ran + NAMED_CASES.len(), 37);
 }
 
 #[test]
@@ -199,18 +217,12 @@ fn a_merged_cycle_still_answers() {
             ("b".into(), "open".into()),
             ("c".into(), "open".into()),
         ],
-        wisps: vec![],
-        parents: vec![],
-        extra_parents: vec![],
         blocks: vec![
             ("a".into(), "b".into()),
             ("b".into(), "c".into()),
             ("c".into(), "a".into()),
         ],
-        waits_for: vec![],
-        related: vec![],
-        discovered_from: vec![],
-        gates: vec![],
+        ..Default::default()
     };
     build_graph(&data, &graph).expect("build");
     let (ready, blocked) = with_store_read(&data, |conn| {
@@ -225,21 +237,26 @@ fn a_merged_cycle_still_answers() {
 #[test]
 fn a_direct_and_an_inherited_reason_are_listed_once_and_direct_only_in_the_digest() {
     let data = temp_data("direct-and-inherited");
+    // Two parent paths from the blocked epic to the child, so the ancestor
+    // reason arrives twice and must be deduplicated; plus a direct blocker on
+    // the child.
     let graph = Graph {
         issues: vec![
             ("epic".into(), "open".into()),
+            ("left".into(), "open".into()),
+            ("right".into(), "open".into()),
             ("child".into(), "open".into()),
             ("x".into(), "open".into()),
             ("y".into(), "open".into()),
         ],
-        wisps: vec![],
-        parents: vec![("epic".into(), "child".into())],
-        extra_parents: vec![],
+        parents: vec![
+            ("epic".into(), "left".into()),
+            ("epic".into(), "right".into()),
+            ("left".into(), "child".into()),
+            ("right".into(), "child".into()),
+        ],
         blocks: vec![("x".into(), "epic".into()), ("y".into(), "child".into())],
-        waits_for: vec![],
-        related: vec![],
-        discovered_from: vec![],
-        gates: vec![],
+        ..Default::default()
     };
     build_graph(&data, &graph).expect("build");
     let blocked = with_store_read(&data, blocked_issues).expect("blocked");
@@ -252,6 +269,10 @@ fn a_direct_and_an_inherited_reason_are_listed_once_and_direct_only_in_the_diges
         .iter()
         .map(|r| (r.kind.clone(), r.id.clone()))
         .collect();
+    let mut unique = reasons.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(reasons, unique, "reasons must not contain duplicates");
     assert_eq!(
         reasons,
         vec![
@@ -273,14 +294,8 @@ fn ready_and_blocked_keep_list_order_and_the_ready_limit_applies_after_ordering(
             ("a".into(), "open".into()),
             ("c".into(), "open".into()),
         ],
-        wisps: vec![],
-        parents: vec![],
-        extra_parents: vec![],
         blocks: vec![("a".into(), "b".into()), ("a".into(), "c".into())],
-        waits_for: vec![],
-        related: vec![],
-        discovered_from: vec![],
-        gates: vec![],
+        ..Default::default()
     };
     build_graph(&data, &graph).expect("build");
     let (ready_all, ready_limited, blocked) = with_store_read(&data, |conn| {
@@ -377,14 +392,8 @@ fn the_lowest_parent_id_wins_when_two_parents_exist() {
     let data = temp_data("two-parents-digest");
     let graph = Graph {
         issues: vec![("c".into(), "open".into())],
-        wisps: vec![],
         parents: vec![("p2".into(), "c".into()), ("p1".into(), "c".into())],
-        extra_parents: vec![],
-        blocks: vec![],
-        waits_for: vec![],
-        related: vec![],
-        discovered_from: vec![],
-        gates: vec![],
+        ..Default::default()
     };
     build_graph(&data, &graph).expect("build");
     let listed = rbd_core::with_store_read(&data, |conn| {

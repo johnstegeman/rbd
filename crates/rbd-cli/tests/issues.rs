@@ -7,6 +7,10 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod common;
+
+use common::seed_scale_graph;
+
 struct Project {
     root: PathBuf,
     dir: PathBuf,
@@ -744,55 +748,8 @@ fn perf_list_under_500ms_at_2000_issues() {
     let data = project.data_dir();
     let now = "2026-12-22T17:52:01.123Z";
     // Build 2,000 issues in one transaction.
-    rbd_core::with_store_write(&data, |conn| {
-        for index in 0..2_000 {
-            let mut params = std::collections::BTreeMap::new();
-            params.insert(
-                "name".to_string(),
-                relate::Value::String(format!("rbd-{index:04x}").as_str().into()),
-            );
-            params.insert(
-                "title".to_string(),
-                relate::Value::String(format!("Issue number {index}").as_str().into()),
-            );
-            params.insert("at".to_string(), relate::Value::String(now.into()));
-            conn.query_with_params(
-                "CREATE (:Issue {name: $name, title: $title, status: 'open', priority: 2, \
-                 type: 'task', created_at: $at, updated_at: $at, created_by: 'bulk'})",
-                params,
-            )
-            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
-        }
-        for index in 0..1_000 {
-            seed_edge(
-                conn,
-                &format!("rbd-{index:04x}"),
-                &format!("rbd-{:04x}", index + 1000),
-                "BLOCKS",
-                now,
-            )?;
-        }
-        for index in 0..500 {
-            seed_edge(
-                conn,
-                &format!("rbd-{index:04x}"),
-                &format!("rbd-{:04x}", index + 1500),
-                "WAITS_FOR",
-                now,
-            )?;
-        }
-        for index in 0..1_000 {
-            seed_edge(
-                conn,
-                &format!("rbd-{index:04x}"),
-                &format!("rbd-{:04x}", index + 1000),
-                "PARENT_OF",
-                now,
-            )?;
-        }
-        Ok(())
-    })
-    .expect("seed 2,000 issues and 2,500 edges");
+    rbd_core::with_store_write(&data, |conn| seed_scale_graph(conn, now))
+        .expect("seed 2,000 issues and 2,500 edges");
 
     // Cold list through the built binary.
     let started = std::time::Instant::now();
@@ -816,28 +773,4 @@ fn perf_list_under_500ms_at_2000_issues() {
         elapsed < std::time::Duration::from_millis(500),
         "list took {elapsed:?}, over the 500 ms budget"
     );
-}
-
-/// Add one `created_by: 'bulk'` edge between two seeded Issues, for the scale
-/// fixtures.
-fn seed_edge(
-    conn: &mut relate::Connection,
-    from: &str,
-    to: &str,
-    label: &str,
-    at: &str,
-) -> Result<(), rbd_core::Error> {
-    let mut params = std::collections::BTreeMap::new();
-    params.insert("from".to_string(), relate::Value::String(from.into()));
-    params.insert("to".to_string(), relate::Value::String(to.into()));
-    params.insert("at".to_string(), relate::Value::String(at.into()));
-    conn.query_with_params(
-        &format!(
-            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
-             CREATE (a)-[:{label} {{created_at: $at, created_by: 'bulk'}}]->(b)"
-        ),
-        params,
-    )
-    .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
-    Ok(())
 }

@@ -517,16 +517,13 @@ fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
         println!("{}", Envelope::success(&blocked).to_json());
     } else {
         for issue in &blocked {
-            let mut line = digest_line(&issue.digest);
-            if !issue.reasons.is_empty() {
-                let reasons: Vec<String> = issue
-                    .reasons
-                    .iter()
-                    .map(|reason| format!("{}: {}", reason.kind, reason.id))
-                    .collect();
-                line.push_str(&format!(" ({})", reasons.join(", ")));
-            }
-            println!("{line}");
+            // `blocked_issues` only returns issues with at least one reason.
+            let reasons: Vec<String> = issue
+                .reasons
+                .iter()
+                .map(|reason| format!("{}: {}", reason.kind, reason.id))
+                .collect();
+            println!("{} ({})", digest_line(&issue.digest), reasons.join(", "));
         }
     }
     Ok(())
@@ -548,15 +545,10 @@ fn print_digest_line(digest: &Digest) {
 /// Print one issue's edges: one line per edge type that has any, in the
 /// canonical type order, with `out:` and `in:` ids.
 fn print_edges(edges: &Edges) {
-    for (name, sides) in [
-        ("BLOCKS", &edges.blocks),
-        ("WAITS_FOR", &edges.waits_for),
-        ("PARENT_OF", &edges.parent_of),
-        ("RELATED", &edges.related),
-        ("DISCOVERED_FROM", &edges.discovered_from),
-        ("GATES", &edges.gates),
-        ("ON", &edges.on),
-    ] {
+    for &name in rbd_core::EDGE_TYPES {
+        let sides = edges
+            .sides(name)
+            .unwrap_or_else(|| unreachable!("{name} has a slot in Edges"));
         let mut line = String::from(name);
         if !sides.outbound.is_empty() {
             line.push_str(&format!(" out: {}", join_edge_ids(&sides.outbound)));

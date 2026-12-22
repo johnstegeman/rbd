@@ -24,6 +24,7 @@ pub fn temp_data(tag: &str) -> PathBuf {
 }
 
 /// One graph for [`build_graph`]: every list names ids, never validated.
+#[derive(Default)]
 pub struct Graph {
     pub issues: Vec<(String, String)>,
     pub wisps: Vec<String>,
@@ -35,99 +36,6 @@ pub struct Graph {
     pub discovered_from: Vec<(String, String)>,
     pub gates: Vec<(String, String, String)>,
 }
-
-/// The committed ontology: the node labels and every endpoint combination of
-/// the five Issue/Wisp edge types the graph builder writes with properties.
-const ONTOLOGY: &str = r#"schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json
-id: rbd-test-graph
-version: "1"
-nodes:
-  issue:
-    label: Issue
-  wisp:
-    label: Wisp
-relationships:
-  blocks_issue_issue:
-    type: BLOCKS
-    from: { node: issue }
-    to: { node: issue }
-  blocks_issue_wisp:
-    type: BLOCKS
-    from: { node: issue }
-    to: { node: wisp }
-  blocks_wisp_issue:
-    type: BLOCKS
-    from: { node: wisp }
-    to: { node: issue }
-  blocks_wisp_wisp:
-    type: BLOCKS
-    from: { node: wisp }
-    to: { node: wisp }
-  waits_for_issue_issue:
-    type: WAITS_FOR
-    from: { node: issue }
-    to: { node: issue }
-  waits_for_issue_wisp:
-    type: WAITS_FOR
-    from: { node: issue }
-    to: { node: wisp }
-  waits_for_wisp_issue:
-    type: WAITS_FOR
-    from: { node: wisp }
-    to: { node: issue }
-  waits_for_wisp_wisp:
-    type: WAITS_FOR
-    from: { node: wisp }
-    to: { node: wisp }
-  parent_of_issue_issue:
-    type: PARENT_OF
-    from: { node: issue }
-    to: { node: issue }
-  parent_of_issue_wisp:
-    type: PARENT_OF
-    from: { node: issue }
-    to: { node: wisp }
-  parent_of_wisp_issue:
-    type: PARENT_OF
-    from: { node: wisp }
-    to: { node: issue }
-  parent_of_wisp_wisp:
-    type: PARENT_OF
-    from: { node: wisp }
-    to: { node: wisp }
-  related_issue_issue:
-    type: RELATED
-    from: { node: issue }
-    to: { node: issue }
-  related_issue_wisp:
-    type: RELATED
-    from: { node: issue }
-    to: { node: wisp }
-  related_wisp_issue:
-    type: RELATED
-    from: { node: wisp }
-    to: { node: issue }
-  related_wisp_wisp:
-    type: RELATED
-    from: { node: wisp }
-    to: { node: wisp }
-  discovered_from_issue_issue:
-    type: DISCOVERED_FROM
-    from: { node: issue }
-    to: { node: issue }
-  discovered_from_issue_wisp:
-    type: DISCOVERED_FROM
-    from: { node: issue }
-    to: { node: wisp }
-  discovered_from_wisp_issue:
-    type: DISCOVERED_FROM
-    from: { node: wisp }
-    to: { node: issue }
-  discovered_from_wisp_wisp:
-    type: DISCOVERED_FROM
-    from: { node: wisp }
-    to: { node: wisp }
-"#;
 
 fn text(value: &str) -> Value {
     Value::String(value.into())
@@ -222,8 +130,9 @@ pub fn build_graph(data: &Path, graph: &Graph) -> Result<()> {
     // only map-form entries (edges with properties) when no file declares the
     // relationship type with a bare wikilink. The vault-committed ontology is
     // the declared vocabulary that travels with the notes, so the builder
-    // writes it alongside the graph.
-    std::fs::write(data.join("ontology.yaml"), ONTOLOGY).expect("write the test ontology");
+    // writes the product's own file alongside the graph (ADR 0007).
+    std::fs::write(data.join(rbd_core::ONTOLOGY_FILE), rbd_core::DATA_ONTOLOGY)
+        .expect("write the product ontology");
 
     let created_edges = with_store_write(data, |conn| {
         for id in &issue_ids {

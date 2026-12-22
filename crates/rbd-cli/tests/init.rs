@@ -24,11 +24,12 @@ use rbd_core::{canonicalize, Config};
 /// Read once from `git rev-parse HEAD` of a store created by `rbd init` and
 /// pinned here: fixed author and committer `rbd <rbd@localhost>`, fixed date
 /// `1970-01-01T00:00:00Z` (`0 +0000`), fixed message `rbd: initialize data
-/// store`, no parent, and exactly two files (`data/.gitignore` and
-/// `data/.gitattributes`), isolated from user git config. Two independent
-/// inits, and an init under a hostile user config, must produce this exact
-/// hash. Changing it is a deliberate change to the on-disk store format.
-const ROOT_COMMIT: &str = "59bb99ddd47de9fd0a137bc178c624e1409b9e22";
+/// store`, no parent, and exactly three files (`data/.gitignore`,
+/// `data/.gitattributes` and `data/ontology.yaml`), isolated from user git
+/// config. Two independent inits, and an init under a hostile user config,
+/// must produce this exact hash. Changing it is a deliberate change to the
+/// on-disk store format.
+const ROOT_COMMIT: &str = "037401e1db66cfd1c20c652ff687eaaa5d9d8aee";
 
 struct Run {
     code: i32,
@@ -203,6 +204,10 @@ fn assert_created_store_with_remote(
         rbd_core::DATA_GITATTRIBUTES
     );
     assert_eq!(
+        std::fs::read_to_string(data.join(rbd_core::ONTOLOGY_FILE)).unwrap(),
+        rbd_core::DATA_ONTOLOGY
+    );
+    assert_eq!(
         f.git(&data, &["symbolic-ref", "--short", "HEAD"])
             .expect("data branch"),
         "rbd-data"
@@ -253,6 +258,7 @@ fn snapshot(f: &Fixture, store_rel: &str) -> String {
         ".gitignore",
         "data/.gitignore",
         "data/.gitattributes",
+        "data/ontology.yaml",
     ] {
         let content = std::fs::read_to_string(store.join(rel))
             .unwrap_or_else(|err| format!("<cannot read: {err}>"));
@@ -788,8 +794,8 @@ fn i25_two_independent_inits_share_the_literal_root_commit() {
     assert_eq!(
         f.git(&one, &["ls-tree", "-r", "--name-only", "HEAD"])
             .unwrap(),
-        ".gitattributes\n.gitignore",
-        "the root commit holds only the data .gitignore and .gitattributes"
+        ".gitattributes\n.gitignore\nontology.yaml",
+        "the root commit holds only the data .gitignore, .gitattributes and ontology"
     );
     assert_eq!(
         f.git(&one, &["log", "-1", "--format=%an|%ae|%cn|%ce|%at|%ct|%s"])
@@ -2170,7 +2176,8 @@ impl Fixture {
     }
 
     /// Create a bare remote at `rel` whose `rbd-data` branch holds the data
-    /// `.gitignore`, `.gitattributes` and `notes` (`Issue/<name>.md`, body),
+    /// `.gitignore`, `.gitattributes`, `ontology.yaml` and `notes`
+    /// (`Issue/<name>.md`, body),
     /// pushed from a seed repository beside the fixture.
     pub fn bare_remote_with_branch(
         &self,
@@ -2185,6 +2192,8 @@ impl Fixture {
             .map_err(|err| format!("cannot write the seed .gitignore: {err}"))?;
         std::fs::write(seed.join(".gitattributes"), rbd_core::DATA_GITATTRIBUTES)
             .map_err(|err| format!("cannot write the seed .gitattributes: {err}"))?;
+        std::fs::write(seed.join(rbd_core::ONTOLOGY_FILE), rbd_core::DATA_ONTOLOGY)
+            .map_err(|err| format!("cannot write the seed ontology: {err}"))?;
         for (name, body) in notes {
             std::fs::write(issue.join(name), body)
                 .map_err(|err| format!("cannot write the seed note {name}: {err}"))?;
