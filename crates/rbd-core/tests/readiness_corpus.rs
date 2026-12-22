@@ -2,7 +2,7 @@
 //! plus the digest checks for `blocked_by` and `parent`.
 
 mod common;
-use common::{build_graph, temp_data, Graph};
+use common::{build_graph, temp_data, Graph, NOW};
 use rbd_core::{blocked_issues, ready_issues, with_store_read, with_store_write};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +43,6 @@ struct Case {
     #[serde(default)]
     blocked: BTreeMap<String, Vec<(String, String)>>,
 }
-
-const NOW: &str = "2026-12-22T17:52:01.123Z";
 
 fn cases() -> Vec<Case> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/readiness/cases.yaml");
@@ -333,7 +331,8 @@ fn blocked_by_and_parent_are_filled_in_every_digest_command() {
     .expect("create a and b");
     rbd_core::with_store_write(&data, |conn| {
         conn.query_with_params("MATCH (a:Issue {name: $a}), (b:Issue {name: $b}) CREATE (a)-[:BLOCKS {created_at: $at, created_by: 'tester'}]->(b)", [("a".to_string(), val(&a)), ("b".to_string(), val(&b)), ("at".to_string(), val(NOW))].into_iter().collect())
-            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?; Ok(())
+            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
     }).expect("add the edge");
     let listed = rbd_core::with_store_read(&data, |conn| {
         rbd_core::list_issues(conn, &rbd_core::ListFilter::default())

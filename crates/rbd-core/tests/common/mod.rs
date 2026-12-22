@@ -1,19 +1,24 @@
 //! Shared test support: temporary stores and a raw graph builder that writes
 //! nodes and edges without going through the production validation.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rbd_core::{with_store_write, Error, Result};
 use relate::{Connection, Value};
 
 pub const NOW: &str = "2026-12-22T17:52:01.123Z";
 
-/// A fresh, empty directory for one test's store.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh, empty directory for one test's store, unique per call so tests in
+/// one binary can run in parallel.
 pub fn temp_data(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rbd-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = std::env::temp_dir().join(format!(
+        "rbd-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("create the temp store directory");
     dir
 }
@@ -206,7 +211,13 @@ pub fn build_graph(data: &Path, graph: &Graph) -> Result<()> {
     for (_, _, issue) in &graph.gates {
         issue_ids.insert(issue);
     }
-
+    let expected_edges = graph.parents.len()
+        + graph.extra_parents.len()
+        + graph.blocks.len()
+        + graph.waits_for.len()
+        + graph.related.len()
+        + graph.discovered_from.len()
+        + graph.gates.len();
     // Relate 1.7.0 refuses to reload a note whose relationship list holds
     // only map-form entries (edges with properties) when no file declares the
     // relationship type with a bare wikilink. The vault-committed ontology is
@@ -214,7 +225,7 @@ pub fn build_graph(data: &Path, graph: &Graph) -> Result<()> {
     // writes it alongside the graph.
     std::fs::write(data.join("ontology.yaml"), ONTOLOGY).expect("write the test ontology");
 
-    with_store_write(data, |conn| {
+    let created_edges = with_store_write(data, |conn| {
         for id in &issue_ids {
             if gate_ids.contains(id) {
                 continue;
@@ -269,6 +280,23 @@ pub fn build_graph(data: &Path, graph: &Graph) -> Result<()> {
         for (gate, _, issue) in &graph.gates {
             edge(conn, &wisps, &gate_ids, "GATES", gate, issue, false)?;
         }
-        Ok(())
-    })
+        let rows = conn
+            .query("MATCH ()-[r]->() RETURN count(r)")
+            .map_err(|err| Error::Unexpected(err.to_string()))?;
+        let created = rows
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| match value {
+                Value::Int(count) => Some(*count),
+                _ => None,
+            })
+            .expect("count(r) returns an integer");
+        Ok(created)
+    })?;
+    assert_eq!(
+        created_edges as usize, expected_edges,
+        "build_graph must write every edge in the graph"
+    );
+    Ok(())
 }
