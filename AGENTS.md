@@ -16,7 +16,7 @@ Status: first milestone in progress; steps 1-3 are in. The workspace, the store 
 - `crates/rbd-core`: model, store access (`open_store`, `with_store_write`, `with_store_read`), errors, JSON envelope, `config.yaml` parsing and prefix rules (`config`), the store resolver behind `rbd where` (`resolve`), store creation behind `rbd init` (`init`), URL redaction (`url`), issue ids (`ids`), the Issue model and the issue operations behind `create`/`show`/`list`/`update`/`close`/`reopen` (`issues`), RFC 3339 timestamps (`time`), readiness, claims, sync, merge, validation. Every operation lives here.
 - `crates/rbd-cli`: argument parsing and output formatting only; produces the `rbd` binary.
 - `crates/rbd-mcp`: the MCP server over stdio, a second thin front end over `rbd-core` (a stub until the MCP milestone).
-- `tests/`: integration tests that drive the built binary, and `tests/golden/issue-note.md`, the canonical-form golden file.
+- `tests/golden/issue-note.md`: the canonical-form golden file. Integration tests that drive the built binary live in `crates/rbd-cli/tests/`; whole-store tests against `rbd-core` live in `crates/rbd-core/tests/`.
 - `spikes/`: throwaway proof-of-concept code with a `RESULTS.md` each. Read it, never extend it.
 
 ## Technology

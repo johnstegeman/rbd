@@ -259,6 +259,18 @@ fn check_type(value: &str) -> Result<()> {
     }
 }
 
+/// Labels are stored sorted and deduplicated, and an empty label is refused,
+/// so `create` and `update` produce the same list for the same labels.
+fn normalise_labels<'a>(labels: impl IntoIterator<Item = &'a String>) -> Result<Vec<String>> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for label in labels {
+        if label.trim().is_empty() {
+            return Err(Error::Validation("label must not be empty".to_string()));
+        }
+        set.insert(label.clone());
+    }
+    Ok(set.into_iter().collect())
+}
 fn check_priority(priority: i64) -> Result<()> {
     if (0..=4).contains(&priority) {
         Ok(())
@@ -295,6 +307,7 @@ pub fn create_issue(
     if let Some(parent) = &new.parent {
         validate_id(parent)?;
     }
+    let labels = normalise_labels(new.labels.iter())?;
 
     let id = match &new.parent {
         Some(parent) => {
@@ -371,12 +384,9 @@ pub fn create_issue(
             bound.insert(key.to_string(), text(value));
         }
     }
-    if !new.labels.is_empty() {
+    if !labels.is_empty() {
         props.push("labels: $labels");
-        bound.insert(
-            "labels".to_string(),
-            Value::List(Arc::new(texts(&new.labels))),
-        );
+        bound.insert("labels".to_string(), Value::List(Arc::new(texts(&labels))));
     }
 
     let cypher = format!("CREATE (i:Issue {{{}}})", props.join(", "));
@@ -738,11 +748,8 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
     }
     if !update.add_labels.is_empty() || !update.remove_labels.is_empty() {
         let mut labels: BTreeSet<String> = current_labels.into_iter().collect();
-        for label in &update.add_labels {
-            if label.trim().is_empty() {
-                return Err(Error::Validation("label must not be empty".to_string()));
-            }
-            labels.insert(label.clone());
+        for label in normalise_labels(update.add_labels.iter())? {
+            labels.insert(label);
         }
         for label in &update.remove_labels {
             labels.remove(label);

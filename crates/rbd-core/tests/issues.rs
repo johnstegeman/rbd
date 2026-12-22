@@ -84,7 +84,9 @@ fn hostile_text_round_trips_through_title_and_body() {
             issue.external_ref, new.external_ref,
             "external_ref for {id}"
         );
-        assert_eq!(issue.labels, new.labels, "labels for {id}");
+        let mut expected_labels = new.labels.clone();
+        expected_labels.sort();
+        assert_eq!(issue.labels, expected_labels, "labels for {id}");
         assert_eq!(issue.status, "open");
         assert_eq!(issue.type_, "task");
         assert_eq!(issue.priority, 2);
@@ -141,6 +143,34 @@ fn an_empty_title_is_a_validation_error() {
     .expect_err("an empty title is refused");
     assert_eq!(err.exit_code(), 6, "{err:?}");
     assert!(matches!(err, Error::Validation(_)));
+    let _ = std::fs::remove_dir_all(&data);
+}
+#[test]
+fn labels_are_sorted_deduplicated_and_never_empty() {
+    let data = temp_data("labels");
+    let now = "2026-12-22T17:52:01.123Z";
+    let id = with_store_write(&data, |conn| {
+        let new = NewIssue {
+            title: "Labelled".to_string(),
+            labels: vec!["beta".to_string(), "alpha".to_string(), "beta".to_string()],
+            ..NewIssue::default()
+        };
+        Ok(create_issue(conn, &new, "rbd", "tester", now)?.id)
+    })
+    .expect("create");
+    let issue = with_store_read(&data, |conn| show_issue(conn, &id)).expect("show");
+    assert_eq!(issue.labels, vec!["alpha".to_string(), "beta".to_string()]);
+
+    let err = with_store_write(&data, |conn| {
+        let new = NewIssue {
+            title: "Empty label".to_string(),
+            labels: vec!["  ".to_string()],
+            ..NewIssue::default()
+        };
+        create_issue(conn, &new, "rbd", "tester", now)
+    })
+    .expect_err("an empty label is refused");
+    assert_eq!(err.exit_code(), 6, "{err:?}");
     let _ = std::fs::remove_dir_all(&data);
 }
 
