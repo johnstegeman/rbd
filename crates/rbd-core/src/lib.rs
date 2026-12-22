@@ -6,6 +6,7 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod store;
+pub mod url;
 
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
@@ -13,3 +14,4 @@ pub use config::{
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use store::{open_store, OpenMode, Store, BODY_PROPERTIES};
+pub use url::{redact_url, redact_urls};
