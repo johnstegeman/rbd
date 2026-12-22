@@ -1,8 +1,8 @@
 //! Fixture generator for the store-resolution CLI tests
-//! (`docs/design/store-resolution-tests.md`, sections 5 and 6). What both test
-//! binaries use lives here; the scenario runner and the scenario-only layouts
-//! live in `scenarios.rs`, and the init-only remote fixtures in `init.rs`, so
-//! neither binary compiles helpers it never calls.
+//! (`docs/design/store-resolution-tests.md`, sections 5 and 6). What the test
+//! binaries share lives here; the scenario runner and the scenario-only layouts
+//! live in `scenarios.rs`, and the init-only remote fixtures in `init.rs`. Each
+//! test binary uses a subset of the helpers here and ignores the rest.
 //!
 //! Every scenario owns a fresh temporary directory with `Drop` cleanup.
 //! Child git and rbd processes get every inherited `GIT_*` variable removed

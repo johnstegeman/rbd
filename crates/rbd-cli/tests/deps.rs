@@ -303,12 +303,7 @@ fn ready_and_blocked_text_and_json() {
     project.ok_json(&["--actor", "tester", "dep", "add", &a, "blocks", &b]);
 
     let ready_text = project.text(&["ready"]);
-    assert!(
-        ready_text
-            .lines()
-            .any(|line| line.starts_with(&format!("{a} "))),
-        "{ready_text}"
-    );
+    assert_eq!(ready_text, format!("{a} open p2 task Alpha\n"));
     assert!(!ready_text.contains(&b), "{ready_text}");
 
     let ready_json = project.ok_json(&["ready"]);
@@ -424,7 +419,11 @@ fn perf_ready_under_500ms_at_2000_issues() {
     // (1,000), rbd-0000..rbd-01f3 wait on another issue (500), and the children
     // that inherit a blocked parent are already among those 1,500. The other
     // 500 are ready.
-    assert_eq!(rows.len(), 500, "expected 500 ready rows");
+    assert_eq!(
+        rows.len(),
+        500,
+        "expected 500 ready rows (rbd-01f4..rbd-03e7)"
+    );
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "ready took {elapsed:?}, over the 500 ms budget"

@@ -91,26 +91,38 @@ fn doc() -> Doc {
         .expect("parse cycles.yaml")
 }
 
+/// True when `graph` names `id` anywhere: as a node, as an edge end, or as the
+/// issue of a gate.
+fn graph_names(graph: &Graph, id: &str) -> bool {
+    graph.issues.iter().any(|(known, _)| known == id)
+        || graph.wisps.iter().any(|wisp| wisp == id)
+        || graph
+            .parents
+            .iter()
+            .chain(graph.extra_parents.iter())
+            .chain(graph.blocks.iter())
+            .chain(graph.waits_for.iter())
+            .chain(graph.related.iter())
+            .chain(graph.discovered_from.iter())
+            .any(|(a, b)| a == id || b == id)
+        || graph
+            .gates
+            .iter()
+            .any(|(gate, _, issue)| gate == id || issue == id)
+}
+
 impl RawGraph {
-    /// Build the graph; any id in `extra_ids` that the graph never names becomes
-    /// an open Issue, because an attempt may name its endpoints only there.
+    /// Build the graph; any id in `extra_ids` the graph never names — as a node,
+    /// an edge end or a gate's issue — becomes an open Issue, because an attempt
+    /// may name its endpoints only there.
     fn build(&self, tag: &str, extra_ids: &[&str]) -> PathBuf {
         let data = temp_data(tag);
-        let mut issues: Vec<(String, String)> = self
-            .issues
-            .iter()
-            .map(|(id, status)| (id.clone(), status.clone()))
-            .collect();
-        for id in extra_ids {
-            let known = issues.iter().any(|(known, _)| known == id)
-                || self.wisps.iter().any(|wisp| wisp == id)
-                || self.gates.iter().any(|gate| gate.id == *id);
-            if !known {
-                issues.push((id.to_string(), "open".to_string()));
-            }
-        }
-        let g = Graph {
-            issues,
+        let mut g = Graph {
+            issues: self
+                .issues
+                .iter()
+                .map(|(id, status)| (id.clone(), status.clone()))
+                .collect(),
             wisps: self.wisps.clone(),
             parents: self
                 .parents
@@ -128,6 +140,11 @@ impl RawGraph {
                 .map(|g| (g.id.clone(), g.state.clone(), g.gates.clone()))
                 .collect(),
         };
+        for id in extra_ids {
+            if !graph_names(&g, id) {
+                g.issues.push((id.to_string(), "open".to_string()));
+            }
+        }
         build_graph(&data, &g).expect("build the graph");
         data
     }

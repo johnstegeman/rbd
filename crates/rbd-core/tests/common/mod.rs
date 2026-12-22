@@ -19,6 +19,9 @@ pub fn temp_data(tag: &str) -> PathBuf {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    // A stale directory from a killed run with a recycled pid and counter would
+    // otherwise be appended to.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the temp store directory");
     dir
 }

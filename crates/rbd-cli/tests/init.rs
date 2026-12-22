@@ -29,7 +29,7 @@ use rbd_core::{canonicalize, Config};
 /// config. Two independent inits, and an init under a hostile user config,
 /// must produce this exact hash. Changing it is a deliberate change to the
 /// on-disk store format.
-const ROOT_COMMIT: &str = "037401e1db66cfd1c20c652ff687eaaa5d9d8aee";
+const ROOT_COMMIT: &str = "34dcf29ea9c2f3b4ac881980230f06cf1391ff20";
 
 struct Run {
     code: i32,

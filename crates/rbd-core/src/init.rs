@@ -61,6 +61,8 @@ nodes:
     label: Gate
   comment:
     label: Comment
+  memory:
+    label: Memory
 relationships:
   blocks_issue_issue:
     type: BLOCKS

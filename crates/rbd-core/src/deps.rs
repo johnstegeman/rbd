@@ -93,16 +93,20 @@ pub fn find_cycles(edges: &[(String, String)]) -> Vec<Vec<String>> {
                 inside.insert(node, following);
             }
         }
-        if let Some(cycle) = shortest_cycle_through(&inside, lo) {
-            reports.push(cycle);
-        }
+        // A component of more than one node, with no self loop, always has a
+        // cycle through its lowest id.
+        let cycle = shortest_cycle_through(&inside, lo)
+            .expect("a component of more than one node has a cycle through its lowest id");
+        reports.push(cycle);
     }
     reports.sort();
     reports
 }
 
 /// Every child with more than one parent, from stored `(parent, child)` pairs:
-/// `(child, sorted parents)` sorted by child id.
+/// `(child, sorted parents)` sorted by child id. The parents are deduplicated:
+/// a repeated `(parent, child)` pair counts once, as in the graph, which cannot
+/// hold duplicate `PARENT_OF` edges.
 pub fn find_two_parents(parent_of: &[(String, String)]) -> Vec<(String, Vec<String>)> {
     let mut parents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (parent, child) in parent_of {
@@ -126,6 +130,7 @@ pub fn find_two_parents(parent_of: &[(String, String)]) -> Vec<(String, Vec<Stri
 /// The human message for a refused edge: `dependency cycle: a -> b -> a`,
 /// with the first id repeated at the end so the loop reads closed.
 pub fn dependency_cycle_message(cycle: &[String]) -> String {
+    debug_assert!(!cycle.is_empty(), "a cycle always names at least one id");
     let mut ids: Vec<&str> = cycle.iter().map(String::as_str).collect();
     if let Some(first) = cycle.first() {
         ids.push(first.as_str());
@@ -298,25 +303,20 @@ pub fn dep_list(conn: &mut Connection, id: &str) -> Result<Edges> {
 /// `parent_of` as stored, `waits_for` reversed so the awaited issue precedes
 /// the waiter. Edges touching a Wisp are excluded by the label match.
 pub fn precedence_edges(conn: &mut Connection) -> Result<Vec<(String, String)>> {
-    let mut edges = Vec::new();
-    for pair in query_pairs(
+    let mut edges = query_pairs(
         conn,
         "MATCH (a:Issue)-[:BLOCKS]->(b:Issue) RETURN a.name, b.name",
-    )? {
-        edges.push(pair);
-    }
+    )?;
     for (waiter, awaited) in query_pairs(
         conn,
         "MATCH (a:Issue)-[:WAITS_FOR]->(b:Issue) RETURN a.name, b.name",
     )? {
         edges.push((awaited, waiter));
     }
-    for pair in query_pairs(
+    edges.extend(query_pairs(
         conn,
         "MATCH (a:Issue)-[:PARENT_OF]->(b:Issue) RETURN a.name, b.name",
-    )? {
-        edges.push(pair);
-    }
+    )?);
     Ok(edges)
 }
 
@@ -338,6 +338,7 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
         return Err(Error::Validation(format!("invalid id {input:?}: {why}")));
     }
     let mut ids: Vec<String> = Vec::new();
+    let mut issues: BTreeSet<String> = BTreeSet::new();
     let mut wisps: BTreeSet<String> = BTreeSet::new();
     for (cypher, is_wisp) in [
         ("MATCH (i:Issue) RETURN i.name", false),
@@ -348,6 +349,8 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
             if let Some(id) = row.first().and_then(opt_str) {
                 if is_wisp {
                     wisps.insert(id.clone());
+                } else {
+                    issues.insert(id.clone());
                 }
                 ids.push(id);
             }
@@ -356,7 +359,9 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
     ids.sort();
     ids.dedup();
     let id = resolve_id_in(&ids, input, &needle, mode)?;
-    if wisps.contains(&id) {
+    // A node labelled both `:Issue` and `:Wisp` is treated as the Issue, so an
+    // Issue id wins over a Wisp id.
+    if !issues.contains(&id) && wisps.contains(&id) {
         return Err(wisp_endpoint_error(&id));
     }
     Ok(id)
@@ -369,7 +374,7 @@ fn wisp_endpoint_error(id: &str) -> Error {
 }
 
 fn check_dep_type(type_: &str) -> Result<()> {
-    if DEP_TYPES.contains(&type_) {
+    if DEP_EDGES.iter().any(|(name, _)| *name == type_) {
         Ok(())
     } else {
         Err(Error::Usage(format!(
@@ -515,8 +520,7 @@ fn shortest_cycle_through<'a>(g: &Adjacency<'a>, lo: &'a str) -> Option<Vec<Stri
 }
 
 /// The strongly connected components of `g`, each sorted by id, over every
-/// node in `nodes` (and every node an edge mentions). Kosaraju with an
-/// explicit stack on both passes.
+/// node in `nodes`. Kosaraju with an explicit stack on both passes.
 fn strongly_connected<'a>(g: &Adjacency<'a>, nodes: &BTreeSet<&'a str>) -> Vec<Vec<&'a str>> {
     let mut reverse: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     for (&from, next) in g {
@@ -567,4 +571,17 @@ fn strongly_connected<'a>(g: &Adjacency<'a>, nodes: &BTreeSet<&'a str>) -> Vec<V
         components.push(component);
     }
     components
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEP_EDGES, DEP_TYPES};
+
+    /// `DEP_TYPES` is the public list of accepted types; it must name every row
+    /// of the one table the type check consults, in table order.
+    #[test]
+    fn dep_types_names_every_dep_edge_in_order() {
+        let names: Vec<&str> = DEP_EDGES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(DEP_TYPES, names.as_slice());
+    }
 }
