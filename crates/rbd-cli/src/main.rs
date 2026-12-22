@@ -46,6 +46,13 @@ enum Command {
         /// The issue id prefix (lowercase ASCII letters and digits).
         #[arg(long, value_name = "PREFIX")]
         prefix: Option<String>,
+        /// The git remote URL for the data branch (default: the project
+        /// repository's origin remote).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// Create a local-only store without a remote.
+        #[arg(long)]
+        local: bool,
     },
 }
 
@@ -61,7 +68,11 @@ fn run() -> Result<(), Error> {
     };
     match &cli.command {
         Some(Command::Where) => cmd_where(&cli),
-        Some(Command::Init { prefix }) => cmd_init(&cli, prefix.clone()),
+        Some(Command::Init {
+            prefix,
+            remote,
+            local,
+        }) => cmd_init(&cli, prefix.clone(), remote.clone(), *local),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -84,7 +95,12 @@ fn cmd_where(cli: &Cli) -> Result<(), Error> {
 
 /// `rbd init`: resolve first (a found store is a rerun that writes nothing);
 /// create the store only when resolution finds nothing.
-fn cmd_init(cli: &Cli, prefix: Option<String>) -> Result<(), Error> {
+fn cmd_init(
+    cli: &Cli,
+    prefix: Option<String>,
+    remote: Option<String>,
+    local: bool,
+) -> Result<(), Error> {
     let cwd = std::env::current_dir()
         .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
     let env_dir = std::env::var_os("RBD_DIR");
@@ -94,8 +110,8 @@ fn cmd_init(cli: &Cli, prefix: Option<String>) -> Result<(), Error> {
         dir_flag: cli.dir.clone(),
         env_dir,
         prefix,
-        remote: None,
-        local: false,
+        remote,
+        local,
     };
     let outcome = init_store(&options)?;
     if cli.json {
@@ -115,8 +131,9 @@ fn print_init(outcome: &InitOutcome, explicit: bool) {
             outcome.store.display(),
             outcome.prefix
         );
-        if !outcome.sync_available {
-            println!("sync is unavailable (no remote configured)");
+        match &outcome.remote {
+            Some(remote) => println!("sync is available via {remote}"),
+            None => println!("sync is unavailable (no remote configured)"),
         }
     } else {
         let mut line = format!("store already exists at {}", outcome.store.display());

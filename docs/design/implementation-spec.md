@@ -175,7 +175,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `mcp` | MCP server over stdio. |
 
 
-**Output contract for `where` and `init` (ADR 0004).** Warnings go to stderr and the result line or JSON to stdout. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same applies to error messages and git stderr embedded in `remote_unavailable`, while real URLs are compared internally. Credentials never appear in the JSON envelope. `prefix` is validated as `^[a-z0-9]+$` (exit 2 otherwise).
+**Output contract for `where` and `init` (ADR 0004).** Warnings go to stderr and the result line or JSON to stdout. The text form of a created store prints `initialized rbd store at <store> (prefix <p>)`, then `sync is available via <redacted URL>` when a remote is configured or `sync is unavailable (no remote configured)`. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same applies to error messages and git stderr embedded in `remote_unavailable`, while real URLs are compared internally. Credentials never appear in the JSON envelope. `prefix` is validated as `^[a-z0-9]+$` (exit 2 otherwise).
 Formulas, molecules, stale and lint come in the workflow milestone and are not specified here.
 
 ## 6. Merge rules

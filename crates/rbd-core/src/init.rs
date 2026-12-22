@@ -17,12 +17,13 @@ use crate::config::{
     default_prefix, is_store, validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
 use crate::error::{Error, Result};
-use crate::git::git_command;
+use crate::git::{git_command, git_stdout_allow_failure};
 use crate::resolve::{
     account_home_dir, canonicalize, classify_rbd, find_jj_workspace, resolve_jj_primary,
     resolve_with, shared_store_from_git, GitCliProbe, GitProbe, RbdDir, ResolveRequest,
 };
 use crate::store::{open_store, OpenMode};
+use crate::url::{redact_url, redact_urls};
 
 /// The store's own `.gitignore`: everything inside the store is invisible to
 /// the project's git and jj.
@@ -81,10 +82,11 @@ pub struct InitOptions {
     pub env_dir: Option<OsString>,
     /// The `--prefix` flag.
     pub prefix: Option<String>,
-    /// The `--remote` flag. Remote selection is a later step; `init` ignores
-    /// both this and [`InitOptions::local`] and creates a local-only store.
+    /// The `--remote` flag: the git remote URL for the data branch. Beats an
+    /// inferred `remote.origin.url`.
     pub remote: Option<String>,
-    /// The `--local` flag. Ignored for now, like [`InitOptions::remote`].
+    /// The `--local` flag: create a local-only store, overriding any inferred
+    /// `remote.origin.url`.
     pub local: bool,
 }
 
@@ -117,7 +119,15 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
     if let Some(prefix) = options.prefix.as_deref() {
         validate_prefix(prefix)?;
     }
+    // `--local` and `--remote` contradict each other: a usage error before
+    // anything is resolved or written.
+    if options.local && options.remote.is_some() {
+        return Err(Error::Usage(
+            "--local and --remote cannot be used together".to_string(),
+        ));
+    }
     let cwd = canonicalize(&options.cwd);
+    let project_root = project_root_for(&cwd, probe);
     let env_dir: Option<PathBuf> = options.env_dir.clone().map(PathBuf::from);
     let request = ResolveRequest {
         cwd: cwd.clone(),
@@ -127,7 +137,12 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
     let home = account_home_dir();
     let missing = match resolve_with(&request, probe, home.as_deref()) {
         Ok(resolved) => {
-            return rerun_outcome(options, &resolved.store, resolved.redirected_from);
+            return rerun_outcome(
+                options,
+                &resolved.store,
+                resolved.redirected_from,
+                &project_root,
+            );
         }
         Err(Error::NotFound(message)) => message,
         Err(other) => return Err(other),
@@ -147,7 +162,7 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
     // redirect was followed by the resolver above and was a rerun).
     if let RbdDir::Stub(redirect) = &target_kind {
         if is_store(redirect) {
-            return rerun_outcome(options, redirect, Some(target));
+            return rerun_outcome(options, redirect, Some(target), &project_root);
         }
         return Err(Error::Usage(format!(
             "this directory redirects to {}, which is not a store",
@@ -164,7 +179,7 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
     }
 
     match target_kind {
-        RbdDir::Store => return rerun_outcome(options, &target, None),
+        RbdDir::Store => return rerun_outcome(options, &target, None, &project_root),
         RbdDir::Absent => {}
         RbdDir::Stub(_) => unreachable!("the redirect stub was handled above"),
         RbdDir::Broken => {
@@ -192,7 +207,8 @@ pub fn init_store_with(options: &InitOptions, probe: &dyn GitProbe) -> Result<In
         }
     }
 
-    create_store(options, &target)
+    let remote = select_remote(options, &cwd, &project_root, probe)?;
+    create_store(options, &target, remote.as_deref(), &project_root)
 }
 
 /// The placement path for a new store (D13, section 3.2): the explicit
@@ -228,11 +244,15 @@ pub(crate) fn init_placement(
     Ok(cwd.join(".rbd"))
 }
 
-/// The rerun body: the found store's recorded configuration, unchanged.
+/// The rerun body (D13, D16): the found store's recorded configuration,
+/// unchanged; an explicit `--prefix`, `--remote` or `--local` that differs
+/// from what the store records is a usage error. Comparison uses explicit
+/// flags only: an inferred `remote.origin.url` is never implied on a rerun.
 fn rerun_outcome(
     options: &InitOptions,
     store: &Path,
     redirected_from: Option<PathBuf>,
+    project_root: &Path,
 ) -> Result<InitOutcome> {
     let config = Config::load(store)?;
     if let Some(prefix) = options.prefix.as_deref() {
@@ -243,12 +263,29 @@ fn rerun_outcome(
             )));
         }
     }
-    let remote = if config.remote.is_empty() {
+    let recorded = if config.remote.is_empty() {
         None
     } else {
-        Some(config.remote)
+        recorded_remote_url(store)
     };
-    let sync_available = remote.is_some();
+    if options.local {
+        if !config.remote.is_empty() {
+            return Err(Error::Usage(remote_change_message(recorded.as_deref())));
+        }
+    } else if let Some(remote) = options.remote.as_deref() {
+        let equal = match recorded.as_deref() {
+            Some(current) => {
+                normalize_remote_url(remote, project_root)
+                    == normalize_remote_url(current, project_root)
+            }
+            None => false,
+        };
+        if !equal {
+            return Err(Error::Usage(remote_change_message(recorded.as_deref())));
+        }
+    }
+    let remote = recorded.as_deref().map(redact_url);
+    let sync_available = !config.remote.is_empty();
     Ok(InitOutcome {
         store: canonicalize(store),
         data: canonicalize(&store.join("data")),
@@ -262,9 +299,160 @@ fn rerun_outcome(
     })
 }
 
+/// The project root a relative `--remote` path resolves against (D14): the
+/// work tree root of the repository `cwd` is in, or `cwd` itself.
+fn project_root_for(cwd: &Path, probe: &dyn GitProbe) -> PathBuf {
+    probe
+        .probe(cwd)
+        .and_then(|info| info.toplevel)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// The remote URL for a new store (D14): `--local` means none, `--remote`
+/// beats an inferred `remote.origin.url`, otherwise the project repository's
+/// origin URL is inferred through the probe's common directory. A relative
+/// local-path URL is resolved against the project root and stored absolute.
+fn select_remote(
+    options: &InitOptions,
+    cwd: &Path,
+    project_root: &Path,
+    probe: &dyn GitProbe,
+) -> Result<Option<String>> {
+    if options.local {
+        return Ok(None);
+    }
+    let url = match options.remote.as_deref() {
+        Some(remote) => Some(remote.to_string()),
+        None => inferred_origin_url(cwd, probe),
+    };
+    Ok(url.map(|url| resolve_remote_url(&url, project_root)))
+}
+
+/// `git config --get remote.origin.url` of the repository `cwd` is in, run in
+/// the probe's common directory so a bare container works too.
+fn inferred_origin_url(cwd: &Path, probe: &dyn GitProbe) -> Option<String> {
+    let info = probe.probe(cwd)?;
+    let url =
+        git_stdout_allow_failure(&info.common_dir, &["config", "--get", "remote.origin.url"])?;
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
+}
+
+/// The URL a store records in its data repository's `remote.origin.url`, read
+/// unredacted (D16).
+fn recorded_remote_url(store: &Path) -> Option<String> {
+    let data = store.join("data");
+    let url = git_stdout_allow_failure(&data, &["config", "--get", "remote.origin.url"])?;
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
+}
+
+/// The rerun message for a differing `--remote` or `--local` (D16), showing
+/// the recorded URL redacted (or `none` for a local-only store).
+fn remote_change_message(recorded: Option<&str>) -> String {
+    let shown = recorded
+        .map(redact_url)
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "store exists with remote {shown}; change the data repository's origin remote and config.yaml's remote to change it"
+    )
+}
+
+/// True for an scp-like git URL (`git@host:path`): a non-empty host part with
+/// no path separator before the first `:`, and a non-empty path after it.
+fn is_scp_like(url: &str) -> bool {
+    if url.contains("://") {
+        return false;
+    }
+    match url.split_once(':') {
+        Some((host, path)) => !host.is_empty() && !path.is_empty() && !host.contains(['/', '\\']),
+        None => false,
+    }
+}
+
+/// True when `url` is a filesystem path rather than a git URL: an absolute
+/// path, or a relative path that is not an scp-like `host:path`.
+fn is_local_path_url(url: &str) -> bool {
+    if url.contains("://") {
+        return false;
+    }
+    let path = Path::new(url);
+    path.is_absolute() || (!is_scp_like(url) && path.is_relative())
+}
+
+/// Resolve a relative local-path URL against `project_root` and canonicalise
+/// it; other URLs (and an absolute path) keep their form.
+fn resolve_remote_url(url: &str, project_root: &Path) -> String {
+    if is_local_path_url(url) {
+        let path = Path::new(url);
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            project_root.join(path)
+        };
+        canonicalize(&absolute).display().to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// Normalise one URL for rerun comparison (D16): local paths are resolved
+/// against the project root and canonicalised, other URLs lose one trailing
+/// `/`, and the comparison itself is always unredacted.
+fn normalize_remote_url(url: &str, project_root: &Path) -> String {
+    if is_local_path_url(url) {
+        resolve_remote_url(url, project_root)
+    } else {
+        match url.strip_suffix('/') {
+            Some(trimmed) => trimmed.to_string(),
+            None => url.to_string(),
+        }
+    }
+}
+
+/// The `remote_unavailable` error for a transport failure reaching `url`
+/// (D16): the URL and git's stderr are shown redacted, with the hint that
+/// `rbd init --local` creates a store without a remote.
+fn remote_unavailable(url: &str, detail: &str) -> Error {
+    Error::RemoteUnavailable(format!(
+        "cannot reach remote {}: {}; use `rbd init --local` to create a store without a remote",
+        redact_url(url),
+        redact_urls(detail)
+    ))
+}
+
+/// Run a git command whose failure counts as a transport failure reaching
+/// `url`: its stdout on a zero exit, `remote_unavailable` otherwise.
+fn run_git_remote(dir: &Path, url: &str, args: &[&str]) -> Result<String> {
+    let output = git_command(dir, args).output().map_err(|err| {
+        remote_unavailable(url, &format!("cannot run git in {}: {err}", dir.display()))
+    })?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let detail = if stderr.is_empty() {
+        output.status.to_string()
+    } else {
+        stderr
+    };
+    Err(remote_unavailable(url, &detail))
+}
+
 /// Build the store in `<store>.tmp-<pid>` beside `target` and rename it into
 /// place (D13). Any failure removes only the staging directory.
-fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
+fn create_store(
+    options: &InitOptions,
+    target: &Path,
+    remote: Option<&str>,
+    project_root: &Path,
+) -> Result<InitOutcome> {
     let parent = target.parent().ok_or_else(|| {
         Error::Unexpected(format!(
             "the store path {} has no parent directory",
@@ -284,12 +472,12 @@ fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
     }
     clean_leftovers(parent, store_name)?;
     let mut staging = Staging::begin(parent, store_name)?;
-    let decision = build_staged_store(&staging.stage, target, options)?;
+    let decision = build_staged_store(&staging.stage, target, options, remote)?;
 
     if target.exists() {
         if is_store(target) {
             // Another init won while this one was staging: a rerun.
-            return rerun_outcome(options, target, None);
+            return rerun_outcome(options, target, None, project_root);
         }
         // An existing empty directory (the `--dir` case) is removed first, so
         // the rename never has to replace a directory (Windows refuses that).
@@ -307,7 +495,7 @@ fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
         Err(err) => {
             if is_store(target) {
                 // A concurrent init took the rename: that is a rerun.
-                return rerun_outcome(options, target, None);
+                return rerun_outcome(options, target, None, project_root);
             }
             return Err(Error::Unexpected(format!(
                 "cannot move the staged store to {}: {err}",
@@ -324,8 +512,8 @@ fn create_store(options: &InitOptions, target: &Path) -> Result<InitOutcome> {
         data,
         prefix: decision.prefix,
         branch: DEFAULT_BRANCH.to_string(),
-        remote: None,
-        sync_available: false,
+        remote: remote.map(redact_url),
+        sync_available: remote.is_some(),
         created: true,
         prefix_source: decision.source,
         redirected_from: None,
@@ -451,6 +639,7 @@ pub(crate) fn adopt_prefix(
     data: &Path,
     target: &Path,
     explicit: Option<&str>,
+    remote: &str,
 ) -> Result<PrefixDecision> {
     let candidates = branch_prefix_candidates(data);
     let decision = decide_prefix(explicit, &candidates, target)?;
@@ -460,7 +649,7 @@ pub(crate) fn adopt_prefix(
     Config {
         schema_version: SCHEMA_VERSION,
         prefix: decision.prefix.clone(),
-        remote: String::new(),
+        remote: remote.to_string(),
         branch: DEFAULT_BRANCH.to_string(),
         unknown: Vec::new(),
     }
@@ -468,14 +657,23 @@ pub(crate) fn adopt_prefix(
     Ok(decision)
 }
 
-/// Build the store's files inside `stage`: the data repository with its
-/// deterministic root commit (D15), the prefix chosen from any notes already
-/// in `data` (D12), and `config.yaml`, `lock`, `conflicts.jsonl` and
-/// `.gitignore`.
+/// Build the store's files inside `stage`: the data repository (D14, D15),
+/// the prefix chosen from any notes already in `data` (D12), and
+/// `config.yaml`, `lock`, `conflicts.jsonl` and `.gitignore`. With a remote
+/// URL the data repository gets `origin` and:
+/// - an `rbd-data` branch on the remote is fetched and checked out, its notes
+///   and history preserved and no new commit made;
+/// - an absent branch keeps the orphan `rbd-data` branch with the
+///   deterministic root commit (D15);
+/// - an unreachable remote is `remote_unavailable` (D16), and the caller's
+///   staging cleanup leaves nothing behind.
+///
+/// `init` never pushes.
 fn build_staged_store(
     stage: &Path,
     target: &Path,
     options: &InitOptions,
+    remote: Option<&str>,
 ) -> Result<PrefixDecision> {
     std::fs::create_dir(stage).map_err(|err| {
         Error::Unexpected(format!(
@@ -491,21 +689,6 @@ fn build_staged_store(
         &["init", "-q", &format!("--initial-branch={DEFAULT_BRANCH}")],
         &[],
     )?;
-    write_file(&data.join(".gitignore"), DATA_GITIGNORE)?;
-    write_file(&data.join(".gitattributes"), DATA_GITATTRIBUTES)?;
-    run_git(
-        &data,
-        &["config", "merge.rbd.driver", &merge_driver_command()],
-        &[],
-    )?;
-    // The prefix is chosen after the data directory exists, so the notes on a
-    // checked-out branch are visible here without opening the store.
-    let decision = adopt_prefix(stage, &data, target, options.prefix.as_deref())?;
-    write_file(&stage.join("lock"), "")?;
-    write_file(&stage.join("conflicts.jsonl"), "")?;
-    write_file(&stage.join(".gitignore"), STORE_GITIGNORE)?;
-
-    open_store(&data, OpenMode::Writable)?.close()?;
     // Every behavior that could come from the user's git config is overridden
     // on each git call in the data repository, so init works with no identity
     // configured, hostile config cannot block it and independent inits hash
@@ -514,40 +697,114 @@ fn build_staged_store(
     let hooks_arg = hooks.as_str();
     run_git(
         &data,
-        &[
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.safecrlf=false",
-            "-c",
-            hooks_arg,
-            "add",
-            "-A",
-        ],
+        &["config", "merge.rbd.driver", &merge_driver_command()],
         &[],
     )?;
-    run_git(
-        &data,
-        &[
-            "-c",
-            "user.name=rbd",
-            "-c",
-            "user.email=rbd@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.safecrlf=false",
-            "-c",
-            hooks_arg,
-            "commit",
-            "-q",
-            "-m",
-            COMMIT_MESSAGE,
-        ],
-        COMMIT_ENV,
-    )?;
+
+    let branch_present = match remote {
+        Some(url) => {
+            run_git(&data, &["remote", "add", "origin", url], &[])?;
+            let refspec =
+                format!("+refs/heads/{DEFAULT_BRANCH}:refs/remotes/origin/{DEFAULT_BRANCH}");
+            run_git(&data, &["config", "remote.origin.fetch", &refspec], &[])?;
+            let listing =
+                run_git_remote(&data, url, &["ls-remote", "--heads", url, DEFAULT_BRANCH])?;
+            if listing.trim().is_empty() {
+                false
+            } else {
+                // A transport failure on the fetch is `remote_unavailable` too.
+                run_git_remote(
+                    &data,
+                    url,
+                    &[
+                        "-c",
+                        "core.autocrlf=false",
+                        "-c",
+                        "core.safecrlf=false",
+                        "-c",
+                        hooks_arg,
+                        "fetch",
+                        "--no-tags",
+                        "origin",
+                    ],
+                )?;
+                let upstream = format!("origin/{DEFAULT_BRANCH}");
+                run_git(
+                    &data,
+                    &[
+                        "-c",
+                        "core.autocrlf=false",
+                        "-c",
+                        "core.safecrlf=false",
+                        "-c",
+                        hooks_arg,
+                        "checkout",
+                        "-q",
+                        "-B",
+                        DEFAULT_BRANCH,
+                        &upstream,
+                    ],
+                    &[],
+                )?;
+                true
+            }
+        }
+        None => false,
+    };
+
+    if !branch_present {
+        // The orphan branch's fixed contents (D15).
+        write_file(&data.join(".gitignore"), DATA_GITIGNORE)?;
+        write_file(&data.join(".gitattributes"), DATA_GITATTRIBUTES)?;
+    }
+
+    // The prefix is chosen after the data directory exists, so the notes on a
+    // checked-out branch are visible here without opening the store.
+    let remote_name = if remote.is_some() { "origin" } else { "" };
+    let decision = adopt_prefix(stage, &data, target, options.prefix.as_deref(), remote_name)?;
+    write_file(&stage.join("lock"), "")?;
+    write_file(&stage.join("conflicts.jsonl"), "")?;
+    write_file(&stage.join(".gitignore"), STORE_GITIGNORE)?;
+
+    open_store(&data, OpenMode::Writable)?.close()?;
+    if !branch_present {
+        run_git(
+            &data,
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "-c",
+                hooks_arg,
+                "add",
+                "-A",
+            ],
+            &[],
+        )?;
+        run_git(
+            &data,
+            &[
+                "-c",
+                "user.name=rbd",
+                "-c",
+                "user.email=rbd@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "-c",
+                hooks_arg,
+                "commit",
+                "-q",
+                "-m",
+                COMMIT_MESSAGE,
+            ],
+            COMMIT_ENV,
+        )?;
+    }
     Ok(decision)
 }
 
@@ -748,8 +1005,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix,
-        lock_path_for_stage, rerun_outcome, InitOptions, PrefixSource,
+        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, is_local_path_url,
+        is_scp_like, lock_path_for_stage, normalize_remote_url, remote_change_message,
+        remote_unavailable, rerun_outcome, resolve_remote_url, InitOptions, PrefixSource,
     };
     use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
     use crate::error::Error;
@@ -936,7 +1194,7 @@ mod tests {
         write_note(&data, "abc-1.md", "first\n");
         write_note(&data, "abc-2.md", "second\n");
 
-        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), Some("zzz"))
+        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), Some("zzz"), "")
             .expect("a disagreeing --prefix warns but still succeeds");
         assert_eq!(decision.prefix, "zzz");
         assert_eq!(decision.source, PrefixSource::Flag);
@@ -990,7 +1248,7 @@ mod tests {
         write_note(&data, "abc-2.md", "two");
         write_note(&data, "xyz-1.md", "three");
 
-        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), None)
+        let decision = adopt_prefix(&stage, &data, Path::new("proj/.rbd"), None, "")
             .expect("a mixed branch warns but is not an error");
         assert_eq!(decision.prefix, "abc");
         assert_eq!(decision.source, PrefixSource::Adopted);
@@ -1028,7 +1286,8 @@ mod tests {
             local: false,
         };
 
-        let err = rerun_outcome(&options(Some("zzz")), &store, None).expect_err("differing prefix");
+        let err = rerun_outcome(&options(Some("zzz")), &store, None, &root)
+            .expect_err("differing prefix");
         match err {
             Error::Usage(message) => assert_eq!(
                 message,
@@ -1037,7 +1296,8 @@ mod tests {
             other => panic!("expected a usage error, got {other:?}"),
         }
 
-        let rerun = rerun_outcome(&options(Some("abc")), &store, None).expect("equal prefix");
+        let rerun =
+            rerun_outcome(&options(Some("abc")), &store, None, &root).expect("equal prefix");
         assert!(!rerun.created);
         assert_eq!(rerun.prefix, "abc");
         assert_eq!(rerun.prefix_source, PrefixSource::Config);
@@ -1071,6 +1331,163 @@ mod tests {
                 }
                 other => panic!("expected a usage error for {bad:?}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn remote_url_variants_normalise_for_rerun_comparison() {
+        let root = Path::new("/work/project");
+        // Equal unredacted URLs compare equal; a redacted display form never does.
+        assert_eq!(
+            normalize_remote_url("https://token@host/repo.git", root),
+            "https://token@host/repo.git"
+        );
+        assert_ne!(
+            normalize_remote_url("https://token@host/repo.git", root),
+            normalize_remote_url("https://***@host/repo.git", root),
+            "the redacted display form must not compare equal to the real URL"
+        );
+        assert_eq!(
+            normalize_remote_url("https://user:password@host/repo.git", root),
+            "https://user:password@host/repo.git"
+        );
+        assert_ne!(
+            normalize_remote_url("https://user:password@host/repo.git", root),
+            normalize_remote_url("https://user:other@host/repo.git", root)
+        );
+        // http and https stay distinct, and the userinfo is compared exactly.
+        assert_ne!(
+            normalize_remote_url("http://host/repo.git", root),
+            normalize_remote_url("https://host/repo.git", root)
+        );
+        assert_ne!(
+            normalize_remote_url("https://a@host/repo.git", root),
+            normalize_remote_url("https://b@host/repo.git", root)
+        );
+        // One trailing slash is trimmed; a second one is not.
+        assert_eq!(
+            normalize_remote_url("https://host/repo.git/", root),
+            normalize_remote_url("https://host/repo.git", root)
+        );
+        assert_ne!(
+            normalize_remote_url("https://host/repo.git//", root),
+            normalize_remote_url("https://host/repo.git", root)
+        );
+        // ssh forms are compared exactly as they are.
+        assert_eq!(normalize_remote_url("git@host:path", root), "git@host:path");
+        assert_eq!(
+            normalize_remote_url("ssh://git@host/path", root),
+            "ssh://git@host/path"
+        );
+        assert_ne!(
+            normalize_remote_url("git@host:path", root),
+            normalize_remote_url("git@host:other", root)
+        );
+    }
+
+    #[test]
+    fn local_remote_paths_resolve_against_the_project_root_and_canonicalise() {
+        let root = temp_parent("remote-paths");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("create the project dir");
+        let bare = root.join("remotes").join("data.git");
+        std::fs::create_dir_all(&bare).expect("create the bare dir");
+        let expected = crate::resolve::canonicalize(&bare).display().to_string();
+
+        assert!(is_local_path_url("../remotes/data.git"));
+        assert!(is_local_path_url(&expected));
+        assert!(!is_local_path_url("git@host:path"));
+        assert!(!is_local_path_url("ssh://git@host/path"));
+        assert!(!is_local_path_url("https://host/repo.git"));
+        assert!(is_scp_like("git@host:path"));
+        assert!(!is_scp_like("https://host/repo.git"));
+        assert!(!is_scp_like("/plain/path"));
+
+        // A relative path resolves against the project root (never the cwd)
+        // and is stored absolute; a trailing slash canonicalises away.
+        assert_eq!(
+            resolve_remote_url("../remotes/data.git", &project),
+            expected
+        );
+        assert_eq!(
+            resolve_remote_url("../remotes/data.git/", &project),
+            expected
+        );
+        assert_eq!(
+            resolve_remote_url(&format!("{expected}/"), &project),
+            expected
+        );
+        assert_eq!(
+            normalize_remote_url("../remotes/data.git", &project),
+            normalize_remote_url(&expected, &project)
+        );
+        // Non-path URLs keep their form.
+        assert_eq!(
+            resolve_remote_url("https://token@host/repo.git", &project),
+            "https://token@host/repo.git"
+        );
+        assert_eq!(
+            resolve_remote_url("git@host:path", &project),
+            "git@host:path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn the_remote_change_message_shows_the_recorded_url_redacted() {
+        let message = remote_change_message(Some("https://user:password@host/repo.git"));
+        assert_eq!(
+            message,
+            "store exists with remote https://***@host/repo.git; change the data repository's origin remote and config.yaml's remote to change it"
+        );
+        assert!(!message.contains("password"));
+        assert_eq!(
+            remote_change_message(None),
+            "store exists with remote none; change the data repository's origin remote and config.yaml's remote to change it"
+        );
+        // ssh forms print unchanged.
+        assert!(remote_change_message(Some("git@host:path")).contains("remote git@host:path;"));
+    }
+
+    #[test]
+    fn remote_unavailable_redacts_the_url_and_its_git_stderr() {
+        let err = remote_unavailable(
+            "https://user:token@host/r.git",
+            "fatal: unable to access 'https://user:token@host/r.git': failed",
+        );
+        assert_eq!(err.exit_code(), 7);
+        assert!(err.retryable());
+        match &err {
+            Error::RemoteUnavailable(message) => {
+                assert!(
+                    message.starts_with("cannot reach remote https://***@host/r.git: "),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("unable to access 'https://***@host/r.git'"),
+                    "{message}"
+                );
+                assert!(!message.contains("token"), "{message}");
+                assert!(
+                    message
+                        .ends_with("; use `rbd init --local` to create a store without a remote"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected remote_unavailable, got {other:?}"),
+        }
+        // ssh forms stay as they are, in the URL and in git's stderr.
+        match remote_unavailable("git@host:path", "fatal: could not read from git@host:path") {
+            Error::RemoteUnavailable(message) => {
+                assert!(
+                    message.starts_with("cannot reach remote git@host:path: "),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("could not read from git@host:path"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected remote_unavailable, got {other:?}"),
         }
     }
 }

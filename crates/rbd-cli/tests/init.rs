@@ -1,11 +1,13 @@
 //! `rbd init` scenarios (docs/design/store-resolution-tests.md section 6) and
 //! the review-focus tests owned by this step.
 //!
-//! Covered here: I1-I8, I15, I16, I21-I31 (remote handling is a later step),
-//! I23 and I24 (leftover staging, a failing init, a lost rename), I25 (the
-//! deterministic root commit, two independent inits and a hostile user git
-//! config), I26, I27, T2 and T4, plus an explicit prefix longer than 8
-//! characters and staging cleanup that touches only `<store name>.tmp-*`.
+//! Covered here: I1-I35 (I9-I14, I17-I20 and I32-I36 are the remote
+//! handling and rerun-comparison scenarios; every remote is a local bare
+//! repository inside the fixture), I23 and I24 (leftover staging, a failing
+//! init, a lost rename), I25 (the deterministic root commit, two independent
+//! inits and a hostile user git config), I26, I27, T2, T3, T4, T5 and T6,
+//! plus an explicit prefix longer than 8 characters and staging cleanup that
+//! touches only `<store name>.tmp-*`.
 
 mod common;
 
@@ -111,10 +113,26 @@ fn run_with_home(f: &Fixture, cwd: &str, home: &Path, args: &[&str], env: &[(&st
 /// The text form of a first run (section 4b): the created line, then the
 /// local-only sync line.
 fn first_run_text(store: &Path, prefix: &str) -> String {
-    format!(
-        "initialized rbd store at {} (prefix {prefix})\nsync is unavailable (no remote configured)\n",
-        store.display()
-    )
+    first_run_remote_text_opt(store, prefix, None)
+}
+
+/// The text form of a first run with a remote: the created line, then the
+/// sync line carrying the redacted remote URL.
+fn first_run_remote_text(store: &Path, prefix: &str, remote: &str) -> String {
+    first_run_remote_text_opt(store, prefix, Some(remote))
+}
+
+fn first_run_remote_text_opt(store: &Path, prefix: &str, remote: Option<&str>) -> String {
+    match remote {
+        Some(url) => format!(
+            "initialized rbd store at {} (prefix {prefix})\nsync is available via {url}\n",
+            store.display()
+        ),
+        None => format!(
+            "initialized rbd store at {} (prefix {prefix})\nsync is unavailable (no remote configured)\n",
+            store.display()
+        ),
+    }
 }
 
 /// The text form of a rerun: the store line, an optional redirect suffix and
@@ -135,6 +153,17 @@ fn rerun_text(store: &Path, redirected_from: Option<&Path>, hint: bool) -> Strin
 /// repository on `rbd-data`, its merge driver, its root commit and no staging
 /// leftovers beside it.
 fn assert_created_store(f: &Fixture, store_rel: &str, prefix: &str) {
+    assert_created_store_with_remote(f, store_rel, prefix, "");
+}
+
+/// [`assert_created_store`] for a store created with a remote, whose
+/// `config.yaml` records the remote name only.
+fn assert_created_store_with_remote(
+    f: &Fixture,
+    store_rel: &str,
+    prefix: &str,
+    expected_remote: &str,
+) {
     let store = canonicalize(&f.path(store_rel));
     assert!(
         store.is_dir(),
@@ -158,7 +187,7 @@ fn assert_created_store(f: &Fixture, store_rel: &str, prefix: &str) {
     let config = Config::load(&store).expect("config.yaml loads");
     assert_eq!(config.schema_version, 1);
     assert_eq!(config.prefix, prefix);
-    assert_eq!(config.remote, "");
+    assert_eq!(config.remote, expected_remote);
     assert_eq!(config.branch, "rbd-data");
     assert!(config.unknown.is_empty());
 
@@ -284,6 +313,9 @@ struct Placement {
     store: &'static str,
     prefix: &'static str,
     forbidden: &'static [&'static str],
+    /// The remote URL inferred from the layout, relative to `T`, when the
+    /// project repository has an `origin` remote.
+    remote: Option<&'static str>,
     project: Option<&'static str>,
 }
 
@@ -295,6 +327,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "A/.rbd",
         prefix: "a",
         forbidden: &[],
+        remote: None,
         project: Some("A"),
     },
     Placement {
@@ -304,6 +337,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "A/.rbd",
         prefix: "a",
         forbidden: &["A-wt/.rbd"],
+        remote: None,
         project: Some("A"),
     },
     Placement {
@@ -313,6 +347,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "B/.rbd",
         prefix: "b",
         forbidden: &["B/main/.rbd", "B/feat/.rbd"],
+        remote: None,
         project: None,
     },
     Placement {
@@ -322,6 +357,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "B/.rbd",
         prefix: "b",
         forbidden: &["B/feat/.rbd"],
+        remote: None,
         project: None,
     },
     Placement {
@@ -331,6 +367,9 @@ const PLACEMENTS: &[Placement] = &[
         store: "C.git/.rbd",
         prefix: "cgit",
         forbidden: &["C-wt/.rbd"],
+        // `layout_c` clones a bare copy of `T/src`, so the bare repository
+        // carries `remote.origin.url` = that source repository and init infers it.
+        remote: Some("src"),
         project: None,
     },
     Placement {
@@ -340,6 +379,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "J/main/.rbd",
         prefix: "main",
         forbidden: &["J/ws/.rbd"],
+        remote: None,
         project: None,
     },
     Placement {
@@ -349,6 +389,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "J/.rbd",
         prefix: "j",
         forbidden: &[],
+        remote: None,
         project: Some("J"),
     },
     Placement {
@@ -358,6 +399,7 @@ const PLACEMENTS: &[Placement] = &[
         store: "X/.rbd",
         prefix: "x",
         forbidden: &[],
+        remote: None,
         project: None,
     },
 ];
@@ -371,9 +413,16 @@ fn i1_to_i8_placements_create_the_store_and_rerun_cleanly() {
 
         let run = run_in(&f, placement.cwd, &["init"]);
         run.ok();
+        let expected_first_run = match placement.remote {
+            Some(rel) => first_run_remote_text(
+                &store,
+                placement.prefix,
+                &canonicalize(&f.path(rel)).display().to_string(),
+            ),
+            None => first_run_text(&store, placement.prefix),
+        };
         assert_eq!(
-            run.stdout,
-            first_run_text(&store, placement.prefix),
+            run.stdout, expected_first_run,
             "{}: first-run text",
             placement.id
         );
@@ -383,7 +432,12 @@ fn i1_to_i8_placements_create_the_store_and_rerun_cleanly() {
             placement.id,
             run.stderr
         );
-        assert_created_store(&f, placement.store, placement.prefix);
+        match placement.remote {
+            Some(_) => {
+                assert_created_store_with_remote(&f, placement.store, placement.prefix, "origin")
+            }
+            None => assert_created_store(&f, placement.store, placement.prefix),
+        }
         for forbidden in placement.forbidden {
             assert!(
                 !f.path(forbidden).exists(),
@@ -1061,4 +1115,741 @@ fn staging_cleanup_removes_only_store_tmp_siblings() {
     ] {
         assert!(f.path(kept).is_file(), "{kept} must be untouched");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Remote handling (I9-I14, I17-I20, I32-I36, T3, T5, T6): every remote is a
+// local bare repository inside the fixture; no network is touched.
+// ---------------------------------------------------------------------------
+
+/// A store fixture with a recorded remote URL in `data/.git` config
+/// (`config.yaml` says `remote: origin`, no notes) for the rerun and output
+/// scenarios that must never reach the network.
+fn store_with_recorded_remote(f: &Fixture, store_rel: &str, url: &str) {
+    let store = f.path(store_rel);
+    std::fs::create_dir_all(&store).expect("create store dir");
+    f.write(
+        &format!("{store_rel}/config.yaml"),
+        "schema_version: 1\nprefix: rbd\nremote: origin\nbranch: rbd-data\n",
+    )
+    .expect("write config.yaml");
+    let data = store.join("data");
+    std::fs::create_dir_all(&data).expect("create data dir");
+    f.git(&data, &["init", "-q", "-b", "rbd-data"])
+        .expect("init data repo");
+    f.git(&data, &["config", "remote.origin.url", url])
+        .expect("record the remote url");
+}
+
+#[test]
+fn i9_unreachable_remote_is_remote_unavailable_and_creates_nothing() {
+    let f = Fixture::new("i9").expect("fixture");
+    layout_a(&f).expect("layout");
+    let missing = canonicalize(&f.path("missing-remote.git"));
+    let missing_arg = missing.display().to_string();
+
+    let run = run_in(&f, "A/sub", &["init", "--remote", &missing_arg]);
+    run.failed(7);
+    let message = run.error_message();
+    assert!(
+        message.starts_with(&format!("cannot reach remote {missing_arg}: ")),
+        "{message:?}"
+    );
+    assert!(
+        message.contains("does not appear to be a git repository"),
+        "git's stderr must be included: {message:?}"
+    );
+    assert!(
+        message.contains("use `rbd init --local` to create a store without a remote"),
+        "{message:?}"
+    );
+    assert!(!f.path("A/.rbd").exists(), "no store directory is left");
+    assert_no_staging_in(&canonicalize(&f.path("A")));
+
+    let json = run_in(&f, "A/sub", &["init", "--remote", &missing_arg, "--json"]);
+    json.failed(7);
+    let value = json.json();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "remote_unavailable");
+    assert_eq!(value["error"]["retryable"], true);
+    let message = value["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("rbd init --local"), "{message:?}");
+    assert!(
+        message.contains("does not appear to be a git repository"),
+        "{message:?}"
+    );
+    assert!(!f.path("A/.rbd").exists());
+    assert_no_staging_in(&canonicalize(&f.path("A")));
+}
+
+#[test]
+fn i10_a_remote_without_the_branch_keeps_the_orphan_branch_and_never_pushes() {
+    let f = Fixture::new("i10").expect("fixture");
+    layout_a(&f).expect("layout");
+    let remote = f.bare_repo("remotes/data.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg, "--json"]);
+    let data = run.data();
+    assert_eq!(data["prefix"], "a");
+    assert_eq!(data["branch"], "rbd-data");
+    assert_eq!(data["prefix_source"], "derived");
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(data["remote"], remote_arg.as_str());
+    assert_eq!(data["created"], true);
+
+    assert_created_store_with_remote(&f, "A/.rbd", "a", "origin");
+    let store = canonicalize(&f.path("A/.rbd"));
+    let data_dir = store.join("data");
+    assert_eq!(
+        f.git(&data_dir, &["rev-parse", "HEAD"]).expect("HEAD"),
+        ROOT_COMMIT,
+        "the orphan branch has the deterministic root commit"
+    );
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        remote_arg
+    );
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.fetch"])
+            .expect("fetch refspec"),
+        "+refs/heads/rbd-data:refs/remotes/origin/rbd-data"
+    );
+    let config_text = std::fs::read_to_string(store.join("config.yaml")).expect("config");
+    assert!(config_text.contains("remote: origin"), "{config_text:?}");
+    assert!(
+        !config_text.contains(&remote_arg),
+        "the URL stays out of config.yaml: {config_text:?}"
+    );
+    // `init` never pushes: the remote still has no branches.
+    assert_eq!(
+        f.git(&remote, &["for-each-ref", "refs/heads"])
+            .expect("remote refs"),
+        ""
+    );
+
+    // The text form carries the remote and its sync line.
+    let g = Fixture::new("i10-text").expect("fixture");
+    layout_a(&g).expect("layout");
+    let remote = g.bare_repo("remotes/data.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let run = run_in(&g, "A/sub", &["init", "--remote", &remote_arg]);
+    run.ok();
+    let store = canonicalize(&g.path("A/.rbd"));
+    assert_eq!(run.stdout, first_run_remote_text(&store, "a", &remote_arg));
+    assert!(
+        run.stderr.trim().is_empty(),
+        "no warnings: {:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn i11_a_branch_with_one_prefix_is_adopted_with_its_notes_and_history() {
+    let f = Fixture::new("i11").expect("fixture");
+    layout_a(&f).expect("layout");
+    let one = issue_note("abc-1", "One");
+    let two = issue_note("abc-2", "Two");
+    let remote = f
+        .bare_remote_with_branch(
+            "remotes/data.git",
+            &[("abc-1.md", &one), ("abc-2.md", &two)],
+        )
+        .expect("remote with branch");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let remote_head = f
+        .git(&remote, &["rev-parse", "refs/heads/rbd-data"])
+        .expect("remote head");
+
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg, "--json"]);
+    let data = run.data();
+    assert_eq!(data["prefix"], "abc");
+    assert_eq!(data["prefix_source"], "adopted");
+    assert_eq!(data["sync_available"], true);
+    assert!(run.stderr.trim().is_empty(), "no warning: {:?}", run.stderr);
+
+    let store = canonicalize(&f.path("A/.rbd"));
+    let data_dir = store.join("data");
+    let config = Config::load(&store).expect("config");
+    assert_eq!(config.prefix, "abc");
+    assert_eq!(config.remote, "origin");
+    assert_eq!(
+        f.git(&data_dir, &["rev-parse", "HEAD"]).expect("HEAD"),
+        remote_head,
+        "the remote branch commit is checked out, with no new commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("Issue").join("abc-1.md")).expect("note"),
+        one,
+        "the branch notes are preserved byte for byte"
+    );
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("Issue").join("abc-2.md")).expect("note"),
+        two
+    );
+}
+
+#[test]
+fn i12_mixed_prefixes_warn_with_counts_and_adopt_the_most_common() {
+    let f = Fixture::new("i12-common").expect("fixture");
+    layout_a(&f).expect("layout");
+    let one = issue_note("abc-1", "One");
+    let two = issue_note("abc-2", "Two");
+    let other = issue_note("xyz-1", "Three");
+    let remote = f
+        .bare_remote_with_branch(
+            "remotes/data.git",
+            &[("abc-1.md", &one), ("abc-2.md", &two), ("xyz-1.md", &other)],
+        )
+        .expect("remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg, "--json"]);
+    let data = run.data();
+    assert_eq!(data["prefix"], "abc");
+    assert_eq!(data["prefix_source"], "adopted");
+    let stderr = &run.stderr;
+    assert!(stderr.contains("warning:"), "{stderr:?}");
+    assert!(stderr.contains("abc: 2"), "{stderr:?}");
+    assert!(stderr.contains("xyz: 1"), "{stderr:?}");
+    assert!(stderr.contains("adopting abc"), "{stderr:?}");
+
+    // A one-each tie adopts the alphabetically first prefix.
+    let g = Fixture::new("i12-tie").expect("fixture");
+    layout_a(&g).expect("layout");
+    let one = issue_note("abc-1", "One");
+    let other = issue_note("xyz-1", "Two");
+    let remote = g
+        .bare_remote_with_branch(
+            "remotes/data.git",
+            &[("xyz-1.md", &other), ("abc-1.md", &one)],
+        )
+        .expect("remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let json = run_in(&g, "A/sub", &["init", "--remote", &remote_arg, "--json"]);
+    let data = json.data();
+    assert_eq!(data["prefix"], "abc");
+    assert_eq!(data["prefix_source"], "adopted");
+    assert!(json.stderr.contains("abc: 1"), "{:?}", json.stderr);
+    assert!(json.stderr.contains("xyz: 1"), "{:?}", json.stderr);
+}
+
+#[test]
+fn i13_a_remote_branch_without_issue_notes_derives_the_prefix() {
+    let f = Fixture::new("i13").expect("fixture");
+    layout_a(&f).expect("layout");
+    let remote = f
+        .bare_remote_with_branch("remotes/data.git", &[])
+        .expect("remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg, "--json"]);
+    let data = run.data();
+    assert_eq!(data["prefix"], "a");
+    assert_eq!(data["prefix_source"], "derived");
+    assert_eq!(data["sync_available"], true);
+    assert!(run.stderr.trim().is_empty(), "no warning: {:?}", run.stderr);
+    let store = canonicalize(&f.path("A/.rbd"));
+    assert_eq!(
+        f.git(&store.join("data"), &["symbolic-ref", "--short", "HEAD"])
+            .expect("data branch"),
+        "rbd-data"
+    );
+}
+
+#[test]
+fn i14_and_t3_a_disagreeing_prefix_warns_and_wins() {
+    let f = Fixture::new("i14").expect("fixture");
+    layout_a(&f).expect("layout");
+    let one = issue_note("abc-1", "One");
+    let two = issue_note("abc-2", "Two");
+    let remote = f
+        .bare_remote_with_branch(
+            "remotes/data.git",
+            &[("abc-1.md", &one), ("abc-2.md", &two)],
+        )
+        .expect("remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+
+    // T3: the warning goes to stderr, the JSON result to stdout, exit 0.
+    let json = run_in(
+        &f,
+        "A/sub",
+        &["init", "--prefix", "zzz", "--remote", &remote_arg, "--json"],
+    );
+    let data = json.data();
+    assert_eq!(data["prefix"], "zzz");
+    assert_eq!(data["prefix_source"], "flag");
+    assert!(json.stderr.contains("warning:"), "{:?}", json.stderr);
+    assert!(json.stderr.contains("zzz"), "{:?}", json.stderr);
+    assert!(json.stderr.contains("abc"), "{:?}", json.stderr);
+
+    let store = canonicalize(&f.path("A/.rbd"));
+    let data_dir = store.join("data");
+    assert_eq!(Config::load(&store).expect("config").prefix, "zzz");
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("Issue/abc-1.md")).expect("note"),
+        one
+    );
+    assert_eq!(
+        std::fs::read_to_string(data_dir.join("Issue/abc-2.md")).expect("note"),
+        two
+    );
+
+    // The text form keeps the same split: result on stdout, warning on stderr.
+    let g = Fixture::new("i14-text").expect("fixture");
+    layout_a(&g).expect("layout");
+    let remote = g
+        .bare_remote_with_branch("remotes/data.git", &[("abc-1.md", &one)])
+        .expect("remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let run = run_in(
+        &g,
+        "A/sub",
+        &["init", "--prefix", "zzz", "--remote", &remote_arg],
+    );
+    run.ok();
+    let store = canonicalize(&g.path("A/.rbd"));
+    assert_eq!(
+        run.stdout,
+        first_run_remote_text(&store, "zzz", &remote_arg)
+    );
+    assert!(run.stderr.contains("warning:"), "{:?}", run.stderr);
+}
+
+#[test]
+fn i17_rerun_with_a_differing_remote_or_local_is_usage_and_modifies_nothing() {
+    let f = Fixture::new("i17").expect("fixture");
+    layout_a(&f).expect("layout");
+    let remote = f.bare_repo("remotes/one.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    run_in(&f, "A/sub", &["init", "--remote", &remote_arg]).ok();
+    let before = snapshot(&f, "A/.rbd");
+    let data = canonicalize(&f.path("A/.rbd")).join("data");
+    let expected = format!(
+        "store exists with remote {remote_arg}; change the data repository's origin remote and config.yaml's remote to change it"
+    );
+
+    let other = f.bare_repo("remotes/two.git").expect("bare remote");
+    let other_arg = canonicalize(&other).display().to_string();
+    let run = run_in(&f, "A/sub", &["init", "--remote", &other_arg]);
+    run.failed(2);
+    assert_eq!(run.error_message(), expected);
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+
+    let run = run_in(&f, "A/sub", &["init", "--local"]);
+    run.failed(2);
+    assert_eq!(run.error_message(), expected);
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+    assert_eq!(
+        f.git(&data, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        remote_arg
+    );
+}
+
+#[test]
+fn i18_local_overrides_an_inferred_origin_remote() {
+    let f = Fixture::new("i18").expect("fixture");
+    layout_a(&f).expect("layout");
+    let origin = f.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    f.git(&f.path("A"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+
+    let run = run_in(&f, "A/sub", &["init", "--local", "--json"]);
+    let data = run.data();
+    assert_eq!(data["remote"], serde_json::Value::Null);
+    assert_eq!(data["sync_available"], false);
+    assert_eq!(data["created"], true);
+    let store = canonicalize(&f.path("A/.rbd"));
+    assert_eq!(Config::load(&store).expect("config").remote, "");
+    let data_dir = store.join("data");
+    assert!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .is_err(),
+        "a local-only store must have no data remote"
+    );
+    assert_eq!(f.git(&data_dir, &["remote"]).expect("remotes"), "");
+    assert_eq!(
+        f.git(&origin, &["for-each-ref", "refs/heads"])
+            .expect("refs"),
+        ""
+    );
+
+    // The text form prints the local-only sync line.
+    let g = Fixture::new("i18-text").expect("fixture");
+    layout_a(&g).expect("layout");
+    let origin = g.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    g.git(&g.path("A"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+    let run = run_in(&g, "A/sub", &["init", "--local"]);
+    run.ok();
+    let store = canonicalize(&g.path("A/.rbd"));
+    assert_eq!(run.stdout, first_run_text(&store, "a"));
+}
+
+#[test]
+fn i19_remote_beats_an_inferred_origin_and_relative_paths_resolve_from_the_project_root() {
+    let f = Fixture::new("i19").expect("fixture");
+    layout_a(&f).expect("layout");
+    let inferred = f.bare_repo("remotes/inferred.git").expect("bare remote");
+    let inferred_arg = canonicalize(&inferred).display().to_string();
+    f.git(&f.path("A"), &["remote", "add", "origin", &inferred_arg])
+        .expect("add origin");
+    let chosen = f.bare_repo("remotes/data.git").expect("bare remote");
+    let chosen_arg = canonicalize(&chosen).display().to_string();
+
+    // `../remotes/data.git` is relative to the project root `T/A` even though
+    // init runs from `A/sub`.
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "../remotes/data.git", "--json"],
+    );
+    let data = run.data();
+    assert_eq!(data["remote"], chosen_arg.as_str());
+    assert_eq!(data["sync_available"], true);
+    let store = canonicalize(&f.path("A/.rbd"));
+    let data_dir = store.join("data");
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        chosen_arg,
+        "--remote beats the inferred origin"
+    );
+    let config_text = std::fs::read_to_string(store.join("config.yaml")).expect("config");
+    assert!(config_text.contains("remote: origin"), "{config_text:?}");
+    assert!(
+        !config_text.contains("remotes"),
+        "config.yaml records the remote name only: {config_text:?}"
+    );
+    assert_eq!(
+        f.git(&inferred, &["for-each-ref", "refs/heads"])
+            .expect("refs"),
+        ""
+    );
+
+    // An explicit URL wins the same way.
+    let g = Fixture::new("i19-url").expect("fixture");
+    layout_a(&g).expect("layout");
+    let inferred = g.bare_repo("remotes/inferred.git").expect("bare remote");
+    let inferred_arg = canonicalize(&inferred).display().to_string();
+    g.git(&g.path("A"), &["remote", "add", "origin", &inferred_arg])
+        .expect("add origin");
+    let chosen = g.bare_repo("remotes/chosen.git").expect("bare remote");
+    let chosen_arg = canonicalize(&chosen).display().to_string();
+    let run = run_in(&g, "A/sub", &["init", "--remote", &chosen_arg]);
+    run.ok();
+    assert_eq!(
+        g.git(
+            &canonicalize(&g.path("A/.rbd")).join("data"),
+            &["config", "--get", "remote.origin.url"]
+        )
+        .expect("url"),
+        chosen_arg
+    );
+}
+
+#[test]
+fn i19_the_inferred_origin_is_read_through_the_probe_common_directory() {
+    // A plain repository, from a subdirectory.
+    let f = Fixture::new("i19-inferred").expect("fixture");
+    layout_a(&f).expect("layout");
+    let origin = f.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    f.git(&f.path("A"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+    let run = run_in(&f, "A/sub", &["init", "--json"]);
+    let data = run.data();
+    assert_eq!(data["remote"], origin_arg.as_str());
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(data["prefix_source"], "derived");
+    assert_eq!(
+        f.git(
+            &canonicalize(&f.path("A/.rbd")).join("data"),
+            &["config", "--get", "remote.origin.url"]
+        )
+        .expect("url"),
+        origin_arg
+    );
+
+    // The same for a store named with `--dir` (I21's inferred remote).
+    let g = Fixture::new("i19-dir").expect("fixture");
+    layout_a(&g).expect("layout");
+    let origin = g.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    g.git(&g.path("A"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+    let named = canonicalize(&g.path("A/named"));
+    let run = run_in(
+        &g,
+        "A/sub",
+        &["init", "--dir", &named.display().to_string(), "--json"],
+    );
+    let data = run.data();
+    assert_eq!(data["remote"], origin_arg.as_str());
+    assert_eq!(
+        g.git(
+            &named.join("data"),
+            &["config", "--get", "remote.origin.url"]
+        )
+        .expect("url"),
+        origin_arg
+    );
+
+    // A bare container (layout B): the origin lives in the common `.git` dir,
+    // not in the worktree `B/main` init ran in.
+    let h = Fixture::new("i19-bare").expect("fixture");
+    layout_b(&h).expect("layout");
+    let origin = h.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    h.git(&h.path("B"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+    let run = run_in(&h, "B/main", &["init", "--json"]);
+    let data = run.data();
+    assert_eq!(data["remote"], origin_arg.as_str());
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(
+        h.git(
+            &canonicalize(&h.path("B/.rbd")).join("data"),
+            &["config", "--get", "remote.origin.url"]
+        )
+        .expect("url"),
+        origin_arg
+    );
+}
+
+#[test]
+fn i20_local_and_remote_together_is_usage_and_creates_nothing() {
+    let f = Fixture::new("i20").expect("fixture");
+    layout_a(&f).expect("layout");
+    let url = "https://example.invalid/rbd.git";
+    let run = run_in(&f, "A/sub", &["init", "--local", "--remote", url]);
+    run.failed(2);
+    let message = run.error_message();
+    assert!(message.contains("--local"), "{message:?}");
+    assert!(message.contains("--remote"), "{message:?}");
+    assert!(!f.path("A/.rbd").exists(), "nothing is created");
+    assert_no_staging_in(&canonicalize(&f.path("A")));
+
+    let json = run_in(&f, "A/sub", &["init", "--local", "--remote", url, "--json"]);
+    json.failed(2);
+    assert_eq!(json.json()["error"]["code"], "usage");
+    assert_eq!(json.json()["error"]["retryable"], false);
+    assert!(!f.path("A/.rbd").exists());
+    assert_no_staging_in(&canonicalize(&f.path("A")));
+}
+
+#[test]
+fn i32_a_rerun_with_no_flags_never_infers_a_remote() {
+    let f = Fixture::new("i32").expect("fixture");
+    layout_a(&f).expect("layout");
+    let origin = f.bare_repo("remotes/origin.git").expect("bare remote");
+    let origin_arg = canonicalize(&origin).display().to_string();
+    f.git(&f.path("A"), &["remote", "add", "origin", &origin_arg])
+        .expect("add origin");
+    run_in(&f, "A/sub", &["init", "--local"]).ok();
+    let store = canonicalize(&f.path("A/.rbd"));
+    let before = snapshot(&f, "A/.rbd");
+
+    let run = run_in(&f, "A/sub", &["init"]);
+    run.ok();
+    assert_eq!(run.stdout, rerun_text(&store, None, true));
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+
+    let data = run_in(&f, "A/sub", &["init", "--json"]).data();
+    assert_eq!(data["remote"], serde_json::Value::Null);
+    assert_eq!(data["sync_available"], false);
+    assert_eq!(data["prefix_source"], "config");
+    assert_eq!(data["created"], false);
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+}
+
+#[test]
+fn i33_a_rerun_with_the_same_relative_remote_is_clean() {
+    let f = Fixture::new("i33").expect("fixture");
+    layout_a(&f).expect("layout");
+    let remote = f.bare_repo("remotes/data.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    run_in(&f, "A/sub", &["init", "--remote", "../remotes/data.git"]).ok();
+    let store = canonicalize(&f.path("A/.rbd"));
+    let before = snapshot(&f, "A/.rbd");
+
+    for flag in [
+        "../remotes/data.git",
+        "../remotes/data.git/",
+        "./../remotes/data.git",
+        remote_arg.as_str(),
+    ] {
+        let run = run_in(&f, "A/sub", &["init", "--remote", flag]);
+        run.ok();
+        assert_eq!(run.stdout, rerun_text(&store, None, true), "flag {flag:?}");
+        assert_eq!(snapshot(&f, "A/.rbd"), before, "flag {flag:?}");
+    }
+
+    let data = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "../remotes/data.git", "--json"],
+    )
+    .data();
+    assert_eq!(data["remote"], remote_arg.as_str());
+    assert_eq!(data["created"], false);
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(data["prefix_source"], "config");
+}
+
+#[test]
+fn i34_and_t5_rerun_compares_unredacted_urls_and_redacts_what_it_shows() {
+    let f = Fixture::new("i34").expect("fixture");
+    layout_a(&f).expect("layout");
+    let url = "https://token@host/repo.git";
+    store_with_recorded_remote(&f, "A/.rbd", url);
+    let before = snapshot(&f, "A/.rbd");
+    let data_dir = canonicalize(&f.path("A/.rbd")).join("data");
+
+    // A trailing slash on a non-path URL is trimmed once: clean rerun.
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "https://token@host/repo.git/", "--json"],
+    );
+    let data = run.data();
+    assert_eq!(data["created"], false);
+    assert_eq!(data["remote"], "https://***@host/repo.git");
+    assert_eq!(data["sync_available"], true);
+    assert_eq!(data["prefix_source"], "config");
+    assert!(
+        !run.stdout.contains("token"),
+        "no credentials in output: {:?}",
+        run.stdout
+    );
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        url,
+        "the data repository keeps the real URL"
+    );
+
+    // A differing URL exits 2 with the remote message, redacted.
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "https://other@host/repo.git"],
+    );
+    run.failed(2);
+    assert_eq!(
+        run.error_message(),
+        "store exists with remote https://***@host/repo.git; change the data repository's origin remote and config.yaml's remote to change it"
+    );
+    assert!(
+        !run.stderr.contains("token"),
+        "no credentials in the error: {:?}",
+        run.stderr
+    );
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+
+    // Only one trailing slash is trimmed: two make the URL differ.
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "https://token@host/repo.git//"],
+    );
+    run.failed(2);
+    assert!(
+        run.error_message().contains("https://***@host/repo.git"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+}
+
+#[test]
+fn t5_a_user_and_password_remote_is_redacted_in_text_json_and_errors() {
+    let f = Fixture::new("t5").expect("fixture");
+    layout_a(&f).expect("layout");
+    let url = "https://user:password@host/repo.git";
+    store_with_recorded_remote(&f, "A/.rbd", url);
+    let data_dir = canonicalize(&f.path("A/.rbd")).join("data");
+
+    let json = run_in(&f, "A/sub", &["init", "--remote", url, "--json"]);
+    let data = json.data();
+    assert_eq!(data["remote"], "https://***@host/repo.git");
+    assert!(!json.stdout.contains("password"), "{:?}", json.stdout);
+    assert_eq!(
+        f.git(&data_dir, &["config", "--get", "remote.origin.url"])
+            .expect("origin url"),
+        url,
+        "the data repository keeps the real URL"
+    );
+
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", "https://user:password@host/other.git"],
+    );
+    run.failed(2);
+    assert!(
+        run.error_message().contains("https://***@host/repo.git"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("password"), "{:?}", run.stderr);
+}
+
+#[test]
+fn t6_ssh_remote_forms_are_shown_unchanged() {
+    for (index, url) in ["git@host:path", "ssh://git@host/path"].iter().enumerate() {
+        let f = Fixture::new(&format!("t6-{index}")).expect("fixture");
+        layout_a(&f).expect("layout");
+        store_with_recorded_remote(&f, "A/.rbd", url);
+
+        let data = run_in(&f, "A/sub", &["init", "--remote", url, "--json"]).data();
+        assert_eq!(data["remote"], *url, "ssh forms are shown unchanged");
+        assert_eq!(data["created"], false);
+
+        let run = run_in(&f, "A/sub", &["init", "--remote", "ssh://git@host/other"]);
+        run.failed(2);
+        assert_eq!(
+            run.error_message(),
+            format!(
+                "store exists with remote {url}; change the data repository's origin remote and config.yaml's remote to change it"
+            )
+        );
+    }
+}
+
+#[test]
+fn i35_rerun_local_against_a_remote_store_and_remote_against_a_local_store_are_usage() {
+    let f = Fixture::new("i35-remote").expect("fixture");
+    layout_a(&f).expect("layout");
+    let remote = f.bare_repo("remotes/data.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    run_in(&f, "A/sub", &["init", "--remote", &remote_arg]).ok();
+    let before = snapshot(&f, "A/.rbd");
+    let run = run_in(&f, "A/sub", &["init", "--local"]);
+    run.failed(2);
+    assert_eq!(
+        run.error_message(),
+        format!(
+            "store exists with remote {remote_arg}; change the data repository's origin remote and config.yaml's remote to change it"
+        )
+    );
+    assert_eq!(snapshot(&f, "A/.rbd"), before);
+
+    let g = Fixture::new("i35-local").expect("fixture");
+    layout_a(&g).expect("layout");
+    run_in(&g, "A/sub", &["init", "--local"]).ok();
+    let before = snapshot(&g, "A/.rbd");
+    let remote = g.bare_repo("remotes/data.git").expect("bare remote");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let run = run_in(&g, "A/sub", &["init", "--remote", &remote_arg]);
+    run.failed(2);
+    assert_eq!(
+        run.error_message(),
+        "store exists with remote none; change the data repository's origin remote and config.yaml's remote to change it"
+    );
+    assert_eq!(snapshot(&g, "A/.rbd"), before);
 }

@@ -127,6 +127,48 @@ impl Fixture {
         Ok(dir)
     }
 
+    /// Create a bare git repository at `rel` (a local remote inside the
+    /// fixture; nothing outside the fixture is touched).
+    pub fn bare_repo(&self, rel: &str) -> Result<PathBuf, String> {
+        let dir = self.path(rel);
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        self.git(&dir, &["init", "-q", "--bare"])?;
+        Ok(dir)
+    }
+
+    /// Create a bare remote at `rel` whose `rbd-data` branch holds the data
+    /// `.gitignore`, `.gitattributes` and `notes` (`Issue/<name>.md`, body),
+    /// pushed from a seed repository beside the fixture.
+    pub fn bare_remote_with_branch(
+        &self,
+        rel: &str,
+        notes: &[(&str, &str)],
+    ) -> Result<PathBuf, String> {
+        let seed = self.path(&format!("seed-{}", rel.replace(['/', '\\'], "-")));
+        let issue = seed.join("Issue");
+        std::fs::create_dir_all(&issue)
+            .map_err(|err| format!("cannot create {}: {err}", issue.display()))?;
+        std::fs::write(seed.join(".gitignore"), rbd_core::DATA_GITIGNORE)
+            .map_err(|err| format!("cannot write the seed .gitignore: {err}"))?;
+        std::fs::write(seed.join(".gitattributes"), rbd_core::DATA_GITATTRIBUTES)
+            .map_err(|err| format!("cannot write the seed .gitattributes: {err}"))?;
+        for (name, body) in notes {
+            std::fs::write(issue.join(name), body)
+                .map_err(|err| format!("cannot write the seed note {name}: {err}"))?;
+        }
+        self.git(&seed, &["init", "-q", "-b", rbd_core::DEFAULT_BRANCH])?;
+        self.git(&seed, &["add", "-A"])?;
+        self.git(&seed, &["commit", "-q", "-m", "seed the rbd-data branch"])?;
+        let bare = self.bare_repo(rel)?;
+        let bare_arg = bare
+            .to_str()
+            .ok_or_else(|| "the bare remote path is not UTF-8".to_string())?;
+        let refspec = format!("{0}:{0}", rbd_core::DEFAULT_BRANCH);
+        self.git(&seed, &["push", "-q", bare_arg, &refspec])?;
+        Ok(bare)
+    }
+
     /// Add a detached linked worktree at `path` to the repository at `repo`.
     pub fn worktree_add(&self, repo: &Path, path: &Path) -> Result<(), String> {
         let path = path
@@ -333,6 +375,11 @@ pub fn layout_j3(f: &Fixture) -> Result<(), String> {
     f.mkdir("J/main/.jj/repo")?;
     f.mkdir("J/ws/sub")?;
     f.write("J/ws/.jj/repo", "../../main/.jj/repo\n")
+}
+
+/// A minimal valid relate `Issue` note body: frontmatter plus a bare body.
+pub fn issue_note(name: &str, title: &str) -> String {
+    format!("---\ntype: Issue\nname: {name}\nstatus: open\ntitle: {title}\n---\n\n{title}\n")
 }
 
 pub type BuildFn = fn(&Fixture) -> Result<(), String>;

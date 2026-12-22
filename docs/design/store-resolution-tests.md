@@ -102,7 +102,7 @@ Text form: one `label: value` line per field in the order store, data, prefix, k
 }
 ```
 
-Rerun: `store already exists at <store>` and exit 0, appending `(redirected from <stub>)` when a redirect was followed, and a hint that `--dir` creates a separate store when the store was found by resolution. Warnings go to stderr; the result line goes to stdout. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same redaction applies to error messages and to git stderr inside `remote_unavailable`, while real URLs are compared internally.
+Text form of a first run: `initialized rbd store at <store> (prefix <p>)`, then `sync is available via <redacted URL>` when the store has a remote and `sync is unavailable (no remote configured)` when it is local-only. Rerun: `store already exists at <store>` and exit 0, appending `(redirected from <stub>)` when a redirect was followed, and a hint that `--dir` creates a separate store when the store was found by resolution. Warnings go to stderr; the result line goes to stdout. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same redaction applies to error messages and to git stderr inside `remote_unavailable`, while real URLs are compared internally.
 
 ## 5. Fixture layouts
 
