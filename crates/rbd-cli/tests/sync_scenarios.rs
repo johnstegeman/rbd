@@ -1933,9 +1933,9 @@ fn ontology_header_conflict() {
     // Part one: the older binary meets a newer header and refuses.
     let f = Fixture::new("scn-ontology-refuse").expect("fixture");
     let c = two_clones(&f, "ontology-refuse");
+    let newer_version = ONTOLOGY_VERSION + 98;
     let newer = format!(
-        "# rbd-ontology: {}\nschema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\n",
-        ONTOLOGY_VERSION + 98
+        "# rbd-ontology: {newer_version}\nschema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\n",
     );
     let plain = plain_client(&f, &c.bare, "plain-ontology");
     plain_push_file(
@@ -1965,10 +1965,10 @@ fn ontology_header_conflict() {
 
     let run = sync_fail(&f, &c.a, ACTOR_A);
     run.failed(6);
+    let expected = format!("{ONTOLOGY_FILE} is version {newer_version}; upgrade rbd");
     assert!(
-        run.stderr
-            .contains("ontology.yaml is version 99; upgrade rbd"),
-        "the older binary refuses the newer header: {:?}",
+        run.stderr.contains(&expected),
+        "the older binary refuses the newer header ({expected}): {:?}",
         run.stderr
     );
     assert_eq!(
@@ -2435,6 +2435,254 @@ fn one_sided_pull_rewrites_nothing() {
         "a one-sided pull records nothing: {:?}",
         conflicts(&c.store_a)
     );
+}
+
+#[test]
+fn a_one_sided_pull_canonicalises_a_non_canonical_note() {
+    let f = Fixture::new("scn-non-canonical").expect("fixture");
+    let c = two_clones(&f, "non-canonical");
+    let id = create_issue(&f, &c.a, "Changed by hand", ACTOR_A);
+    let other = create_issue(&f, &c.a, "Untouched", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let rel = format!("Issue/{id}.md");
+    let other_rel = format!("Issue/{other}.md");
+    let canonical = std::fs::read(c.data_a.join(&rel)).expect("read the canonical note");
+    let other_before = std::fs::read(c.data_a.join(&other_rel)).expect("read the untouched note");
+
+    // A non-rbd client rewrites the note into a parseable but non-canonical
+    // form (two frontmatter keys swapped) and pushes it. Only one side changed
+    // the note, so git never calls the merge driver.
+    let mut lines: Vec<String> = String::from_utf8(canonical.clone())
+        .expect("the note is UTF-8")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let index = lines
+        .iter()
+        .position(|line| line.starts_with("created_at:"))
+        .expect("the created_at frontmatter line");
+    assert!(
+        !lines[index + 1].starts_with("---") && lines[index + 1].contains(':'),
+        "the line after created_at is another frontmatter key: {:?}",
+        lines[index + 1]
+    );
+    lines.swap(index, index + 1);
+    let non_canonical = format!("{}\n", lines.join("\n")).into_bytes();
+    assert_ne!(
+        non_canonical, canonical,
+        "the edited note is no longer relate's canonical rendering"
+    );
+    let plain = plain_client(&f, &c.bare, "plain-non-canonical");
+    plain_push_file(
+        &f,
+        &plain,
+        &rel,
+        &non_canonical,
+        "reorder two frontmatter keys with a plain git client",
+    );
+
+    // A's one-sided pull: fast-forward, then validation and the explicit
+    // checkpoint rewrite the note relate parsed into its canonical form.
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(
+        summary["merged"], 0,
+        "the driver never runs for a one-sided change: {summary:?}"
+    );
+    assert_eq!(summary["fixes"], 0, "validation fixes nothing: {summary:?}");
+    assert_eq!(
+        summary["added"], 0,
+        "the pull adds no note of its own: {summary:?}"
+    );
+    assert_eq!(
+        summary["removed"], 0,
+        "the pull removes no note: {summary:?}"
+    );
+    assert_eq!(
+        summary["changed"], 0,
+        "the note ends as it began, in the canonical form: {summary:?}"
+    );
+    assert_eq!(
+        summary["pushed"], true,
+        "the canonical rewrite is pushed: {summary:?}"
+    );
+
+    let tree_a = read_tree(&c.data_a);
+    assert_eq!(
+        tree_a.get(&rel),
+        Some(&canonical),
+        "the one-sided change is canonicalised"
+    );
+    assert_eq!(
+        tree_a.get(&other_rel),
+        Some(&other_before),
+        "no other note changes"
+    );
+    assert_eq!(
+        f.git(&c.data_a, &["status", "--porcelain"])
+            .expect("git status"),
+        "",
+        "the canonical rewrite is committed"
+    );
+    let message = f
+        .git(&c.data_a, &["log", "-1", "--format=%s"])
+        .expect("A's last commit");
+    assert!(
+        message.starts_with(&format!("rbd: {ACTOR_A} ")),
+        "the canonical rewrite is a plain rbd commit: {message:?}"
+    );
+    assert_eq!(
+        f.git(&c.data_a, &["rev-parse", "HEAD^"])
+            .expect("the commit under A's HEAD"),
+        f.git(&plain, &["rev-parse", "HEAD"])
+            .expect("the plain client's HEAD"),
+        "the canonical rewrite is committed on top of the pulled tip"
+    );
+    assert_eq!(
+        show(&f, &c.a, &id)["title"],
+        "Changed by hand",
+        "the note still reads the same"
+    );
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "canonicalising is no conflict: {:?}",
+        conflicts(&c.store_a)
+    );
+
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "a one-sided non-canonical note");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &id)["title"],
+            "Changed by hand",
+            "{name}: the canonicalised note"
+        );
+    }
+}
+
+#[test]
+fn a_case_only_pair_survives_a_refused_open_with_its_record() {
+    let f = Fixture::new("scn-case-pair-marker").expect("fixture");
+    let c = two_clones(&f, "case-pair-marker");
+    let broken = create_issue(&f, &c.a, "Hand-broken note", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A plain git client in A's clone commits a case-only pair: the lowercase
+    // note from the work tree, the other through the index only.
+    let lower_id = "rbd-abc";
+    let lower_rel = format!("Issue/{lower_id}.md");
+    let upper_rel = "Issue/RBD-ABC.md";
+    let lower = issue_note(
+        lower_id,
+        "2026-12-23T09:00:00.000Z",
+        "plain-git",
+        "Lowercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    let upper = issue_note(
+        "RBD-ABC",
+        "2026-12-23T09:00:00.000Z",
+        "plain-git",
+        "Uppercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    std::fs::write(c.data_a.join(&lower_rel), &lower).expect("write the lowercase note");
+    f.git(&c.data_a, &["add", &lower_rel])
+        .expect("stage the lowercase note");
+    let upper_file = f.path("RBD-ABC.md");
+    std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
+    let upper_sha = f
+        .git(
+            &c.data_a,
+            &[
+                "hash-object",
+                "-w",
+                upper_file.to_str().expect("the upper note path is UTF-8"),
+            ],
+        )
+        .expect("hash the upper note");
+    f.git(
+        &c.data_a,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &upper_sha,
+            upper_rel,
+        ],
+    )
+    .expect("stage the upper path in the index");
+    f.git(
+        &c.data_a,
+        &["commit", "-q", "-m", "a case-only pair from a plain client"],
+    )
+    .expect("commit the pair");
+
+    // A hand-broken note in the same tree makes the store refuse to open.
+    let broken_rel = format!("Issue/{broken}.md");
+    let clean = std::fs::read(c.data_a.join(&broken_rel)).expect("read the clean note");
+    let marked = conflict_marked(&clean);
+    let marker_line = first_marker_line(&marked);
+    commit_note(
+        &f,
+        &c.data_a,
+        &broken_rel,
+        &marked,
+        "a hand-broken note in A",
+    );
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&broken_rel),
+        "the failure names the note {broken_rel}: {:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(&format!("line {marker_line}")),
+        "the failure names the marker's line {marker_line}: {:?}",
+        run.stderr
+    );
+    // The refusal came before the settle: the index still holds both paths, so
+    // the next sync finds the collision and its record is not lost.
+    let tracked = f.git(&c.data_a, &["ls-files"]).expect("A's tracked paths");
+    assert!(
+        tracked.lines().any(|path| path == lower_rel),
+        "the lowercase path is still tracked: {tracked:?}"
+    );
+    assert!(
+        tracked.lines().any(|path| path == upper_rel),
+        "the refused run leaves the case-only pair alone: {tracked:?}"
+    );
+
+    // Fixing the note lets the next sync settle the pair and record it.
+    std::fs::write(c.data_a.join(&broken_rel), &clean).expect("write the fixed note");
+    sync_ok(&f, &c.a, ACTOR_A);
+    let tracked = f.git(&c.data_a, &["ls-files"]).expect("A's tracked paths");
+    assert!(
+        tracked.lines().any(|path| path == lower_rel),
+        "the lowercase note survives: {tracked:?}"
+    );
+    assert!(
+        !tracked.lines().any(|path| path == upper_rel),
+        "the uppercase path is dropped: {tracked:?}"
+    );
+    let records = conflicts(&c.store_a);
+    let bad_id: Vec<&ConflictRecord> = records
+        .iter()
+        .filter(|record| record.kind == "bad_id")
+        .collect();
+    assert_eq!(
+        bad_id.len(),
+        1,
+        "the dropped note's record survived the refused run: {records:?}"
+    );
+    assert_eq!(bad_id[0].id, upper_rel);
+    assert_eq!(bad_id[0].detail["dropped"], upper_rel);
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "a case-only pair with a refused open");
 }
 
 #[test]

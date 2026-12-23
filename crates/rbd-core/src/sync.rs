@@ -209,6 +209,14 @@ fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
         return Ok(true);
     }
     let at = now_rfc3339_millis();
+    // 4.1: the collision is settled in the index before the store opens. Only
+    // that settle mutates the index, and its `bad_id` records carry the commit
+    // that follows, so a refusal that would stop the run after the settle (a
+    // note with conflict markers, which the store would refuse) is reported
+    // first: the index and the records then still agree on the next sync.
+    if has_case_collisions(data)? {
+        check_no_conflict_markers(data)?;
+    }
     let mut records = settle_case_collisions(data, actor, &at)?;
     normalise_note_line_endings(data)?;
     open_store_for_sync(data, OpenMode::Writable)?.close()?;
@@ -856,6 +864,30 @@ fn append_sync_records(store: &Path, records: &mut [ConflictRecord], sync_sha: &
     Ok(())
 }
 
+/// The tracked paths of the data repository's index, in git's order.
+fn tracked_paths(data: &Path) -> Result<Vec<String>> {
+    let tracked = run_local(data, &to_args(&["ls-files", "-z"]))?;
+    if !tracked.success {
+        return Err(Error::Unexpected(format!(
+            "git ls-files failed in {}: {}",
+            data.display(),
+            redact_urls(&tracked.detail())
+        )));
+    }
+    Ok(tracked
+        .stdout
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// True when the index holds two tracked paths that differ only by case, so
+/// design 4.1 has something to settle before the store opens.
+fn has_case_collisions(data: &Path) -> Result<bool> {
+    Ok(!case_groups(&tracked_paths(data)?).is_empty())
+}
+
 /// Settle case-only collisions in the data repository's index (design 4.1):
 /// group the tracked paths by lowercase and, for a group with more than one
 /// path, keep the all-lowercase note path (the valid id), drop the others from
@@ -869,20 +901,7 @@ fn append_sync_records(store: &Path, records: &mut [ConflictRecord], sync_sha: &
 /// The returned records carry `at` and `actor` and an empty `sync`; the caller
 /// commits and fills `sync` with the commit's sha.
 pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
-    let tracked = run_local(data, &to_args(&["ls-files", "-z"]))?;
-    if !tracked.success {
-        return Err(Error::Unexpected(format!(
-            "git ls-files failed in {}: {}",
-            data.display(),
-            redact_urls(&tracked.detail())
-        )));
-    }
-    let paths: Vec<String> = tracked
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_string)
-        .collect();
+    let paths = tracked_paths(data)?;
     let mut records = Vec::new();
     for group in case_groups(&paths) {
         let Some(kept) = lowercase_member(&group) else {
