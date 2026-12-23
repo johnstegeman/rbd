@@ -4,7 +4,11 @@
 //! Every scenario runs two clones against one local bare remote, drives the
 //! real `rbd` and `git` binaries, and ends with byte-identical data trees,
 //! clean work trees and no conflict markers in any note. Later tasks add the
-//! remaining scenarios to this file on the same harness.
+//! remaining scenarios to this file on the same harness: `two_clones(f, tag)`,
+//! `sync_ok(f, cwd, actor)`, `sync_ok_binary(f, binary, cwd, actor)`,
+//! `sync_fail(f, cwd, actor)`, `conflicts(store)`, `run_as(f, cwd, args, actor)`,
+//! `run_as_binary`, `create_issue`, `show`, `clock_of`, `list_all`, `issue_note`,
+//! `commit_note` and `assert_converged(f, a, b, data_a, data_b, context)`.
 
 mod common;
 
@@ -15,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
-use rbd_core::{quote_shell_word, read_conflicts, render_note, ConflictRecord, Note, Prop};
+use rbd_core::{canonicalize, read_conflicts, render_note, ConflictRecord, Note, Prop};
 
 use serde_json::Value;
 
@@ -583,6 +587,12 @@ fn same_id_created_twice() {
     let records = conflicts(&c.store_a);
     let kinds: Vec<&str> = records.iter().map(|r| r.kind.as_str()).collect();
     assert_eq!(kinds, vec!["field", "id_collision"], "{records:?}");
+    let field = &records[0];
+    assert_eq!(field.kind, "field");
+    assert_eq!(field.id, id);
+    assert_eq!(field.field.as_deref(), Some("title"));
+    assert_eq!(field.kept, serde_json::json!("Created by B"));
+    assert_eq!(field.lost, serde_json::json!("Created by A"));
     let collided = &records[1];
     assert_eq!(collided.id, id);
     assert_eq!(collided.field, None);
@@ -734,10 +744,6 @@ fn moved_binary_path_with_spaces() {
         perms.set_mode(perms.mode() | 0o755);
         std::fs::set_permissions(&moved, perms).expect("make the moved binary executable");
     }
-    let moved_arg = moved
-        .to_str()
-        .expect("the moved binary path is UTF-8")
-        .to_string();
 
     // A's store has an ordinary path; B's store path has a space and a
     // non-ASCII character (the global review focus).
@@ -794,6 +800,31 @@ fn moved_binary_path_with_spaces() {
     .ok();
     sync_ok_binary(&f, &moved, &b, ACTOR_B);
 
+    // Clobber the registered driver in both data repos: the merge below only
+    // works if `sync` re-asserts the driver command (design section 5: a moved
+    // or upgraded binary heals itself), so this makes the assertion below
+    // falsifiable.
+    for data in [&data_a, &data_b] {
+        f.git(
+            data,
+            &[
+                "config",
+                "merge.rbd.driver",
+                "stale merge-driver %O %A %B %P",
+            ],
+        )
+        .expect("clobber merge.rbd.driver");
+    }
+
+    for (name, data) in [("A", &data_a), ("B", &data_b)] {
+        assert_eq!(
+            f.git(data, &["config", "merge.rbd.driver"])
+                .expect("merge.rbd.driver"),
+            "stale merge-driver %O %A %B %P",
+            "{name}: the stale registration is in place before the sync"
+        );
+    }
+
     // A two-sided edit merges through the moved, quoted driver command.
     run_as_binary(
         &f,
@@ -823,13 +854,32 @@ fn moved_binary_path_with_spaces() {
     sync_ok_binary(&f, &moved, &a, ACTOR_A);
     sync_ok_binary(&f, &moved, &b, ACTOR_B);
 
-    let expected_driver = format!("{} merge-driver %O %A %B %P", quote_shell_word(&moved_arg));
     for (name, data) in [("A", &data_a), ("B", &data_b)] {
+        let configured = f
+            .git(data, &["config", "merge.rbd.driver"])
+            .expect("merge.rbd.driver");
+        // `"<exe>" merge-driver %O %A %B %P`: the executable inside the quotes
+        // is the moved binary (its directory has a space), compared through
+        // `canonicalize` so drive-letter case or a symlinked temp dir cannot
+        // break exact equality between `current_exe` and the copied path.
+        let (exe, tail) = configured
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once("\" "))
+            .unwrap_or_else(|| {
+                panic!("{name}: merge.rbd.driver is not a quoted command: {configured}")
+            });
         assert_eq!(
-            f.git(data, &["config", "merge.rbd.driver"])
-                .expect("merge.rbd.driver"),
-            expected_driver,
-            "{name}: sync re-asserts the moved, quoted driver command"
+            tail, "merge-driver %O %A %B %P",
+            "{name}: the registered driver arguments: {configured}"
+        );
+        assert!(
+            exe.contains("rbd bin"),
+            "{name}: the registered driver is the moved binary: {configured}"
+        );
+        assert_eq!(
+            canonicalize(Path::new(&exe.replace('\\', "/"))),
+            canonicalize(&moved),
+            "{name}: sync re-asserts the moved, quoted driver command: {configured}"
         );
     }
     assert_converged(&f, &a, &b, &data_a, &data_b, "scenario 22");

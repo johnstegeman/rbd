@@ -382,16 +382,17 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
     Ok(())
 }
 
-/// True when git's `%O` carries no base: an empty argument, or the zero-byte
-/// file git writes for a path added on both sides (design 2.4). A note is
-/// never zero bytes, so an empty file is the empty base.
+/// True when git's `%O` carries no base: an empty argument, or any existing
+/// zero-byte non-directory git passes for a path added on both sides (a temp
+/// file, `NUL` or `/dev/null`; design 2.4). A note is never zero bytes, so an
+/// empty stream is the empty base.
 fn is_empty_base(base: &Path) -> bool {
     if base.as_os_str().is_empty() {
         return true;
     }
     matches!(
         std::fs::metadata(base),
-        Ok(metadata) if metadata.is_file() && metadata.len() == 0
+        Ok(metadata) if !metadata.is_dir() && metadata.len() == 0
     )
 }
 
