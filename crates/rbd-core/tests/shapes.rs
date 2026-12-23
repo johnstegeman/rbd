@@ -1,40 +1,16 @@
 //! Per-label id shapes in validation (`docs/design/remaining-commands.md`
 //! section 1): a Wisp note is accepted, and Gate, Comment and Memory notes
 //! with the wrong shape are reported by label.
-// Only `temp_data` is used here; the rest of the shared helpers are for the
-// other integration tests, so dead-code warnings on them are silenced.
-#[allow(dead_code)]
 mod common;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::temp_data;
-use rbd_core::{validate_store, with_store_write, DATA_ONTOLOGY, ONTOLOGY_FILE};
-use relate::Value;
+use common::{fresh, params, text};
+use rbd_core::{validate_store, with_store_write, ConflictRecord};
 
 const CREATED: &str = "2026-12-22T17:00:00.000Z";
 const AT: &str = "2026-12-22T17:53:00.000Z";
 const ACTOR: &str = "tester";
-
-fn text(value: &str) -> Value {
-    Value::String(value.into())
-}
-
-/// A fresh store directory with the committed ontology, so the notes relate
-/// writes can be loaded back.
-fn fresh(tag: &str) -> PathBuf {
-    let data = temp_data(tag);
-    std::fs::write(data.join(ONTOLOGY_FILE), DATA_ONTOLOGY).expect("write the product ontology");
-    data
-}
-
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), value.clone()))
-        .collect()
-}
 
 /// A Wisp node with the properties the commands write: relate writes its note
 /// `Wisp/<name>.md` when the store closes.
@@ -65,7 +41,7 @@ fn wisp_note_is_accepted_and_not_durable() {
     build_wisp_note(&data, "rbd-w-abcd"); // writes Wisp/rbd-w-abcd.md and the node
     with_store_write(&data, |conn| {
         let records = validate_store(conn, &data, "rbd", ACTOR, AT)?;
-        assert!(records.iter().all(|r| r.kind != "bad_id"), "{records:?}");
+        assert!(records.is_empty(), "{records:?}");
         Ok(())
     })
     .unwrap();
@@ -92,20 +68,28 @@ fn bad_ids_are_reported_per_label() {
     }
     with_store_write(&data, |conn| {
         let records = validate_store(conn, &data, "rbd", ACTOR, AT)?;
-        let ids: Vec<String> = records
-            .iter()
-            .filter(|r| r.kind == "bad_id")
-            .map(|r| r.id.clone())
-            .collect();
-        assert!(
-            ids.contains(&"Gate/gate-toolongname.md".to_string()),
-            "{ids:?}"
+        let bad: Vec<&ConflictRecord> = records.iter().filter(|r| r.kind == "bad_id").collect();
+        let mut ids: Vec<&str> = bad.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec![
+                "Comment/cmt-1234567.md",
+                "Gate/gate-toolongname.md",
+                "Memory/Bad Key.md",
+            ],
+            "{records:?}"
         );
-        assert!(
-            ids.contains(&"Comment/cmt-1234567.md".to_string()),
-            "{ids:?}"
-        );
-        assert!(ids.contains(&"Memory/Bad Key.md".to_string()), "{ids:?}");
+        for record in &bad {
+            let label = record.id.split_once('/').expect("a label path").0;
+            assert_eq!(record.detail["label"], label, "{record:?}");
+            assert!(
+                record.detail["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty()),
+                "the record says why the id is bad: {record:?}"
+            );
+        }
         Ok(())
     })
     .unwrap();

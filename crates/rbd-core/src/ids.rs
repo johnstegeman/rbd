@@ -98,7 +98,11 @@ pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'sta
             if id_prefix(name) != prefix {
                 return Some("the prefix is not the store's prefix");
             }
-            if hash_part(name).chars().count() < MIN_HASH_LEN {
+            // A child id's hash part carries its `.n` suffix: the floor
+            // counts the hash itself, the part before the first `.`.
+            let hash = hash_part(name);
+            let hash = hash.split_once('.').map_or(hash, |(before, _)| before);
+            if hash.chars().count() < MIN_HASH_LEN {
                 return Some("the hash is too short");
             }
             None
@@ -787,6 +791,10 @@ mod tests {
         assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd"), None);
         assert!(label_shape_reason("Issue", "abc-x", "rbd").is_some());
         assert!(label_shape_reason("Issue", "rbd-abc", "rbd").is_some());
+        // A child id's `.n` suffix is not part of the hash: `rbd-a.11` has a
+        // one-character hash and is refused, while `rbd-aaaa.1` is fine.
+        assert_eq!(label_shape_reason("Issue", "rbd-aaaa.1", "rbd"), None);
+        assert!(label_shape_reason("Issue", "rbd-a.11", "rbd").is_some());
         assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd"), None);
         assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd").is_some());
         assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd").is_some());

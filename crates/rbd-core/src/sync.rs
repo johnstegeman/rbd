@@ -516,6 +516,10 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
     let actor = &options.actor;
     let _guard = exclusive(data, deadline)?;
     let mark = ConflictsMark::take(&options.store)?;
+    // The store's prefix is what an `Issue` or `Wisp` id must start with. It
+    // is read before any merge or settle work, so a missing or unreadable
+    // config.yaml fails before the index is touched.
+    let prefix = Config::load(&options.store)?.prefix;
     let remote_ref = format!("refs/remotes/{remote}/{DEFAULT_BRANCH}");
 
     if !merge_in_progress(data) {
@@ -587,10 +591,8 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
         &at,
     )?);
 
-    // Validation runs in one transaction before the explicit checkpoint; the
-    // store's prefix is what an `Issue` or `Wisp` id must start with.
+    // Validation runs in one transaction before the explicit checkpoint.
     let validation_at = now_rfc3339_millis();
-    let prefix = Config::load(&options.store)?.prefix;
     let validation = match validate_and_checkpoint(data, &prefix, actor, &validation_at, deadline) {
         Ok(validation) => validation,
         Err(err) => {

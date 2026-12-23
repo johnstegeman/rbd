@@ -1,10 +1,12 @@
 //! Shared test support: temporary stores and a raw graph builder that writes
 //! nodes and edges without going through the production validation.
+// Not every test binary uses every helper, so the module allows unused items.
+#![allow(dead_code)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rbd_core::{with_store_write, Error, Result};
+use rbd_core::{with_store_write, Error, Result, DATA_ONTOLOGY, ONTOLOGY_FILE};
 use relate::{Connection, Value};
 
 pub const NOW: &str = "2026-12-22T17:52:01.123Z";
@@ -43,8 +45,25 @@ pub struct Graph {
     pub gates: Vec<(String, String, String)>,
 }
 
-fn text(value: &str) -> Value {
+/// A relate string value.
+pub fn text(value: &str) -> Value {
     Value::String(value.into())
+}
+
+/// Query parameters as the map relate's `query_with_params` takes.
+pub fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect()
+}
+
+/// A fresh store directory with the committed ontology, so the notes relate
+/// writes can be loaded back.
+pub fn fresh(tag: &str) -> PathBuf {
+    let data = temp_data(tag);
+    std::fs::write(data.join(ONTOLOGY_FILE), DATA_ONTOLOGY).expect("write the product ontology");
+    data
 }
 
 fn run(conn: &mut Connection, cypher: &str, params: BTreeMap<String, Value>) -> Result<()> {

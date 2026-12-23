@@ -3,18 +3,15 @@
 //! Every test seeds the graph by raw Cypher and calls [`validate_store`] inside
 //! the caller's write transaction, the way `rbd sync` does: before the explicit
 //! checkpoint, so a node without a note file is still recognisable as a stub.
-// Only `temp_data` is used here; the rest of the shared helpers are for the
-// other integration tests, so dead-code warnings on them are silenced.
-#[allow(dead_code)]
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::temp_data;
+use common::{fresh, params, text};
 use rbd_core::{
     render_note, validate_store, with_store_read, with_store_write, ConflictRecord, Error, Note,
-    Prop, DATA_ONTOLOGY, ONTOLOGY_FILE,
+    Prop,
 };
 use relate::{Connection, Value};
 use serde_json::json;
@@ -28,27 +25,8 @@ const ACTOR: &str = "tester";
 /// starts with it.
 const PREFIX: &str = "rbd";
 
-fn text(value: &str) -> Value {
-    Value::String(value.into())
-}
-
-/// A fresh store directory with the committed ontology, so the notes relate
-/// writes can be loaded back.
-fn fresh(tag: &str) -> PathBuf {
-    let data = temp_data(tag);
-    std::fs::write(data.join(ONTOLOGY_FILE), DATA_ONTOLOGY).expect("write the product ontology");
-    data
-}
-
-fn map(params: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    params
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), value.clone()))
-        .collect()
-}
-
-fn exec(conn: &mut Connection, cypher: &str, params: &[(&str, Value)]) {
-    conn.query_with_params(cypher, map(params))
+fn exec(conn: &mut Connection, cypher: &str, pairs: &[(&str, Value)]) {
+    conn.query_with_params(cypher, params(pairs))
         .unwrap_or_else(|err| panic!("{cypher}: {err}"));
 }
 
@@ -129,10 +107,10 @@ fn validate(data: &Path) -> Vec<ConflictRecord> {
     with_store_write(data, |conn| validate_store(conn, data, PREFIX, ACTOR, AT)).expect("validate")
 }
 
-fn query_strings(data: &Path, cypher: &str, params: &[(&str, Value)]) -> Vec<Vec<String>> {
+fn query_strings(data: &Path, cypher: &str, pairs: &[(&str, Value)]) -> Vec<Vec<String>> {
     with_store_read(data, |conn| {
         let rows = conn
-            .query_with_params(cypher, map(params))
+            .query_with_params(cypher, params(pairs))
             .map_err(|err| Error::Unexpected(err.to_string()))?;
         Ok(rows
             .rows
