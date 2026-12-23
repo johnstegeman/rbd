@@ -54,6 +54,21 @@ const LABELS: &str = "labels";
 /// and a difference between the sides never records a conflict.
 const IMMUTABLE_EDGE_PROPS: [&str; 2] = ["created_at", "created_by"];
 
+/// The `status` property, which decides an Issue's status group and is what
+/// 2.2's normalisation reads.
+const STATUS: &str = "status";
+
+/// The status group on an Issue (design 2.1 rule 3): the deciding key first,
+/// then the properties that come with it.
+const ISSUE_STATUS_GROUP: [&str; 3] = [STATUS, "closed_at", "close_reason"];
+
+/// The status group on a Gate: `state` decides, `checked_at` comes with it.
+const GATE_STATUS_GROUP: [&str; 2] = ["state", "checked_at"];
+
+/// The claim group (design 2.2): `claimed_by` then `claimed_at`, the order the
+/// group's values are always read and written in.
+const CLAIM_GROUP: [&str; 2] = ["claimed_by", "claimed_at"];
+
 /// A property's canonical text, the value rule 2's tie-break compares and the
 /// one a note's clock is read from: `None` for an absent value, the string
 /// itself for [`Prop::Text`], the decimal text for [`Prop::Int`], and the
@@ -71,8 +86,9 @@ pub fn canonical_text(prop: Option<&Prop>) -> Option<String> {
 /// carries `ours`'s label and name, and every conflict record the merge
 /// produced, with `at`, `sync` and `actor` left empty for the caller to fill.
 ///
-/// This runs design 2.1's scalar rules (1, 2, 4, 5 and 7) and 2.3's edge-entry
-/// and `labels` set rules. Groups (status, claim — 2.1 rule 3 and 2.2) and the
+/// This runs design 2.1's scalar rules (1, 2, 4, 5 and 7) and its groups
+/// (rule 3: the status group; 2.2: the claim group, with the normalisation
+/// that follows the groups), plus 2.3's edge-entry and `labels` set rules. The
 /// add/add identity rules (2.4) are settled elsewhere.
 pub fn merge_notes(base: Option<&Note>, ours: &Note, theirs: &Note) -> (Note, Vec<ConflictRecord>) {
     let clock_ours = note_clock(ours);
@@ -157,6 +173,10 @@ fn merge_scalar(
 }
 
 /// Every node property of the result, from the base, ours and theirs.
+///
+/// The two groups (design 2.1 rule 3 and 2.2) are decided once each, as units,
+/// before every other property goes through the scalar rule; design 2.2's
+/// normalisation runs on the groups' result.
 fn merge_props(
     base: Option<&Note>,
     ours: &Note,
@@ -165,13 +185,36 @@ fn merge_props(
     clock_theirs: &str,
     records: &mut Vec<ConflictRecord>,
 ) -> BTreeMap<String, Prop> {
+    let mut merged = BTreeMap::new();
+
+    // Rule 3: the status group's properties are never read as scalars of
+    // their own, so a merge cannot take the status from one side and its
+    // `closed_at` from the other.
+    let status = status_group(&ours.label);
+    if let Some(group) = status {
+        let values =
+            merge_status_group(group, base, ours, theirs, clock_ours, clock_theirs, records);
+        put_group(&mut merged, group, values);
+    }
+
+    // 2.2: the claim group, on every label the same way.
+    let claim = merge_claim_group(base, ours, theirs, clock_ours, clock_theirs, records);
+    put_group(&mut merged, &CLAIM_GROUP, claim);
+
+    // 2.2's normalisation, once both groups are chosen.
+    normalise_claim(&mut merged);
+
     let mut keys: BTreeSet<&str> = BTreeSet::new();
     for note in [Some(ours), Some(theirs), base].into_iter().flatten() {
         keys.extend(note.props.keys().map(String::as_str));
     }
 
-    let mut merged = BTreeMap::new();
     for key in keys {
+        if CLAIM_GROUP.contains(&key) || status.is_some_and(|group| group.contains(&key)) {
+            // Decided as a unit of its group above.
+            continue;
+        }
+
         let o = base.and_then(|base| base.props.get(key));
         let a = ours.props.get(key);
         let b = theirs.props.get(key);
@@ -221,6 +264,228 @@ fn merge_props(
         }
     }
     merged
+}
+
+/// The status group of a label (design 2.1 rule 3): the properties that move
+/// together, the deciding key first. `Comment`, `Memory` and `Wisp` have none.
+fn status_group(label: &str) -> Option<&'static [&'static str]> {
+    match label {
+        "Issue" => Some(&ISSUE_STATUS_GROUP),
+        "Gate" => Some(&GATE_STATUS_GROUP),
+        _ => None,
+    }
+}
+
+/// One side's values for a group of properties, in the group's order; an
+/// absent property is null.
+fn group_values(note: &Note, group: &[&str]) -> Vec<Option<Prop>> {
+    group
+        .iter()
+        .map(|key| note.props.get(*key).cloned())
+        .collect()
+}
+
+/// A group's value as rule 2's tie-break compares it: the canonical text of
+/// each property in the group's order (the deciding key first), an absent
+/// property smaller than any value.
+fn group_order(values: &[Option<Prop>]) -> Vec<Option<String>> {
+    values
+        .iter()
+        .map(|prop| canonical_text(prop.as_ref()))
+        .collect()
+}
+
+/// Put a chosen group's values into the result, leaving out the properties it
+/// has no value for: an absent property is null.
+fn put_group(merged: &mut BTreeMap<String, Prop>, group: &[&str], values: Vec<Option<Prop>>) {
+    for (key, value) in group.iter().zip(values) {
+        if let Some(value) = value {
+            merged.insert((*key).to_string(), value);
+        }
+    }
+}
+
+/// Design 2.1 rule 3: the status group is settled as one unit. Rule 1 decides
+/// first (equal on both sides, or changed on one side only); otherwise the
+/// group comes whole from the side rule 2 chooses for the group's deciding key
+/// (`status` on an Issue, `state` on a Gate) — the later note clock, and on
+/// equal clocks the larger canonical value, the rest of the group breaking a
+/// tie after the key. So a merge never produces a status one side set with a
+/// `closed_at` the other side set.
+///
+/// Both sides changed the group: a `field` record naming the deciding key is
+/// appended when their keys differ. When only the companions differ the side
+/// with the larger value is taken without a record, since there is no conflict
+/// to report in the key the record can name.
+fn merge_status_group(
+    group: &[&str],
+    base: Option<&Note>,
+    ours: &Note,
+    theirs: &Note,
+    clock_ours: &str,
+    clock_theirs: &str,
+    records: &mut Vec<ConflictRecord>,
+) -> Vec<Option<Prop>> {
+    let o = base.map(|note| group_values(note, group));
+    let a = group_values(ours, group);
+    let b = group_values(theirs, group);
+
+    if a == b {
+        return a;
+    }
+    if let Some(o) = &o {
+        if a == *o {
+            return b;
+        }
+        if b == *o {
+            return a;
+        }
+    }
+
+    let ours_wins = if clock_ours != clock_theirs {
+        clock_ours > clock_theirs
+    } else {
+        group_order(&a) >= group_order(&b)
+    };
+    let (kept, lost) = if ours_wins { (a, b) } else { (b, a) };
+
+    if canonical_text(kept[0].as_ref()) != canonical_text(lost[0].as_ref()) {
+        records.push(record(
+            ours,
+            "field",
+            Some(group[0]),
+            kept[0].as_ref(),
+            lost[0].as_ref(),
+            serde_json::json!({
+                "clocks": { "ours": clock_ours, "theirs": clock_theirs }
+            }),
+        ));
+    }
+    kept
+}
+
+/// Design 2.2's claim group, settled as one unit: `claimed_by` and
+/// `claimed_at` move together.
+///
+/// Neither side changed the claim: the base's. One side changed it (a new
+/// claim, or a release): that side. Both sides made a new claim: the earlier
+/// `claimed_at`, an equal one broken by the smaller `claimed_by`, and the
+/// loser is recorded as a `claim`. A new claim against a release: the claim,
+/// recorded as `claim_over_release`.
+///
+/// Both sides changed the claim and neither made a new claim (both released
+/// it, or only the claim's other details differ): rule 2's side order chooses
+/// and there is no record, since the two sides agree there is no claim.
+fn merge_claim_group(
+    base: Option<&Note>,
+    ours: &Note,
+    theirs: &Note,
+    clock_ours: &str,
+    clock_theirs: &str,
+    records: &mut Vec<ConflictRecord>,
+) -> Vec<Option<Prop>> {
+    let o = base.map(|note| group_values(note, &CLAIM_GROUP));
+    let a = group_values(ours, &CLAIM_GROUP);
+    let t = group_values(theirs, &CLAIM_GROUP);
+
+    if a == t {
+        return a;
+    }
+    if let Some(o) = &o {
+        if a == *o {
+            return t;
+        }
+        if t == *o {
+            return a;
+        }
+    }
+
+    let base_claim = o.unwrap_or_else(|| vec![None, None]);
+    let ours_new = is_new_claim(&a, &base_claim);
+    let theirs_new = is_new_claim(&t, &base_claim);
+    // The record's `field` is `claimed_at`, so `kept` and `lost` are the two
+    // sides' claim timestamps; the detail carries the note clocks and both
+    // sides' `claimed_by`, `ours` being %A and `theirs` %B.
+    let detail = serde_json::json!({
+        "clocks": { "ours": clock_ours, "theirs": clock_theirs },
+        "claimed_by": {
+            "ours": canonical_text(a[0].as_ref()),
+            "theirs": canonical_text(t[0].as_ref()),
+        },
+    });
+
+    if ours_new && theirs_new {
+        let (kept, lost) = if claim_order(&a) < claim_order(&t) {
+            (a, t)
+        } else {
+            (t, a)
+        };
+        records.push(record(
+            ours,
+            "claim",
+            Some(CLAIM_GROUP[1]),
+            kept[1].as_ref(),
+            lost[1].as_ref(),
+            detail,
+        ));
+        return kept;
+    }
+
+    if ours_new || theirs_new {
+        let (kept, released) = if ours_new { (a, t) } else { (t, a) };
+        records.push(record(
+            ours,
+            "claim_over_release",
+            Some(CLAIM_GROUP[1]),
+            kept[1].as_ref(),
+            released[1].as_ref(),
+            detail,
+        ));
+        return kept;
+    }
+
+    if clock_ours != clock_theirs {
+        if clock_ours > clock_theirs {
+            a
+        } else {
+            t
+        }
+    } else if group_order(&a) >= group_order(&t) {
+        a
+    } else {
+        t
+    }
+}
+
+/// A side has a *new claim* when its `claimed_at` is non-null and differs from
+/// the base's (design 2.2).
+fn is_new_claim(side: &[Option<Prop>], base: &[Option<Prop>]) -> bool {
+    side[1].is_some() && side[1] != base[1]
+}
+
+/// How design 2.2 orders two new claims, the earlier one kept: the
+/// `claimed_at` first, an equal one broken by the `claimed_by`.
+fn claim_order(claim: &[Option<Prop>]) -> (Option<String>, Option<String>) {
+    (
+        canonical_text(claim[1].as_ref()),
+        canonical_text(claim[0].as_ref()),
+    )
+}
+
+/// Design 2.2's normalisation, after the status group and the claim group are
+/// chosen: a claim on an `open` issue becomes `in_progress`, and `in_progress`
+/// with no claim becomes `open`. Every other combination is left (`closed` and
+/// `deferred` keep a claim, as the commands allow); close versus claim was
+/// settled by the status group's last write. A merge fix is not a conflict
+/// record: no command produces the state being fixed.
+fn normalise_claim(merged: &mut BTreeMap<String, Prop>) {
+    let claimed = merged.contains_key(CLAIM_GROUP[0]);
+    let fixed = match (canonical_text(merged.get(STATUS)).as_deref(), claimed) {
+        (Some("open"), true) => "in_progress",
+        (Some("in_progress"), false) => "open",
+        _ => return,
+    };
+    merged.insert(STATUS.to_string(), Prop::Text(fixed.to_string()));
 }
 
 /// Rule 4's larger value: the one with the larger canonical text, where an
@@ -356,7 +621,10 @@ fn merge_edges(
 /// sides' note clocks under `clocks` (`ours` is `%A`, `theirs` is `%B`) — the
 /// basis of rule 2's choice, design section 2.1 — and an edge property's
 /// conflict names the edge too (`{"edge": "<TYPE>-><Label>/<name>"}`), since
-/// `field` is a bare property name.
+/// `field` is a bare property name. A `claim` or `claim_over_release` record's
+/// `field` is `claimed_at`, so its `kept` and `lost` are the two claims'
+/// timestamps, and its `detail` carries `clocks` and both sides' `claimed_by`
+/// under `claimed_by` (`{"ours": ..., "theirs": ...}`) as well.
 fn record(
     note: &Note,
     kind: &str,

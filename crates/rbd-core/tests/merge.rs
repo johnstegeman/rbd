@@ -41,17 +41,23 @@ fn list(items: &[&str]) -> Prop {
 }
 
 /// One note with the given properties and no edges. Every test note is the
-/// same Issue `rbd-abc` unless it says otherwise.
-fn note(props: &[(&str, Prop)]) -> Note {
+/// One note with the given label, id and properties, and no edges.
+fn labelled_note(label: &str, name: &str, props: &[(&str, Prop)]) -> Note {
     Note {
-        label: "Issue".to_string(),
-        name: "rbd-abc".to_string(),
+        label: label.to_string(),
+        name: name.to_string(),
         props: props
             .iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
             .collect(),
         edges: BTreeMap::new(),
     }
+}
+
+/// One note with the given properties and no edges. Every test note is the
+/// same Issue `rbd-abc` unless it says otherwise.
+fn note(props: &[(&str, Prop)]) -> Note {
+    labelled_note("Issue", "rbd-abc", props)
 }
 
 /// The note with one outgoing edge, its key the label-qualified ref the note
@@ -195,6 +201,451 @@ fn updated_at_is_the_max_and_never_a_conflict() {
     let (merged, records) = merge_notes(Some(&base), &note(&[]), &note(&[]));
     assert_eq!(prop(&merged, "updated_at"), None);
     assert!(records.is_empty(), "{records:?}");
+}
+
+// --- the status group (design 2.1 rule 3) ---------------------------------
+
+#[test]
+fn status_group_is_taken_as_one_unit() {
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let ours = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T3)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T3)),
+    ]);
+    let theirs = note(&[("status", text("in_progress")), ("updated_at", text(T2))]);
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(prop(&merged, "status"), Some(&text("closed")));
+    assert_eq!(prop(&merged, "closed_at"), Some(&text(T3)));
+    assert_eq!(prop(&merged, "close_reason"), Some(&text("done")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "field");
+    assert_eq!(record.field.as_deref(), Some("status"));
+    assert_eq!(record.id, "rbd-abc");
+    assert_eq!(record.kept, json!("closed"));
+    assert_eq!(record.lost, json!("in_progress"));
+    assert_eq!(record.detail, json!({"clocks": {"ours": T3, "theirs": T2}}));
+
+    // Side order does not change the answer: the later clock still chooses the
+    // whole group, and nothing of the loser's group (no `closed_at`) arrives.
+    let (merged, records) = merge_notes(Some(&base), &theirs, &ours);
+    assert_eq!(prop(&merged, "status"), Some(&text("closed")));
+    assert_eq!(prop(&merged, "closed_at"), Some(&text(T3)));
+    assert_eq!(prop(&merged, "close_reason"), Some(&text("done")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kept, json!("closed"));
+    assert_eq!(records[0].lost, json!("in_progress"));
+    assert_eq!(
+        records[0].detail,
+        json!({"clocks": {"ours": T2, "theirs": T3}})
+    );
+
+    // The losing side's companions do not survive the choice: the later side
+    // set `deferred` and nothing of the closing side's `closed_at` or
+    // `close_reason` comes with the status.
+    let deferred = note(&[("status", text("deferred")), ("updated_at", text(T3))]);
+    let closing = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T2)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &deferred, &closing);
+    assert_eq!(prop(&merged, "status"), Some(&text("deferred")));
+    assert_eq!(prop(&merged, "closed_at"), None);
+    assert_eq!(prop(&merged, "close_reason"), None);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "field");
+    assert_eq!(records[0].field.as_deref(), Some("status"));
+    assert_eq!(records[0].kept, json!("deferred"));
+    assert_eq!(records[0].lost, json!("closed"));
+    // One side's group never borrows the other's `closed_at`: reopening takes
+    // the whole group, so the closed issue comes out with no close metadata.
+    let closed = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T1)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T1)),
+    ]);
+    let reopened = note(&[("status", text("open")), ("updated_at", text(T2))]);
+    let (merged, records) = merge_notes(Some(&closed), &reopened, &closed);
+    assert_eq!(prop(&merged, "status"), Some(&text("open")));
+    assert_eq!(prop(&merged, "closed_at"), None);
+    assert_eq!(prop(&merged, "close_reason"), None);
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn gate_state_group_is_taken_as_one_unit() {
+    let base = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[("state", text("pending")), ("updated_at", text(T1))],
+    );
+    let ours = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("passed")),
+            ("checked_at", text(T3)),
+            ("updated_at", text(T3)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[("state", text("failed")), ("updated_at", text(T2))],
+    );
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(prop(&merged, "state"), Some(&text("passed")));
+    assert_eq!(prop(&merged, "checked_at"), Some(&text(T3)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "field");
+    assert_eq!(record.field.as_deref(), Some("state"));
+    assert_eq!(record.id, "rbd-g1");
+    assert_eq!(record.kept, json!("passed"));
+    assert_eq!(record.lost, json!("failed"));
+    assert_eq!(record.detail, json!({"clocks": {"ours": T3, "theirs": T2}}));
+    // The losing gate's `checked_at` does not come along: the later side's
+    // `state` group is the whole answer.
+    let failed = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[("state", text("failed")), ("updated_at", text(T3))],
+    );
+    let passed = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("passed")),
+            ("checked_at", text(T2)),
+            ("updated_at", text(T2)),
+        ],
+    );
+    let (merged, records) = merge_notes(Some(&base), &failed, &passed);
+    assert_eq!(prop(&merged, "state"), Some(&text("failed")));
+    assert_eq!(prop(&merged, "checked_at"), None);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kept, json!("failed"));
+    assert_eq!(records[0].lost, json!("passed"));
+}
+
+// --- the claim group (design 2.2) ------------------------------------------
+
+#[test]
+fn one_side_claim_change_wins() {
+    // Only ours claimed: its claim (and its `in_progress`) is the result, with
+    // no record.
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let claimed = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(Some(&base), &claimed, &base);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert!(records.is_empty(), "{records:?}");
+
+    // Only theirs released: the release is the result.
+    let held = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T1)),
+    ]);
+    let released = note(&[("status", text("open")), ("updated_at", text(T2))]);
+    let (merged, records) = merge_notes(Some(&held), &held, &released);
+    assert_eq!(prop(&merged, "claimed_by"), None);
+    assert_eq!(prop(&merged, "claimed_at"), None);
+    assert_eq!(prop(&merged, "status"), Some(&text("open")));
+    assert!(records.is_empty(), "{records:?}");
+
+    // Neither side changed the claim: the base's claim stands.
+    let (merged, records) = merge_notes(Some(&held), &held, &held);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T1)));
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn both_new_claims_keep_the_earlier_claimed_at_and_record_the_loser() {
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let ours = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T3)),
+        ("updated_at", text(T3)),
+    ]);
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "claim");
+    assert_eq!(record.field.as_deref(), Some("claimed_at"));
+    assert_eq!(record.id, "rbd-abc");
+    assert_eq!(record.kept, json!(T2));
+    assert_eq!(record.lost, json!(T3));
+    assert_eq!(
+        record.detail,
+        json!({
+            "clocks": {"ours": T2, "theirs": T3},
+            "claimed_by": {"ours": "ada", "theirs": "grace"},
+        })
+    );
+
+    // The later note clock does not decide this one, and the sides swapped
+    // settle on the same claim.
+    let (merged, records) = merge_notes(Some(&base), &theirs, &ours);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kept, json!(T2));
+    assert_eq!(records[0].lost, json!(T3));
+    assert_eq!(
+        records[0].detail,
+        json!({
+            "clocks": {"ours": T3, "theirs": T2},
+            "claimed_by": {"ours": "grace", "theirs": "ada"},
+        })
+    );
+}
+
+#[test]
+fn equal_claimed_at_keeps_the_smaller_claimed_by() {
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let ours = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "claim");
+    assert_eq!(record.field.as_deref(), Some("claimed_at"));
+    // The record's field is `claimed_at`, so its kept/lost are the two claims'
+    // equal timestamps; the detail names the actor that lost.
+    assert_eq!(record.kept, json!(T2));
+    assert_eq!(record.lost, json!(T2));
+    assert_eq!(
+        record.detail,
+        json!({
+            "clocks": {"ours": T2, "theirs": T2},
+            "claimed_by": {"ours": "grace", "theirs": "ada"},
+        })
+    );
+
+    // Swapped sides keep the same actor.
+    let (merged, records) = merge_notes(Some(&base), &theirs, &ours);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "claim");
+}
+
+#[test]
+fn a_new_claim_beats_a_release_and_records_claim_over_release() {
+    // The base has ada holding the claim. Ours released it; theirs released
+    // and claimed again as grace.
+    let base = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T1)),
+    ]);
+    let released = note(&[("status", text("open")), ("updated_at", text(T3))]);
+    let reclaimed = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(Some(&base), &released, &reclaimed);
+
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("grace")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    // Ours was the later side, so its `open` won the status group; the claim
+    // that survived is normalised back to `in_progress`.
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "claim_over_release");
+    assert_eq!(record.field.as_deref(), Some("claimed_at"));
+    assert_eq!(record.id, "rbd-abc");
+    assert_eq!(record.kept, json!(T2));
+    assert_eq!(record.lost, json!(null));
+    assert_eq!(
+        record.detail,
+        json!({
+            "clocks": {"ours": T3, "theirs": T2},
+            "claimed_by": {"ours": null, "theirs": "grace"},
+        })
+    );
+
+    // Swapped sides: the claim still wins, the status is theirs' `open`
+    // normalised, and the record names the sides as they came.
+    let (merged, records) = merge_notes(Some(&base), &reclaimed, &released);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("grace")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "claim_over_release");
+    assert_eq!(
+        records[0].detail,
+        json!({
+            "clocks": {"ours": T2, "theirs": T3},
+            "claimed_by": {"ours": "grace", "theirs": null},
+        })
+    );
+}
+
+#[test]
+fn a_claim_with_open_status_becomes_in_progress() {
+    // `update --status open` leaves the claim fields alone: the merged note
+    // has a claim on an `open` issue and is normalised back to `in_progress`.
+    let base = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T1)),
+    ]);
+    let ours = note(&[
+        ("status", text("open")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &base);
+
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T1)));
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn in_progress_without_a_claim_becomes_open() {
+    // `update --status in_progress` sets the status without a claim.
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let ours = note(&[("status", text("in_progress")), ("updated_at", text(T2))]);
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &base);
+
+    assert_eq!(prop(&merged, "status"), Some(&text("open")));
+    assert_eq!(prop(&merged, "claimed_by"), None);
+    assert_eq!(prop(&merged, "claimed_at"), None);
+    assert!(records.is_empty(), "{records:?}");
+
+    // A `closed` issue keeps its claim: every other combination is left.
+    let held = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T1)),
+    ]);
+    let closed = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T2)),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&held), &closed, &held);
+    assert_eq!(prop(&merged, "status"), Some(&text("closed")));
+    assert_eq!(prop(&merged, "closed_at"), Some(&text(T2)));
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T1)));
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn close_versus_claim_is_last_write_on_status() {
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let closed = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T2)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T2)),
+    ]);
+    let claimed = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T3)),
+        ("updated_at", text(T3)),
+    ]);
+
+    // The claim is the later write: its status group stands, and the claim is
+    // kept, so the issue is in progress with no close metadata.
+    let (merged, records) = merge_notes(Some(&base), &closed, &claimed);
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(prop(&merged, "closed_at"), None);
+    assert_eq!(prop(&merged, "close_reason"), None);
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("grace")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T3)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "field");
+    assert_eq!(records[0].field.as_deref(), Some("status"));
+    assert_eq!(records[0].kept, json!("in_progress"));
+    assert_eq!(records[0].lost, json!("closed"));
+
+    // The close is the later write: `closed` stands, and a closed issue keeps
+    // the claim the claim group chose.
+    let later_close = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T3)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T3)),
+    ]);
+    let earlier_claim = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &later_close, &earlier_claim);
+    assert_eq!(prop(&merged, "status"), Some(&text("closed")));
+    assert_eq!(prop(&merged, "closed_at"), Some(&text(T3)));
+    assert_eq!(prop(&merged, "close_reason"), Some(&text("done")));
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("grace")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "field");
+    assert_eq!(records[0].field.as_deref(), Some("status"));
+    assert_eq!(records[0].kept, json!("closed"));
+    assert_eq!(records[0].lost, json!("in_progress"));
 }
 
 // --- edges (design 2.3) ----------------------------------------------------
