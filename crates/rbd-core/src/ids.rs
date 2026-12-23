@@ -83,16 +83,13 @@ pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> 
 }
 
 /// Why `name` is not a valid id for `label` in a store whose prefix is
-/// `prefix` and which holds `count` nodes of that label, or `None` when the
-/// id is valid: [`structural_shape_reason`] first, then for `Issue` and
-/// `Wisp` the part before the hash is the store's prefix and the hash is at
-/// least [`hash_length`] characters (ADR 0005).
-pub fn label_shape_reason(
-    label: &str,
-    name: &str,
-    prefix: &str,
-    count: u64,
-) -> Option<&'static str> {
+/// `prefix`, or `None` when the id is valid: [`structural_shape_reason`]
+/// first, then for `Issue` and `Wisp` the part before the hash must be the
+/// store's prefix. The hash length is only checked against the floor
+/// [`MIN_HASH_LEN`]: ADR 0005 mints an id at the length the store needed when
+/// it was created and never lengthens one, so a shorter pre-existing hash
+/// stays valid forever.
+pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'static str> {
     if let Some(reason) = structural_shape_reason(label, name) {
         return Some(reason);
     }
@@ -101,23 +98,20 @@ pub fn label_shape_reason(
             if id_prefix(name) != prefix {
                 return Some("the prefix is not the store's prefix");
             }
-            if hash_part(name).chars().count() < hash_length(count) {
-                return Some("the hash is shorter than the store's hash length");
+            if hash_part(name).chars().count() < MIN_HASH_LEN {
+                return Some("the hash is too short");
             }
             None
         }
         "Wisp" => {
-            // `structural_shape_reason` already refused a name without exactly
-            // two dashes, so the first one splits the prefix from `w-<hash>`.
-            let Some((wisp_prefix, rest)) = name.split_once('-') else {
+            // `structural_shape_reason` already checked `<prefix>-w-<hash>`
+            // with a hash of at least `MIN_HASH_LEN`; the prefix is what
+            // remains, and the first `-` splits it from `w-<hash>`.
+            let Some((wisp_prefix, _)) = name.split_once('-') else {
                 return Some("the prefix is not the store's prefix");
             };
             if wisp_prefix != prefix {
                 return Some("the prefix is not the store's prefix");
-            }
-            let hash = rest.strip_prefix("w-").unwrap_or(rest);
-            if hash.chars().count() < hash_length(count) {
-                return Some("the hash is shorter than the store's hash length");
             }
             None
         }
@@ -786,18 +780,17 @@ mod tests {
     }
 
     #[test]
-    fn label_shape_checks_the_prefix_and_the_adaptive_hash_length() {
-        assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd", 0), None);
-        assert!(label_shape_reason("Issue", "abc-x", "rbd", 0).is_some());
-        assert!(label_shape_reason("Issue", "rbd-abc", "rbd", 0).is_some());
-        assert_eq!(label_shape_reason("Issue", "rbd-abcde", "rbd", 1_679), None);
-        assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd", 0), None);
-        assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd", 0).is_some());
-        assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd", 0).is_some());
-        assert_eq!(
-            label_shape_reason("Gate", "gate-12345678", "rbd", 9_999),
-            None
-        );
-        assert!(label_shape_reason("Gate", "gate-1234567", "rbd", 0).is_some());
+    fn label_shape_checks_the_prefix_and_the_hash_floor() {
+        // ADR 0005 mints an id at the length the store needed at creation time
+        // and never lengthens it, so a 4-character issue hash stays valid
+        // whatever the issue count, and only a hash under the floor is refused.
+        assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd"), None);
+        assert!(label_shape_reason("Issue", "abc-x", "rbd").is_some());
+        assert!(label_shape_reason("Issue", "rbd-abc", "rbd").is_some());
+        assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd"), None);
+        assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd").is_some());
+        assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd").is_some());
+        assert_eq!(label_shape_reason("Gate", "gate-12345678", "rbd"), None);
+        assert!(label_shape_reason("Gate", "gate-1234567", "rbd").is_some());
     }
 }

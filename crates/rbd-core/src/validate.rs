@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use relate::{Connection, Value};
+use relate::Connection;
 
 use crate::conflicts::ConflictRecord;
 use crate::deps::{find_cycles, find_two_parents, parent_edges, precedence_edge};
@@ -84,7 +84,7 @@ pub fn validate_store(
     fix_cycles(conn, &mut records)?;
     fix_two_parents(conn, &mut records)?;
     normalise_claims(conn, &mut records)?;
-    report_bad_ids(conn, data, prefix, &mut records)?;
+    report_bad_ids(data, prefix, &mut records)?;
     Ok(records.records)
 }
 
@@ -495,28 +495,15 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
 
 /// Rule 6: a note whose name breaks its label's id shape is reported and left
 /// alone: its file is not touched and its node is not deleted. The shape is
-/// per label ([`label_shape_reason`]); an `Issue` or `Wisp` id's hash length
-/// is checked against the label's node count. The name is the file's stem,
+/// per label ([`label_shape_reason`]), which checks the prefix of an `Issue`
+/// or `Wisp` id and its hash floor, never the store's adaptive hash length:
+/// ADR 0005 never lengthens a pre-existing id. The name is the file's stem,
 /// read from the vault's note directories the way a person sees them on disk.
 /// The generated views (`index.md`, `log.md`) are not notes. A file name that
 /// is not valid UTF-8 is reported under its lossy name rather than skipped
 /// silently.
-fn report_bad_ids(
-    conn: &mut Connection,
-    data: &Path,
-    prefix: &str,
-    records: &mut Records,
-) -> Result<()> {
-    let issue_count = node_count(conn, "Issue")?;
-    let wisp_count = node_count(conn, "Wisp")?;
+fn report_bad_ids(data: &Path, prefix: &str, records: &mut Records) -> Result<()> {
     for label in NOTE_LABELS {
-        // `count` is the number of nodes of this label: the hash length an
-        // `Issue` or `Wisp` id must reach. Other labels' shapes do not use it.
-        let count = match label {
-            "Issue" => issue_count,
-            "Wisp" => wisp_count,
-            _ => 0,
-        };
         let directory = data.join(label);
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -546,7 +533,7 @@ fn report_bad_ids(
         files.sort();
         for file_name in files {
             let name = &file_name[..file_name.len() - ".md".len()];
-            let Some(reason) = label_shape_reason(label, name, prefix, count) else {
+            let Some(reason) = label_shape_reason(label, name, prefix) else {
                 continue;
             };
             records.push(NewRecord {
@@ -560,26 +547,6 @@ fn report_bad_ids(
         }
     }
     Ok(())
-}
-
-/// The number of nodes of one label, read from the caller's transaction so it
-/// reflects the fixes the earlier rules applied.
-fn node_count(conn: &mut Connection, label: &str) -> Result<u64> {
-    let rows = run(
-        conn,
-        &format!("MATCH (n:{label}) RETURN count(n)"),
-        BTreeMap::new(),
-    )?;
-    let count = rows
-        .rows
-        .first()
-        .and_then(|row| row.first())
-        .and_then(|value| match value {
-            Value::Int(n) => u64::try_from(*n).ok(),
-            _ => None,
-        })
-        .ok_or_else(|| Error::Unexpected(format!("count(n) of {label} is not an integer")))?;
-    Ok(count)
 }
 
 /// Delete one stored edge, given its relationship label (a constant of this
