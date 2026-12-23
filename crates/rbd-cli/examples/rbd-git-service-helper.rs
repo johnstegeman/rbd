@@ -9,14 +9,16 @@
 //! `remote.origin.receivepack` (push) with the repository path appended as the
 //! last argument, speaking the service protocol on inherited stdin/stdout. This
 //! helper creates `<signal-file>.ready`, waits until `<signal-file>` exists
-//! (polling every 10 ms, bounded), removes `<signal-file>.ready` and then runs
-//! `git <mode> <repo-path...>` with inherited stdio, exiting with its status.
+//! (polling every 10 ms, bounded), **consumes** that signal (removes the file),
+//! removes `<signal-file>.ready` and then runs `git <mode> <repo-path...>` with
+//! inherited stdio, exiting with its status.
 //!
-//! The `.ready` file exists exactly while an invocation is waiting at the gate:
-//! a test waits for it to block a sync, and waits for it to disappear to know a
-//! blocked invocation has passed the gate (so it can take the signal file away
-//! again and gate the next invocation on a new signal). Once the signal file
-//! exists, every later invocation passes straight through.
+//! The signal is a one-shot gate: every gated invocation has to be released by
+//! its own write of `<signal-file>`, so a later invocation can never slip
+//! through on an earlier invocation's signal. The `.ready` file exists exactly
+//! while an invocation is waiting at the gate and holds a token unique to that
+//! invocation, so a test can wait for a *new* gate rather than for the file to
+//! blink out of existence between two invocations.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant};
 /// How long the helper waits for the signal file before giving up. Long enough
 /// for any test step, far shorter than any CI timeout, so a missing signal
 /// fails the test instead of hanging it.
-const WAIT: Duration = Duration::from_secs(120);
+const WAIT: Duration = Duration::from_secs(60);
 
 /// How often the helper looks for the signal file.
 const POLL: Duration = Duration::from_millis(10);
@@ -52,8 +54,12 @@ fn main() -> ExitCode {
     };
     let rest = &args[2..];
 
+    // The ready file carries a token unique to this invocation (pid and
+    // clock), so a test can tell one invocation's gate from the next one's
+    // without having to catch the file while it is absent.
     let ready = ready_path(&signal);
-    if let Err(err) = std::fs::write(&ready, b"") {
+    let token = gate_token();
+    if let Err(err) = std::fs::write(&ready, token) {
         eprintln!(
             "rbd-git-service-helper: cannot create {}: {err}",
             ready.display()
@@ -69,8 +75,10 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_file(&ready);
         return ExitCode::from(1);
     }
-    // The invocation has passed the gate: `.ready` goes away so a test can
-    // tell "waiting" from "went through".
+    // The invocation has passed the gate: the signal is consumed (a one-shot
+    // token, so no later invocation can pass on it) and `.ready` goes away so
+    // the test can tell "waiting" from "went through".
+    let _ = std::fs::remove_file(&signal);
     let _ = std::fs::remove_file(&ready);
 
     let status = Command::new("git").arg(&mode).args(rest).status();
@@ -88,6 +96,16 @@ fn ready_path(signal: &Path) -> PathBuf {
     let mut name = signal.as_os_str().to_os_string();
     name.push(".ready");
     PathBuf::from(name)
+}
+
+/// A token unique to this invocation (the process id and the clock), written
+/// into the ready file so a test can wait for a new gate.
+fn gate_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("{} {nanos}\n", std::process::id())
 }
 
 /// Poll for `signal` until it exists or `limit` elapses.

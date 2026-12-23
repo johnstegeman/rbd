@@ -429,7 +429,7 @@ pub fn service_helper() -> PathBuf {
     ));
     assert!(
         exe.is_file(),
-        "the git service helper example is missing at {}; build the workspace tests with `cargo test --workspace`",
+        "the git service helper example is missing at {}; build the examples with `cargo build -p rbd-cli --examples` or run `cargo test --workspace`",
         exe.display()
     );
     exe
@@ -465,4 +465,35 @@ pub fn service_env(service: &str, signal: &Path) -> Vec<(String, String)> {
         ),
         ("GIT_CONFIG_VALUE_0".to_string(), command),
     ]
+}
+
+/// The vault's `.gitignore` patterns and the predicates `read_tree` uses must
+/// stay in step: a pattern added to `DATA_GITIGNORE` without its name in
+/// `is_ignored_dir` or `is_ignored_file` fails here instead of silently
+/// leaking an ignored file into a tree comparison.
+#[test]
+fn read_tree_ignores_every_vault_gitignore_pattern() {
+    for line in rbd_core::DATA_GITIGNORE.lines() {
+        let pattern = line.trim();
+        if pattern.is_empty() || pattern.starts_with('#') {
+            continue;
+        }
+        let (pattern, dir_only) = match pattern.strip_suffix('/') {
+            Some(dir) => (dir, true),
+            None => (pattern, false),
+        };
+        // `**/index.md` matches by file name at any depth, like `index.md`.
+        let name = pattern.rsplit('/').next().expect("a pattern has a name");
+        if dir_only {
+            assert!(
+                is_ignored_dir(name),
+                "the vault .gitignore directory pattern {pattern:?} is not covered by is_ignored_dir"
+            );
+        } else {
+            assert!(
+                is_ignored_file(name),
+                "the vault .gitignore file pattern {pattern:?} is not covered by is_ignored_file"
+            );
+        }
+    }
 }

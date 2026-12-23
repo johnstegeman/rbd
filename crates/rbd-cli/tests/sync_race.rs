@@ -111,22 +111,22 @@ impl Job {
         Job::spawn(f, cwd, args, env).finish()
     }
 
-    /// Poll until `path` exists, bounded.
-    fn wait_for(&mut self, path: &Path, what: &str) {
+    /// Wait until a gated invocation other than `previous` is waiting at the
+    /// gate, bounded; returns the new gate token.
+    fn wait_for_gate(&mut self, ready: &Path, previous: Option<&str>, what: &str) -> String {
+        let mut token = None;
         self.wait_until(
-            || path.exists(),
+            || match ready_token(ready) {
+                Some(current) if previous != Some(current.as_str()) => {
+                    token = Some(current);
+                    true
+                }
+                _ => false,
+            },
             what,
-            &format!("{} never appeared", path.display()),
+            &format!("no new invocation waited at {}", ready.display()),
         );
-    }
-
-    /// Poll until `path` is gone, bounded.
-    fn wait_gone(&mut self, path: &Path, what: &str) {
-        self.wait_until(
-            || !path.exists(),
-            what,
-            &format!("{} was never cleared", path.display()),
-        );
+        token.expect("the gate token was recorded")
     }
 
     fn wait_until(&mut self, mut done: impl FnMut() -> bool, what: &str, detail: &str) {
@@ -221,8 +221,20 @@ fn ready_of(signal: &Path) -> PathBuf {
     name.push(".ready");
     PathBuf::from(name)
 }
+/// The token the waiting helper wrote into `<signal-file>.ready`, or `None`
+/// while no invocation is waiting at the gate.
+fn ready_token(ready: &Path) -> Option<String> {
+    let token = std::fs::read_to_string(ready).ok()?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
 
-/// Open the helper's gate.
+/// Release one gated invocation. The helper consumes the signal, so each gate
+/// needs its own write.
 fn touch(path: &Path) {
     std::fs::write(path, b"")
         .unwrap_or_else(|err| panic!("cannot touch {}: {err}", path.display()));
@@ -252,13 +264,15 @@ fn a_sync_blocked_in_fetch_holds_no_lock() {
     // Publish the branch.
     run_as(&f, &a, &["sync"], "ada").ok();
 
-    // The second sync's first remote call (ls-remote in phase B) blocks in the
-    // helper until the signal file exists; phase B holds no lock.
+    // The second sync is gated on every upload-pack call: its first remote call
+    // (ls-remote in phase B) blocks in the helper until the signal file exists.
+    // Phase B holds no lock.
     let signal = f.path("upload.signal");
+    let ready = ready_of(&signal);
     let mut sync_env = service_env("uploadpack", &signal);
     sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "1000")]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
-    sync.wait_for(&ready_of(&signal), "the blocked fetch");
+    let ls_remote = sync.wait_for_gate(&ready, None, "the blocked ls-remote");
 
     // A read from another process returns at once: the store is not locked.
     let show = Job::run(
@@ -277,8 +291,11 @@ fn a_sync_blocked_in_fetch_holds_no_lock() {
     );
     update.ok();
 
-    // Let the sync continue: phase C commits the concurrent write before the
-    // merge, and phase D pushes it.
+    // Release the ls-remote gate; the fetch that follows is gated again, and
+    // releasing it lets phase C commit the concurrent write before the merge
+    // and phase D push it.
+    touch(&signal);
+    let _fetch = sync.wait_for_gate(&ready, Some(&ls_remote), "the blocked fetch");
     touch(&signal);
     let run = sync.finish();
     run.ok();
@@ -323,23 +340,33 @@ fn the_push_race_is_resolved_by_one_retry_and_a_second_race_exits_4() {
     .ok();
     run_as(&f, &b, &["sync"], "bob").ok();
 
-    // Race one: A and B both change the store; B publishes first. A's sync
-    // blocks in its phase D push while B pushes again, so A's first push is
-    // rejected and the one retry fetches, merges and pushes.
     run_as(&f, &a, &["update", &id, "--title", "A title"], "ada").ok();
     let b_first = create_issue(&f, &b, "From B", "bob");
     run_as(&f, &b, &["sync"], "bob").ok();
 
+    // Race one: A and B both change the store; B publishes first. A's sync
+    // blocks in its phase D push while B pushes again, so A's first push is
+    // rejected and the one retry fetches, merges and pushes. Each push is
+    // gated: the first push and the retry's push each wait for their own
+    // signal.
     let signal = f.path("push.signal");
+    let ready = ready_of(&signal);
     let mut sync_env = service_env("receivepack", &signal);
     sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "30000")]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
-    sync.wait_for(&ready_of(&signal), "A's blocked push");
+    let first_push = sync.wait_for_gate(&ready, None, "A's blocked push");
 
     // B moves the remote while A's push waits at the gate.
     let b_second = create_issue(&f, &b, "From B again", "bob");
     run_as(&f, &b, &["sync"], "bob").ok();
 
+    touch(&signal);
+    // The rejection sends A around the retry; its push is gated again.
+    let retry_push = sync.wait_for_gate(&ready, Some(&first_push), "A's retry blocked push");
+    assert_ne!(
+        retry_push, first_push,
+        "the retry push is a new gated invocation"
+    );
     touch(&signal);
     let run = sync.finish();
     run.ok();
@@ -373,25 +400,22 @@ fn the_push_race_is_resolved_by_one_retry_and_a_second_race_exits_4() {
 
     // Race two: the remote moves twice — once while A's first push is blocked
     // and once while the retry push is blocked — so the retry is rejected too
-    // and the sync exits 4.
+    // and the sync exits 4. Each push waits for its own release.
     run_as(&f, &a, &["update", &id, "--priority", "1"], "ada").ok();
     let signal = f.path("retry.signal");
     let ready = ready_of(&signal);
     let mut sync_env = service_env("receivepack", &signal);
     sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "30000")]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
-    sync.wait_for(&ready, "A's first blocked push");
+    let first_push = sync.wait_for_gate(&ready, None, "A's first blocked push");
 
     // The remote moves once while the first push waits at the gate.
     create_issue(&f, &b, "B moves it once", "bob");
     run_as(&f, &b, &["sync"], "bob").ok();
 
     touch(&signal);
-    // Once the first gated push has passed the gate, take the signal away so
-    // the retry's push is gated again.
-    sync.wait_gone(&ready, "the first push's gate");
-    std::fs::remove_file(&signal).expect("re-arm the push gate");
-    sync.wait_for(&ready, "A's retry blocked push");
+    // The rejection sends A around the retry; its push is gated again.
+    let _retry_push = sync.wait_for_gate(&ready, Some(&first_push), "A's retry blocked push");
 
     // The remote moves a second time while the retry push waits at the gate.
     create_issue(&f, &b, "B moves it twice", "bob");
