@@ -8,17 +8,17 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, close_issue, close_wisp, create_issue,
-    create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor, forget, git_user_name,
-    init_store, list_comments, list_gates, list_issues, list_memories, list_wisps,
-    now_rfc3339_millis, prime, promote_wisp, ready_issues, recall, release_issue, remember,
-    reopen_issue, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
-    show_wisp, stats, sync_dry_run, sync_store, update_issue, wisp_gc, with_store_read,
-    with_store_write, Comment, Config, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef,
-    Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate,
-    ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
-    SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
-    GATE_TYPES,
+    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
+    create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
+    doctor_conflicts, forget, git_user_name, init_store, list_comments, list_gates, list_issues,
+    list_memories, list_wisps, now_rfc3339_millis, prime, promote_wisp, ready_issues, recall,
+    release_issue, remember, reopen_issue, resolve_actor, resolve_gate, resolve_store,
+    run_merge_driver, show_issue, show_wisp, stats, sync_dry_run, sync_store, update_issue,
+    wisp_gc, with_store_read, with_store_write, Comment, Config, ConflictRecord, Digest,
+    DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
+    GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions,
+    PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput,
+    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -254,6 +254,14 @@ enum Command {
         /// How many days an in-progress claim may stand before it is stale.
         #[arg(long, value_name = "N", default_value_t = DEFAULT_STALE_DAYS)]
         stale_days: i64,
+        /// Truncate conflicts.jsonl (requires --yes).
+        #[arg(long)]
+        clear_conflicts: bool,
+        /// Confirm `--clear-conflicts`.
+        #[arg(long)]
+        yes: bool,
+        #[command(subcommand)]
+        command: Option<DoctorCommand>,
     },
     /// Sync the store with its remote.
     Sync {
@@ -311,6 +319,12 @@ enum CommentCommand {
         /// The issue id.
         issue: String,
     },
+}
+
+#[derive(Subcommand)]
+enum DoctorCommand {
+    /// List the entries of conflicts.jsonl, oldest first.
+    Conflicts,
 }
 
 #[derive(Subcommand)]
@@ -576,7 +590,17 @@ fn run() -> Result<u8, Error> {
         Some(Command::Forget { key }) => cmd_forget(&cli, key),
         Some(Command::Prime { lean, budget }) => cmd_prime(&cli, *lean, *budget),
         Some(Command::Stats) => cmd_stats(&cli),
-        Some(Command::Doctor { fix, stale_days }) => cmd_doctor(&cli, *fix, *stale_days),
+        Some(Command::Doctor {
+            fix,
+            stale_days,
+            clear_conflicts,
+            yes,
+            command,
+        }) => match command {
+            Some(DoctorCommand::Conflicts) => cmd_doctor_conflicts(&cli),
+            None if *clear_conflicts => cmd_doctor_clear_conflicts(&cli, *yes),
+            None => cmd_doctor(&cli, *fix, *stale_days),
+        },
         Some(Command::MergeDriver {
             base,
             ours,
@@ -1061,6 +1085,39 @@ fn cmd_doctor(cli: &Cli, fix: bool, stale_days: i64) -> Result<u8, Error> {
         print_doctor(&report);
     }
     Ok(if report.summary.error == 0 { 0 } else { 6 })
+}
+
+/// `rbd doctor conflicts`: the entries of `conflicts.jsonl`, oldest first.
+/// `--json` data is the record array.
+fn cmd_doctor_conflicts(cli: &Cli) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let records = doctor_conflicts(&where_out.store)?;
+    if cli.json {
+        println!("{}", Envelope::success(&records).to_json());
+    } else {
+        for record in &records {
+            print_conflict(record);
+        }
+    }
+    Ok(0)
+}
+
+/// `rbd doctor --clear-conflicts --yes`: truncate `conflicts.jsonl` and say
+/// how many entries it held. Without `--yes` it is a usage error (exit 2).
+fn cmd_doctor_clear_conflicts(cli: &Cli, yes: bool) -> Result<u8, Error> {
+    if !yes {
+        return Err(Error::Usage(
+            "`doctor --clear-conflicts` needs `--yes` to truncate conflicts.jsonl".to_string(),
+        ));
+    }
+    let where_out = resolved(cli)?;
+    let cleared = clear_conflicts(&where_out.store)?;
+    if cli.json {
+        println!("{}", Envelope::success(&cleared).to_json());
+    } else {
+        println!("cleared {cleared} conflict record(s)");
+    }
+    Ok(0)
 }
 
 /// `rbd wisp create`: one transaction under the exclusive lock; the text form
@@ -1584,6 +1641,27 @@ fn print_doctor(report: &DoctorReport) {
         "summary: {} ok, {} warn, {} error, {} fixed",
         summary.ok, summary.warn, summary.error, summary.fixed
     );
+}
+
+/// The text form of one conflict record: `<at> <kind> <id>`, then the record's
+/// set fields (`field=`, `kept=`, `lost=`, `detail=`).
+fn print_conflict(record: &ConflictRecord) {
+    let mut line = format!("{} {} {}", record.at, record.kind, record.id);
+    if let Some(field) = &record.field {
+        line.push_str(&format!(" field={field}"));
+    }
+    if !record.kept.is_null() {
+        line.push_str(&format!(" kept={}", record.kept));
+    }
+    if !record.lost.is_null() {
+        line.push_str(&format!(" lost={}", record.lost));
+    }
+    let empty_detail =
+        record.detail.is_null() || record.detail.as_object().is_some_and(|map| map.is_empty());
+    if !empty_detail {
+        line.push_str(&format!(" detail={}", record.detail));
+    }
+    println!("{line}");
 }
 
 /// Clap's rendered error without its own `error: ` prefix, which `report`

@@ -15,23 +15,23 @@ use relate::Connection;
 use serde::Serialize;
 
 use crate::config::{Config, CONFIG_FILE};
-use crate::conflicts::read_conflicts;
+use crate::conflicts::{append_conflicts, conflicts_path, read_conflicts, ConflictRecord};
 use crate::deps::{
     dependency_cycle_message, find_cycles, find_two_parents, parent_edges, precedence_edges,
 };
 use crate::driver::read_note;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git::{first_tracked_symlink, git_stdout_allow_failure};
 use crate::ids::label_shape_reason;
 use crate::init::{
-    merge_driver_command, DATA_GITATTRIBUTES, DATA_GITIGNORE, ONTOLOGY_FILE, ONTOLOGY_VERSION,
+    merge_driver_command, register_merge_driver, DATA_GITATTRIBUTES, DATA_GITIGNORE, DATA_ONTOLOGY,
+    ONTOLOGY_FILE, ONTOLOGY_VERSION,
 };
 use crate::issues::{opt_str, run};
 use crate::lock::{self, LockDeadline};
-use crate::store::{open_store, OpenMode};
+use crate::store::{map_relate_error, open_store, open_within, OpenMode, Store};
 use crate::time::parse_rfc3339_millis;
-use crate::validate::{CLAIM_LABELS, DURABLE_LABELS, GENERATED_VIEWS, NOTE_LABELS};
-
+use crate::validate::{validate_store, CLAIM_LABELS, DURABLE_LABELS, GENERATED_VIEWS, NOTE_LABELS};
 /// How many days an `in_progress` claim may stand before `stale_claims` warns.
 pub const DEFAULT_STALE_DAYS: i64 = 14;
 
@@ -148,10 +148,15 @@ impl Default for DoctorOptions {
 ///
 /// `store/config.yaml` gives the prefix and the data branch; the data work
 /// tree is `store/data`. Without `opts.fix` the run takes the shared lock and
-/// opens the store read-only; with it the exclusive lock, which is the seam
-/// the fixes of task 12 run under. `now` is the clock `stale_claims` compares
-/// against, and `_actor` is the actor those fixes record.
-pub fn doctor(store: &Path, opts: &DoctorOptions, _actor: &str, now: &str) -> Result<DoctorReport> {
+/// opens the store read-only, so a missing `.relate/` sidecar is reported, not
+/// rebuilt. With `opts.fix` it takes the exclusive lock and repairs only what
+/// section 7 allows — the ontology when it is missing or older, the git
+/// configuration, a broken `.relate/` sidecar and the validation rules for
+/// `links`, `graph` and `claims` — appending validation's records to
+/// `conflicts.jsonl`. It never commits and never deletes a note file. `now` is
+/// the clock `stale_claims` compares against, and `actor` is the actor those
+/// records carry.
+pub fn doctor(store: &Path, opts: &DoctorOptions, actor: &str, now: &str) -> Result<DoctorReport> {
     let data = store.join("data");
     let config = Config::load(store);
 
@@ -166,76 +171,165 @@ pub fn doctor(store: &Path, opts: &DoctorOptions, _actor: &str, now: &str) -> Re
     } else {
         None
     };
+    if opts.fix && data.is_dir() {
+        // `--fix` writes into the data work tree, so it has the refusal every
+        // other write path has while a sync merge is unfinished.
+        crate::store::refuse_unfinished_merge(&data)?;
+    }
 
     let mut checks: Vec<Check> = vec![
         layout_check(&data, &config),
-        ontology_check(&data),
-        git_config_check(&data),
+        ontology_check(&data, opts.fix),
+        git_config_check(&data, opts.fix),
         merge_state_check(&data),
         symlinks_check(&data),
     ];
 
     // The sidecar check and the read-only open are the same act. A missing
-    // `.relate/` is reported here and never rebuilt without `--fix`.
-    let opened = if !data.join(".relate").is_dir() {
-        checks.push(Check::new(
-            "sidecar",
-            CheckStatus::Error,
-            format!(
-                "the .relate sidecar at {} is missing; run `rbd doctor --fix`",
-                data.display()
-            ),
-        ));
-        None
-    } else {
-        match open_store(&data, OpenMode::ReadOnly) {
-            Ok(store) => {
-                checks.push(Check::new(
-                    "sidecar",
-                    CheckStatus::Ok,
-                    "the .relate sidecar is present and the store opens read-only".to_string(),
-                ));
-                Some(store)
-            }
-            Err(err) => {
-                checks.push(Check::new(
-                    "sidecar",
-                    CheckStatus::Error,
-                    format!(
-                        "the store at {} does not open read-only: {}",
-                        data.display(),
-                        err.message()
-                    ),
-                ));
-                None
-            }
-        }
-    };
+    // `.relate/` is reported here and rebuilt only with `--fix`.
+    let (sidecar, opened) = sidecar_check(&data, opts.fix, &deadline);
+    checks.push(sidecar);
 
     let prefix = config.as_ref().ok().map(|config| config.prefix.as_str());
     checks.push(notes_check(&data, prefix));
 
+    let had_store = opened.is_some();
     let mut connection = match &opened {
         Some(store) => Some(store.connect()?),
         None => None,
     };
-    checks.push(connection_check("links", &mut connection, |conn| {
-        links_check(conn, &data)
-    }));
-    checks.push(connection_check("graph", &mut connection, graph_check));
-    checks.push(connection_check("claims", &mut connection, claims_check));
-    checks.push(connection_check("stale_claims", &mut connection, |conn| {
-        stale_claims_check(conn, opts.stale_days, now)
-    }));
-    checks.push(connection_check("orphans", &mut connection, orphans_check));
-    checks.push(locks_check(&data));
-    checks.push(conflicts_check(store));
-
+    let mut graph = graph_checks(&mut connection, &data, opts.stale_days, now);
     drop(connection);
     if let Some(store) = opened {
         store.close()?;
     }
+
+    // `--fix` runs the section 4 validation once, for the `links`, `graph`
+    // and `claims` fixes, and then runs those checks again.
+    if opts.fix && had_store {
+        if let Some(prefix) = prefix {
+            let validation_due = graph
+                .iter()
+                .any(|check| is_validation_check(&check.check) && check.status != CheckStatus::Ok);
+            if validation_due {
+                graph = validation_fix(
+                    store,
+                    &data,
+                    prefix,
+                    actor,
+                    now,
+                    &deadline,
+                    opts.stale_days,
+                    now,
+                    graph,
+                )?;
+            }
+        }
+    }
+    checks.extend(graph);
+
+    checks.push(locks_check(&data));
+    checks.push(conflicts_check(store));
+
     Ok(build_report(checks))
+}
+
+/// The five graph checks against one connection, in report order.
+fn graph_checks(
+    connection: &mut Option<Connection>,
+    data: &Path,
+    stale_days: i64,
+    now: &str,
+) -> Vec<Check> {
+    vec![
+        connection_check("links", connection, |conn| links_check(conn, data)),
+        connection_check("graph", connection, graph_check),
+        connection_check("claims", connection, claims_check),
+        connection_check("stale_claims", connection, |conn| {
+            stale_claims_check(conn, stale_days, now)
+        }),
+        connection_check("orphans", connection, orphans_check),
+    ]
+}
+
+/// True for the three checks section 7 repairs through the validation rules.
+fn is_validation_check(name: &str) -> bool {
+    matches!(name, "links" | "graph" | "claims")
+}
+
+/// Run the section 4 validation once in a writable open, append its records to
+/// `conflicts.jsonl` like sync does, and re-run the graph checks. A check that
+/// was not `ok` before and is `ok` after is marked `fixed`.
+#[allow(clippy::too_many_arguments)]
+fn validation_fix(
+    store: &Path,
+    data: &Path,
+    prefix: &str,
+    actor: &str,
+    at: &str,
+    deadline: &LockDeadline,
+    stale_days: i64,
+    now: &str,
+    before: Vec<Check>,
+) -> Result<Vec<Check>> {
+    let records = validate_once(data, prefix, actor, at, deadline)?;
+    append_conflicts(store, &records)?;
+
+    let opened = open_store(data, OpenMode::ReadOnly).ok();
+    let mut connection = match &opened {
+        Some(store) => Some(store.connect()?),
+        None => None,
+    };
+    let mut after = graph_checks(&mut connection, data, stale_days, now);
+    drop(connection);
+    if let Some(store) = opened {
+        store.close()?;
+    }
+    for check in &mut after {
+        if !is_validation_check(&check.check) {
+            continue;
+        }
+        let was_ok = before
+            .iter()
+            .any(|previous| previous.check == check.check && previous.status == CheckStatus::Ok);
+        if !was_ok && check.status == CheckStatus::Ok {
+            check.fixed = true;
+        }
+    }
+    Ok(after)
+}
+
+/// One validation pass in a writable open: the transaction, the explicit
+/// checkpoint (so the repaired notes are written in relate's canonical form)
+/// and the close. The records come back with `at`/`actor` set and `sync` empty.
+fn validate_once(
+    data: &Path,
+    prefix: &str,
+    actor: &str,
+    at: &str,
+    deadline: &LockDeadline,
+) -> Result<Vec<ConflictRecord>> {
+    let mut store = open_within(data, OpenMode::Writable, deadline)?;
+    let records = {
+        let mut conn = store.connect()?;
+        conn.begin().map_err(map_relate_error)?;
+        match validate_store(&mut conn, data, prefix, actor, at) {
+            Ok(records) => {
+                if let Err(err) = conn.commit() {
+                    let _ = conn.rollback();
+                    return Err(map_relate_error(err));
+                }
+                records
+            }
+            Err(err) => {
+                let _ = conn.rollback();
+                return Err(err);
+            }
+        }
+    };
+    store.checkpoint_explicit()?;
+    store.close()?;
+    Ok(records)
 }
 
 /// Run one graph check against the open connection, or report that it did not
@@ -323,12 +417,17 @@ fn layout_check(data: &Path, config: &Result<Config>) -> Check {
 }
 
 /// `ontology`: `ontology.yaml` is present and its `# rbd-ontology: <n>` header
-/// is this binary's version.
-fn ontology_check(data: &Path) -> Check {
+/// is this binary's version. `--fix` writes the current file when it is
+/// missing, has no header or is older; a newer file is never written (it
+/// belongs to a newer rbd: "upgrade rbd").
+fn ontology_check(data: &Path, fix: bool) -> Check {
     let path = data.join(ONTOLOGY_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fix {
+                return write_ontology(&path, "was missing");
+            }
             return Check::new(
                 "ontology",
                 CheckStatus::Error,
@@ -356,17 +455,53 @@ fn ontology_check(data: &Path) -> Check {
                 "{ONTOLOGY_FILE} is version {version}, newer than this build's {ONTOLOGY_VERSION}: upgrade rbd"
             ),
         ),
-        Some(version) => Check::new(
+        Some(version) => {
+            if fix {
+                write_ontology(&path, &format!("was version {version}"))
+            } else {
+                Check::new(
+                    "ontology",
+                    CheckStatus::Error,
+                    format!(
+                        "{ONTOLOGY_FILE} is version {version}, older than this build's {ONTOLOGY_VERSION}; run `rbd doctor --fix`"
+                    ),
+                )
+            }
+        }
+        None => {
+            if fix {
+                write_ontology(&path, "had no `# rbd-ontology: <n>` header")
+            } else {
+                Check::new(
+                    "ontology",
+                    CheckStatus::Error,
+                    format!(
+                        "{ONTOLOGY_FILE} has no `# rbd-ontology: <n>` header; run `rbd doctor --fix`"
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Write the canonical ontology file and report the check as fixed.
+fn write_ontology(path: &Path, what: &str) -> Check {
+    match std::fs::write(path, DATA_ONTOLOGY) {
+        Ok(()) => {
+            let mut check = Check::new(
+                "ontology",
+                CheckStatus::Ok,
+                format!(
+                    "{ONTOLOGY_FILE} {what}; written at version {ONTOLOGY_VERSION} by `doctor --fix`"
+                ),
+            );
+            check.fixed = true;
+            check
+        }
+        Err(err) => Check::new(
             "ontology",
             CheckStatus::Error,
-            format!(
-                "{ONTOLOGY_FILE} is version {version}, older than this build's {ONTOLOGY_VERSION}; run `rbd doctor --fix`"
-            ),
-        ),
-        None => Check::new(
-            "ontology",
-            CheckStatus::Error,
-            format!("{ONTOLOGY_FILE} has no `# rbd-ontology: <n>` header; run `rbd doctor --fix`"),
+            format!("cannot write {ONTOLOGY_FILE} at {}: {err}", path.display()),
         ),
     }
 }
@@ -384,7 +519,44 @@ fn parse_ontology_version(text: &str) -> Option<u32> {
 
 /// `git_config`: the merge driver points at this executable, `.gitattributes`
 /// and `.gitignore` are the canonical files and `core.autocrlf` is false.
-fn git_config_check(data: &Path) -> Check {
+/// `--fix` re-asserts all four.
+fn git_config_check(data: &Path, fix: bool) -> Check {
+    let problems = git_config_problems(data);
+    if problems.is_empty() {
+        return Check::new(
+            "git_config",
+            CheckStatus::Ok,
+            "the merge driver, .gitattributes, .gitignore and core.autocrlf are canonical"
+                .to_string(),
+        );
+    }
+    if !fix {
+        return Check::new("git_config", CheckStatus::Error, problems.join("; "));
+    }
+    if let Err(err) = reassert_git_config(data) {
+        return Check::new(
+            "git_config",
+            CheckStatus::Error,
+            format!("cannot re-assert the git configuration: {}", err.message()),
+        );
+    }
+    let remaining = git_config_problems(data);
+    if remaining.is_empty() {
+        let mut check = Check::new(
+            "git_config",
+            CheckStatus::Ok,
+            "the merge driver, .gitattributes, .gitignore and core.autocrlf were re-asserted"
+                .to_string(),
+        );
+        check.fixed = true;
+        check
+    } else {
+        Check::new("git_config", CheckStatus::Error, remaining.join("; "))
+    }
+}
+
+/// Every way the data repository's git configuration departs from the vault's.
+fn git_config_problems(data: &Path) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let want = merge_driver_command();
     match git_stdout_allow_failure(data, &["config", "--get", "merge.rbd.driver"]) {
@@ -399,16 +571,23 @@ fn git_config_check(data: &Path) -> Check {
     }
     compare_vault_file(data, ".gitattributes", DATA_GITATTRIBUTES, &mut problems);
     compare_vault_file(data, ".gitignore", DATA_GITIGNORE, &mut problems);
-    if problems.is_empty() {
-        Check::new(
-            "git_config",
-            CheckStatus::Ok,
-            "the merge driver, .gitattributes, .gitignore and core.autocrlf are canonical"
-                .to_string(),
-        )
-    } else {
-        Check::new("git_config", CheckStatus::Error, problems.join("; "))
-    }
+    problems
+}
+
+/// Re-assert the merge driver, `core.autocrlf=false` and both canonical vault
+/// files in the data repository.
+fn reassert_git_config(data: &Path) -> Result<()> {
+    register_merge_driver(data)?;
+    write_vault_file(data, ".gitattributes", DATA_GITATTRIBUTES)?;
+    write_vault_file(data, ".gitignore", DATA_GITIGNORE)?;
+    Ok(())
+}
+
+/// Write one canonical vault file into the data work tree.
+fn write_vault_file(data: &Path, name: &str, content: &str) -> Result<()> {
+    let path = data.join(name);
+    std::fs::write(&path, content)
+        .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", path.display())))
 }
 
 /// Compare one vault file with its canonical text, recording a problem when it
@@ -422,6 +601,124 @@ fn compare_vault_file(data: &Path, name: &str, want: &str, problems: &mut Vec<St
         }
         Err(err) => problems.push(format!("cannot read {name}: {err}")),
     }
+}
+
+/// The `sidecar` check and, when the store opens, its read-only handle.
+///
+/// Without `fix` a missing or unreadable `.relate/` is reported and never
+/// rebuilt. With `fix` the cache is deleted and rebuilt from the notes by a
+/// writable open (`.relate/` holds no note file).
+fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Option<Store>) {
+    let missing = !data.join(".relate").is_dir();
+    if !fix {
+        if missing {
+            return (
+                Check::new(
+                    "sidecar",
+                    CheckStatus::Error,
+                    format!(
+                        "the .relate sidecar at {} is missing; run `rbd doctor --fix`",
+                        data.display()
+                    ),
+                ),
+                None,
+            );
+        }
+        return open_read_only_check(data);
+    }
+    if !missing {
+        match open_store(data, OpenMode::ReadOnly) {
+            Ok(store) => {
+                return (
+                    Check::new(
+                        "sidecar",
+                        CheckStatus::Ok,
+                        "the .relate sidecar is present and the store opens read-only".to_string(),
+                    ),
+                    Some(store),
+                );
+            }
+            // A store some other process holds open is not a broken sidecar:
+            // never delete `.relate/` under it.
+            Err(Error::Busy(message)) => {
+                return (
+                    Check::new(
+                        "sidecar",
+                        CheckStatus::Error,
+                        format!(
+                            "the store at {} is locked by something outside rbd: {message}",
+                            data.display()
+                        ),
+                    ),
+                    None,
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    if let Err(err) = rebuild_sidecar(data, deadline) {
+        return (
+            Check::new(
+                "sidecar",
+                CheckStatus::Error,
+                format!(
+                    "cannot rebuild the .relate sidecar at {}: {}",
+                    data.display(),
+                    err.message()
+                ),
+            ),
+            None,
+        );
+    }
+    let (mut check, store) = open_read_only_check(data);
+    if store.is_some() && check.status == CheckStatus::Ok {
+        check.message = format!(
+            "the .relate sidecar at {} was rebuilt from the notes by `doctor --fix`",
+            data.display()
+        );
+        check.fixed = true;
+    }
+    (check, store)
+}
+
+/// The `sidecar` check over a read-only open of the store.
+fn open_read_only_check(data: &Path) -> (Check, Option<Store>) {
+    match open_store(data, OpenMode::ReadOnly) {
+        Ok(store) => (
+            Check::new(
+                "sidecar",
+                CheckStatus::Ok,
+                "the .relate sidecar is present and the store opens read-only".to_string(),
+            ),
+            Some(store),
+        ),
+        Err(err) => (
+            Check::new(
+                "sidecar",
+                CheckStatus::Error,
+                format!(
+                    "the store at {} does not open read-only: {}",
+                    data.display(),
+                    err.message()
+                ),
+            ),
+            None,
+        ),
+    }
+}
+
+/// Delete the relate cache (`.relate/`) and rebuild it from the notes by a
+/// writable open; no note file is touched.
+fn rebuild_sidecar(data: &Path, deadline: &LockDeadline) -> Result<()> {
+    let sidecar = data.join(".relate");
+    if sidecar.is_dir() {
+        std::fs::remove_dir_all(&sidecar).map_err(|err| {
+            Error::Unexpected(format!("cannot remove {}: {err}", sidecar.display()))
+        })?;
+    }
+    let store = open_within(data, OpenMode::Writable, deadline)?;
+    store.close()?;
+    Ok(())
 }
 
 /// `merge_state`: no sync merge is unfinished.
@@ -834,6 +1131,27 @@ fn conflicts_check(store: &Path) -> Check {
             format!("cannot read conflicts.jsonl: {}", err.message()),
         ),
     }
+}
+
+/// Every record in the store's `conflicts.jsonl`, oldest first.
+pub fn doctor_conflicts(store: &Path) -> Result<Vec<ConflictRecord>> {
+    read_conflicts(store)
+}
+
+/// Truncate the store's `conflicts.jsonl`, returning how many entries it held.
+/// The file is left in place, empty.
+pub fn clear_conflicts(store: &Path) -> Result<usize> {
+    let data = store.join("data");
+    let _guard = if data.is_dir() {
+        Some(lock::lock_exclusive(&data)?)
+    } else {
+        None
+    };
+    let count = read_conflicts(store)?.len();
+    let path = conflicts_path(store);
+    std::fs::write(&path, "")
+        .map_err(|err| Error::Unexpected(format!("cannot truncate {}: {err}", path.display())))?;
+    Ok(count)
 }
 
 /// The nodes of one label that have no outgoing edge of `edge` to any node.

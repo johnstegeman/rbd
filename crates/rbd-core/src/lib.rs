@@ -41,7 +41,8 @@ pub use deps::{
     find_two_parents, parent_edges, precedence_edge, precedence_edges, DepEdge, DEP_TYPES,
 };
 pub use doctor::{
-    doctor, Check, CheckStatus, DoctorOptions, DoctorReport, DoctorSummary, DEFAULT_STALE_DAYS,
+    clear_conflicts, doctor, doctor_conflicts, Check, CheckStatus, DoctorOptions, DoctorReport,
+    DoctorSummary, DEFAULT_STALE_DAYS,
 };
 pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};

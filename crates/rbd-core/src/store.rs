@@ -184,7 +184,7 @@ pub fn with_store_write<T>(
 /// (design section 10): a checkpoint would write notes into a half-merged
 /// tree. One cheap check, no vault walk; reads are not guarded. The message
 /// is the documented one (exit 6).
-fn refuse_unfinished_merge(data: &Path) -> Result<()> {
+pub(crate) fn refuse_unfinished_merge(data: &Path) -> Result<()> {
     if data.join(".git").join("MERGE_HEAD").exists() {
         return Err(Error::Validation(UNFINISHED_MERGE_MESSAGE.to_string()));
     }
