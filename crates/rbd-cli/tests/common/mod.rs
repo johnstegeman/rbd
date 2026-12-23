@@ -12,11 +12,12 @@
 
 #![allow(dead_code)] // shared by several test binaries, each using a subset
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rbd_core::{canonicalize, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
+use rbd_core::{canonicalize, quote_shell_word, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
@@ -346,4 +347,122 @@ pub fn seed_scale_graph(conn: &mut relate::Connection, now: &str) -> Result<(), 
         )?;
     }
     Ok(())
+}
+
+/// A free-standing bare repository at `rel`, usable as the `origin` remote of
+/// a sync (local bare remotes in temp directories only; no network).
+pub fn bare_remote(f: &Fixture, rel: &str) -> Result<PathBuf, String> {
+    let dir = f.path(rel);
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    f.git(&dir, &["init", "-q", "--bare"])?;
+    Ok(dir)
+}
+
+/// Every non-ignored file under the data work tree `data` — notes,
+/// `.gitignore`, `.gitattributes`, `ontology.yaml` — as vault-relative path
+/// (forward slashes) to bytes, for byte-identity assertions. The repository
+/// (`.git/`), `init`'s hooks directory (`.rbd-no-hooks`), relate's local cache
+/// (`.relate/`, `.relate.lock`, `.relate.writer`) and the paths the vault's
+/// `.gitignore` ignores (`Wisp/`, `index.md`, `log.md`, `**/index.md`) are
+/// skipped.
+pub fn read_tree(data: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut tree = BTreeMap::new();
+    walk_tree(data, "", &mut tree);
+    tree
+}
+
+fn walk_tree(root: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let entries = std::fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| panic!("cannot list {}: {err}", dir.display()));
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            if is_ignored_dir(&name) {
+                continue;
+            }
+            walk_tree(root, &child, out);
+        } else if path.is_file() {
+            if is_ignored_file(&name) {
+                continue;
+            }
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+            out.insert(child, bytes);
+        }
+    }
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    matches!(name, ".git" | ".relate" | ".rbd-no-hooks" | "Wisp")
+}
+
+fn is_ignored_file(name: &str) -> bool {
+    matches!(
+        name,
+        ".relate.lock" | ".relate.writer" | "index.md" | "log.md"
+    )
+}
+
+/// The `rbd-git-service-helper` example binary, in the `examples/` directory
+/// beside the built `rbd` binary, whatever directory cargo placed the test
+/// binary in.
+pub fn service_helper() -> PathBuf {
+    let mut exe = PathBuf::from(env!("CARGO_BIN_EXE_rbd"));
+    exe.pop(); // the profile directory
+    exe.push("examples");
+    exe.push(format!(
+        "rbd-git-service-helper{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(
+        exe.is_file(),
+        "the git service helper example is missing at {}; build the workspace tests with `cargo test --workspace`",
+        exe.display()
+    );
+    exe
+}
+
+/// The `GIT_CONFIG_*` environment pairs that point `remote.origin.<service>`
+/// (`uploadpack` for fetch and ls-remote, `receivepack` for push) at the git
+/// service helper, gated on `signal`. `git_remote_command` leaves
+/// `GIT_CONFIG*` alone, so the env reaches the rbd child's git calls.
+pub fn service_env(service: &str, signal: &Path) -> Vec<(String, String)> {
+    let mode = match service {
+        "uploadpack" => "upload-pack",
+        "receivepack" => "receive-pack",
+        other => panic!("unknown git service {other:?}"),
+    };
+    let helper = service_helper();
+    let helper = helper
+        .to_str()
+        .unwrap_or_else(|| panic!("the helper path is not UTF-8: {}", helper.display()));
+    let signal = signal
+        .to_str()
+        .unwrap_or_else(|| panic!("the signal path is not UTF-8: {}", signal.display()));
+    let command = format!(
+        "{} {} {mode}",
+        quote_shell_word(helper),
+        quote_shell_word(signal)
+    );
+    vec![
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_KEY_0".to_string(),
+            format!("remote.origin.{service}"),
+        ),
+        ("GIT_CONFIG_VALUE_0".to_string(), command),
+    ]
 }
