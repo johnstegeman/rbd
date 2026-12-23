@@ -103,27 +103,30 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn push(
-        &mut self,
-        kind: &str,
-        id: String,
-        field: Option<&str>,
-        kept: serde_json::Value,
-        lost: serde_json::Value,
-        detail: serde_json::Value,
-    ) {
+    fn push(&mut self, record: NewRecord<'_>) {
         self.records.push(ConflictRecord {
             at: self.at.to_string(),
             sync: String::new(),
             actor: self.actor.to_string(),
-            kind: kind.to_string(),
-            id,
-            field: field.map(str::to_string),
-            kept,
-            lost,
-            detail,
+            kind: record.kind.to_string(),
+            id: record.id,
+            field: record.field.map(str::to_string),
+            kept: record.kept,
+            lost: record.lost,
+            detail: record.detail,
         });
     }
+}
+
+/// The fields of one record a rule is about to append, named at the call site
+/// so a call cannot silently swap `kept` for `lost`.
+struct NewRecord<'a> {
+    kind: &'a str,
+    id: String,
+    field: Option<&'a str>,
+    kept: serde_json::Value,
+    lost: serde_json::Value,
+    detail: serde_json::Value,
 }
 
 /// The note file a node of `label` and `name` would have in the vault.
@@ -145,17 +148,17 @@ fn remove_stubs(conn: &mut Connection, data: &Path, records: &mut Records) -> Re
                 &format!("MATCH (n:{label} {{name: $name}}) DETACH DELETE n"),
                 params(&[("name", text(&name))]),
             )?;
-            records.push(
-                "stub_removed",
-                name.clone(),
-                None,
-                serde_json::json!(null),
-                serde_json::json!(null),
-                serde_json::json!({
+            records.push(NewRecord {
+                kind: "stub_removed",
+                id: name.clone(),
+                field: None,
+                kept: serde_json::json!(null),
+                lost: serde_json::json!(null),
+                detail: serde_json::json!({
                     "label": label,
                     "note": format!("{label}/{name}.md"),
                 }),
-            );
+            });
         }
     }
     Ok(())
@@ -207,17 +210,19 @@ fn remove_wisp_edges(conn: &mut Connection, records: &mut Records) -> Result<()>
             // The type is a graph value, so it is never interpolated into
             // Cypher unless it is a plain relationship identifier.
             if !is_relationship_type(&type_) {
-                continue;
+                return Err(Error::Validation(format!(
+                    "cannot remove the {type_:?} edge from {label}/{from} to Wisp/{to}: not a relationship type"
+                )));
             }
             delete_edge(conn, &type_, label, &from, "Wisp", &to)?;
-            records.push(
-                "wisp_edge_removed",
-                from.clone(),
-                None,
-                serde_json::json!(null),
-                serde_json::json!(format!("{type_}->Wisp/{to}")),
-                serde_json::json!({ "from": from, "type": type_, "to": to }),
-            );
+            records.push(NewRecord {
+                kind: "wisp_edge_removed",
+                id: from.clone(),
+                field: None,
+                kept: serde_json::json!(null),
+                lost: serde_json::json!(format!("{type_}->Wisp/{to}")),
+                detail: serde_json::json!({ "from": from, "type": type_, "to": to }),
+            });
         }
     }
     Ok(())
@@ -231,6 +236,9 @@ struct StoredEdge {
     type_: &'static str,
     from: String,
     to: String,
+    /// The target node's label directory; scheduling edges are between Issues
+    /// today, and the record keeps the label the edge actually points at.
+    to_label: &'static str,
     /// The edge's `created_at`, or the empty string when it has none (the
     /// oldest, as in the merge rules).
     created_at: String,
@@ -245,7 +253,7 @@ impl StoredEdge {
 
     /// The edge as the record's `lost` value: `<TYPE>-><Label>/<name>`.
     fn edge_ref(&self) -> String {
-        format!("{}->Issue/{}", self.label, self.to)
+        format!("{}->{}/{}", self.label, self.to_label, self.to)
     }
 
     /// Rule 3's protection: a `PARENT_OF` edge from a dotted child's dotted
@@ -299,7 +307,7 @@ fn fix_cycles(conn: &mut Connection, records: &mut Records) -> Result<()> {
             picked.label,
             "Issue",
             &picked.from,
-            "Issue",
+            picked.to_label,
             &picked.to,
         )?;
         edges.retain(|edge| {
@@ -310,20 +318,20 @@ fn fix_cycles(conn: &mut Connection, records: &mut Records) -> Result<()> {
         } else {
             serde_json::json!(picked.created_at)
         };
-        records.push(
-            "cycle_fixed",
-            picked.from.clone(),
-            None,
-            serde_json::json!(null),
-            serde_json::json!(picked.edge_ref()),
-            serde_json::json!({
+        records.push(NewRecord {
+            kind: "cycle_fixed",
+            id: picked.from.clone(),
+            field: None,
+            kept: serde_json::json!(null),
+            lost: serde_json::json!(picked.edge_ref()),
+            detail: serde_json::json!({
                 "cycle": cycle,
                 "from": picked.from,
                 "to": picked.to,
                 "type": picked.label,
                 "created_at": created_at,
             }),
-        );
+        });
     }
     Ok(())
 }
@@ -350,6 +358,7 @@ fn read_scheduling_edges(conn: &mut Connection) -> Result<Vec<StoredEdge>> {
                 type_,
                 from,
                 to,
+                to_label: "Issue",
                 created_at: row.get(2).and_then(opt_str).unwrap_or_default(),
             });
         }
@@ -398,14 +407,14 @@ fn fix_two_parents(conn: &mut Connection, records: &mut Records) -> Result<()> {
                 continue;
             }
             delete_edge(conn, "PARENT_OF", "Issue", parent, "Issue", &child)?;
-            records.push(
-                "two_parents_fixed",
-                child.clone(),
-                None,
-                serde_json::json!(keep),
-                serde_json::json!(parent),
-                serde_json::json!({ "parents": parents.clone() }),
-            );
+            records.push(NewRecord {
+                kind: "two_parents_fixed",
+                id: child.clone(),
+                field: None,
+                kept: serde_json::json!(keep),
+                lost: serde_json::json!(parent),
+                detail: serde_json::json!({ "parents": parents.clone() }),
+            });
         }
     }
     Ok(())
@@ -468,14 +477,14 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
                 &format!("MATCH (n:{label} {{name: $id}}) SET n.status = $status"),
                 params(&[("id", text(&id)), ("status", text(fixed))]),
             )?;
-            records.push(
-                "claim_normalised",
+            records.push(NewRecord {
+                kind: "claim_normalised",
                 id,
-                Some("status"),
-                serde_json::json!(fixed),
-                serde_json::json!(status),
-                serde_json::json!({ "claimed_by": claimed_by, "claimed_at": claimed_at }),
-            );
+                field: Some("status"),
+                kept: serde_json::json!(fixed),
+                lost: serde_json::json!(status),
+                detail: serde_json::json!({ "claimed_by": claimed_by, "claimed_at": claimed_at }),
+            });
         }
     }
     Ok(())
@@ -484,7 +493,9 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
 /// Rule 6: a note whose name breaks the id rule is reported and left alone:
 /// its file is not touched and its node is not deleted. The name is the file's
 /// stem, read from the vault's note directories the way a person sees them on
-/// disk. The generated views (`index.md`, `log.md`) are not notes.
+/// disk. The generated views (`index.md`, `log.md`) are not notes. A file name
+/// that is not valid UTF-8 is reported under its lossy name rather than
+/// skipped silently.
 fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
     for label in NOTE_LABELS {
         let directory = data.join(label);
@@ -503,15 +514,14 @@ fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
             let entry = entry.map_err(|err| {
                 Error::Unexpected(format!("cannot read {}: {err}", directory.display()))
             })?;
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            if GENERATED_VIEWS.contains(&file_name) || !directory.join(file_name).is_file() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if GENERATED_VIEWS.contains(&file_name.as_str())
+                || !directory.join(&file_name).is_file()
+            {
                 continue;
             }
             if file_name.ends_with(".md") {
-                files.push(file_name.to_string());
+                files.push(file_name);
             }
         }
         files.sort();
@@ -520,14 +530,14 @@ fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
             let Some(reason) = id_shape_reason(name) else {
                 continue;
             };
-            records.push(
-                "bad_id",
-                format!("{label}/{file_name}"),
-                None,
-                serde_json::json!(null),
-                serde_json::json!(null),
-                serde_json::json!({ "label": label, "reason": reason }),
-            );
+            records.push(NewRecord {
+                kind: "bad_id",
+                id: format!("{label}/{file_name}"),
+                field: None,
+                kept: serde_json::json!(null),
+                lost: serde_json::json!(null),
+                detail: serde_json::json!({ "label": label, "reason": reason }),
+            });
         }
     }
     Ok(())

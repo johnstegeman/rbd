@@ -59,6 +59,10 @@ const IMMUTABLE_EDGE_PROPS: [&str; 2] = ["created_at", "created_by"];
 /// its pair; they are never merged as scalars.
 const IDENTITY_PROPS: [&str; 2] = ["created_at", "created_by"];
 
+/// The `id_collision` record kind (design 2.4 and section 6), shared with the
+/// driver so the literal lives in one place.
+pub const ID_COLLISION_KIND: &str = "id_collision";
+
 /// The `status` property, which decides an Issue's status group and is what
 /// 2.2's normalisation reads.
 const STATUS: &str = "status";
@@ -84,6 +88,20 @@ pub fn canonical_text(prop: Option<&Prop>) -> Option<String> {
         Prop::Int(i) => i.to_string(),
         Prop::List(items) => items.join(", "),
     })
+}
+
+/// The total order rule 2's equal-clock tie-break compares: a property's shape
+/// rank first, then its canonical text, so two shapes with the same text
+/// (`Text("1")` and `Int(1)`) still have a fixed order and swapped sides reach
+/// the same result. An absent value is the smallest of all.
+fn prop_order(prop: Option<&Prop>) -> (u8, String) {
+    let rank = match prop {
+        None => 0,
+        Some(Prop::Text(_)) => 1,
+        Some(Prop::Int(_)) => 2,
+        Some(Prop::List(_)) => 3,
+    };
+    (rank, canonical_text(prop).unwrap_or_default())
 }
 
 /// Merge three snapshots of one note: `base` is `%O` (absent for an add/add,
@@ -136,7 +154,7 @@ pub fn merge_notes(base: Option<&Note>, ours: &Note, theirs: &Note) -> (Note, Ve
     if identity.is_some() {
         records.push(record(
             &merged,
-            "id_collision",
+            ID_COLLISION_KIND,
             None,
             None,
             None,
@@ -160,10 +178,11 @@ pub fn id_collision_detail(ours_text: &str, theirs_text: &str) -> serde_json::Va
 /// smallest) — or `None` when both sides carry the same identity: the same
 /// note created twice, which merges by the normal rules.
 fn colliding_identity<'a>(ours: &'a Note, theirs: &'a Note) -> Option<&'a Note> {
+    let [created_at_prop, created_by_prop] = IDENTITY_PROPS;
     let created_at =
-        |note: &Note| canonical_text(note.props.get(IDENTITY_PROPS[0])).unwrap_or_default();
+        |note: &Note| canonical_text(note.props.get(created_at_prop)).unwrap_or_default();
     let created_by =
-        |note: &Note| canonical_text(note.props.get(IDENTITY_PROPS[1])).unwrap_or_default();
+        |note: &Note| canonical_text(note.props.get(created_by_prop)).unwrap_or_default();
     let (ours_at, theirs_at) = (created_at(ours), created_at(theirs));
     let (ours_by, theirs_by) = (created_by(ours), created_by(theirs));
     if ours_at == theirs_at && ours_by == theirs_by {
@@ -195,9 +214,10 @@ enum Resolved {
 }
 
 /// Rule 2's side choice: the side with the later `updated_at` wins; equal
-/// clocks fall back to the larger canonical text, where an absent value (null)
-/// is the smallest of all. The outcome does not depend on which side is called
-/// ours, so two clones merging the same pair reach the same note.
+/// clocks fall back to the larger value in the total order ([`prop_order`]),
+/// where an absent value (null) is the smallest of all. The outcome does not
+/// depend on which side is called ours, so two clones merging the same pair
+/// reach the same note.
 fn ours_wins(
     ours: Option<&Prop>,
     theirs: Option<&Prop>,
@@ -207,7 +227,23 @@ fn ours_wins(
     if clock_ours != clock_theirs {
         return clock_ours > clock_theirs;
     }
-    canonical_text(ours) >= canonical_text(theirs)
+    prop_order(ours) >= prop_order(theirs)
+}
+
+/// Rule 2 applied to a whole group (design 2.1 rule 3): the later note clock
+/// decides, and on equal clocks the larger group order, comparing each
+/// property in the group's order (the deciding key first). Side-independent.
+fn group_ours_wins(
+    ours: &[Option<Prop>],
+    theirs: &[Option<Prop>],
+    clock_ours: &str,
+    clock_theirs: &str,
+) -> bool {
+    if clock_ours != clock_theirs {
+        clock_ours > clock_theirs
+    } else {
+        group_order(ours) >= group_order(theirs)
+    }
 }
 
 /// The scalar rule (design 2.1 rules 1 and 2) for one property: `a == b` is
@@ -247,8 +283,9 @@ fn merge_scalar(
 /// The two groups (design 2.1 rule 3 and 2.2) are decided once each, as units,
 /// before every other property goes through the scalar rule; design 2.2's
 /// normalisation runs on the groups' result. On an id collision (2.4) the
-/// `created_at` and `created_by` are not scalars of their own: the identity
-/// side's pair is the result and never a conflict record.
+/// side's pair is the result and never a conflict record. In an ordinary
+/// three-way merge (2.1 rule 6) the base value of either immutable identity
+/// property stands whenever the base has it, and no record is written.
 fn merge_props(
     base: Option<&Note>,
     ours: &Note,
@@ -288,19 +325,34 @@ fn merge_props(
             continue;
         }
 
+        let o = base.and_then(|base| base.props.get(key));
+        let a = ours.props.get(key);
+
         if IDENTITY_PROPS.contains(&key) {
             if let Some(identity) = identity {
                 // 2.4: an id collision keeps the identity side's `created_at`
                 // and `created_by`; they are not scalars and never a record.
-                if let Some(value) = identity.props.get(key) {
+                // When that side has no value for one of them, the other
+                // side's value stands rather than dropping the key.
+                if let Some(value) = identity
+                    .props
+                    .get(key)
+                    .or_else(|| ours.props.get(key))
+                    .or_else(|| theirs.props.get(key))
+                {
                     merged.insert(key.to_string(), value.clone());
                 }
                 continue;
             }
+            if let Some(base_value) = o {
+                // 2.1 rule 6: `created_at` and `created_by` are immutable, so
+                // with a base value present the base stands whatever the
+                // sides did. With no base value the scalar rule below settles
+                // it, keeping a property one side added.
+                merged.insert(key.to_string(), base_value.clone());
+                continue;
+            }
         }
-
-        let o = base.and_then(|base| base.props.get(key));
-        let a = ours.props.get(key);
         let b = theirs.props.get(key);
 
         if key == UPDATED_AT {
@@ -369,13 +421,13 @@ fn group_values(note: &Note, group: &[&str]) -> Vec<Option<Prop>> {
         .collect()
 }
 
-/// A group's value as rule 2's tie-break compares it: the canonical text of
-/// each property in the group's order (the deciding key first), an absent
-/// property smaller than any value.
-fn group_order(values: &[Option<Prop>]) -> Vec<Option<String>> {
+/// A group's value as rule 2's tie-break compares it: each property in the
+/// group's order (the deciding key first) in the same total order as a scalar
+/// ([`prop_order`]).
+fn group_order(values: &[Option<Prop>]) -> Vec<(u8, String)> {
     values
         .iter()
-        .map(|prop| canonical_text(prop.as_ref()))
+        .map(|prop| prop_order(prop.as_ref()))
         .collect()
 }
 
@@ -426,12 +478,11 @@ fn merge_status_group(
         }
     }
 
-    let ours_wins = if clock_ours != clock_theirs {
-        clock_ours > clock_theirs
+    let (kept, lost) = if group_ours_wins(&a, &b, clock_ours, clock_theirs) {
+        (a, b)
     } else {
-        group_order(&a) >= group_order(&b)
+        (b, a)
     };
-    let (kept, lost) = if ours_wins { (a, b) } else { (b, a) };
 
     if canonical_text(kept[0].as_ref()) != canonical_text(lost[0].as_ref()) {
         records.push(record(
@@ -537,13 +588,7 @@ fn merge_claim_group(
         return kept;
     }
 
-    if clock_ours != clock_theirs {
-        if clock_ours > clock_theirs {
-            a
-        } else {
-            t
-        }
-    } else if group_order(&a) >= group_order(&t) {
+    if group_ours_wins(&a, &t, clock_ours, clock_theirs) {
         a
     } else {
         t
@@ -569,10 +614,13 @@ fn claim_order(claim: &[Option<Prop>]) -> (Option<String>, Option<String>) {
 /// chosen: a claim on an `open` issue becomes `in_progress`, and `in_progress`
 /// with no claim becomes `open`. Every other combination is left (`closed` and
 /// `deferred` keep a claim, as the commands allow); close versus claim was
-/// settled by the status group's last write. A merge fix is not a conflict
-/// record: no command produces the state being fixed.
+/// settled by the status group's last write. A claim is a present `claimed_at`,
+/// the same key [`is_new_claim`] uses, so the two agree; a stray `claimed_by`
+/// without `claimed_at` is not a claim and does not normalise the status. A
+/// merge fix is not a conflict record: no command produces the state being
+/// fixed.
 fn normalise_claim(merged: &mut BTreeMap<String, Prop>) {
-    let claimed = merged.contains_key(CLAIM_GROUP[0]);
+    let claimed = merged.contains_key(CLAIM_GROUP[1]);
     let fixed = match (canonical_text(merged.get(STATUS)).as_deref(), claimed) {
         (Some("open"), true) => "in_progress",
         (Some("in_progress"), false) => "open",

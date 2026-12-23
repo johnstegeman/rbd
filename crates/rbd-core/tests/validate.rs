@@ -233,7 +233,7 @@ fn a_node_without_a_note_file_is_deleted_with_its_edges() {
         "the durable issue survives"
     );
     assert!(
-        !data.join("Issue/rbd-stub.md").exists(),
+        !data.join("Issue").join("rbd-stub.md").exists(),
         "validation must not leave a note for a deleted stub"
     );
     let note = std::fs::read_to_string(data.join("Issue/rbd-a.md")).expect("rbd-a's note");
@@ -521,7 +521,7 @@ fn a_claim_with_open_status_becomes_in_progress_and_back() {
     assert_eq!(
         query_strings(
             &data,
-            "MATCH (n:Issue) RETURN n.name, n.status, n.claimed_by, n.claimed_at",
+            "MATCH (n:Issue) RETURN n.name, n.status, n.claimed_by, n.claimed_at ORDER BY n.name",
             &[],
         ),
         vec![

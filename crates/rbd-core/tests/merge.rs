@@ -1060,6 +1060,218 @@ fn labels_merge_as_a_set() {
     assert!(records.is_empty(), "{records:?}");
 }
 
+// --- tie-break total order, immutable identity and claim normalisation ------
+
+#[test]
+fn equal_clocks_tie_break_is_total_across_prop_shapes() {
+    // `Text("1")` and `Int(1)` share a canonical text; the shape rank makes
+    // the order total so swapped sides still settle on the same value.
+    let base = note(&[("priority", Prop::Int(0)), ("updated_at", text(T1))]);
+    let ours = note(&[("priority", Prop::Int(1)), ("updated_at", text(T2))]);
+    let theirs = note(&[("priority", text("1")), ("updated_at", text(T2))]);
+
+    for (a, b) in [(&ours, &theirs), (&theirs, &ours)] {
+        let (merged, records) = merge_notes(Some(&base), a, b);
+        assert_eq!(prop(&merged, "priority"), Some(&Prop::Int(1)));
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].kept, json!(1));
+        assert_eq!(records[0].lost, json!("1"));
+    }
+}
+
+#[test]
+fn created_at_and_created_by_are_immutable_with_a_base() {
+    let base = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("updated_at", text(T1)),
+    ]);
+    // One side rewrote both, the other did not: the base stands, no record.
+    let ours = note(&[
+        ("created_at", text(T2)),
+        ("created_by", text("bob")),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &ours, &base);
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert!(records.is_empty(), "{records:?}");
+
+    // Both sides rewrote them with different values: still the base, no
+    // conflict record.
+    let theirs = note(&[
+        ("created_at", text(T3)),
+        ("created_by", text("grace")),
+        ("updated_at", text(T3)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert!(records.is_empty(), "{records:?}");
+
+    // With no base value the scalar rule settles it, so a property one side
+    // added is kept.
+    let no_identity = note(&[("title", text("t")), ("updated_at", text(T1))]);
+    let added = note(&[
+        ("created_at", text(T2)),
+        ("title", text("t")),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&no_identity), &added, &no_identity);
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T2)));
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn an_id_collision_falls_back_to_the_other_sides_identity_property() {
+    // Ours has `created_at`; theirs (the identity side, earlier because its
+    // `created_at` is absent) does not. The merged note keeps ours' value for
+    // the key the identity side lacks instead of dropping it.
+    let ours = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("ours")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_by", text("grace")),
+        ("title", text("theirs")),
+        ("updated_at", text(T1)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(prop(&merged, "created_by"), Some(&text("grace")));
+    assert_eq!(
+        prop(&merged, "created_at"),
+        Some(&text(T1)),
+        "the key the identity side lacks comes from the other side"
+    );
+    assert!(
+        records.iter().any(|record| record.kind == "id_collision"),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn an_absent_created_at_counts_as_the_earliest() {
+    // Ours was created at T1; theirs has no created_at. An absent value is the
+    // earliest, so theirs keeps the identity (its `created_by` "ada" wins).
+    let ours = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("grace")),
+        ("title", text("ours")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_by", text("ada")),
+        ("title", text("theirs")),
+        ("updated_at", text(T1)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert!(
+        records.iter().any(|record| record.kind == "id_collision"),
+        "{records:?}"
+    );
+
+    // The sides swapped settle on the same identity.
+    let (swapped, _) = merge_notes(None, &theirs, &ours);
+    assert_eq!(prop(&swapped, "created_by"), Some(&text("ada")));
+}
+
+#[test]
+fn a_claim_is_identified_by_claimed_at_in_the_normalisation() {
+    // A hand-written note with `claimed_at` only: the claim is present (the
+    // same key `is_new_claim` uses), so an `open` issue becomes `in_progress`.
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let claimed_at_only = note(&[
+        ("status", text("open")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &claimed_at_only, &base);
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    assert_eq!(prop(&merged, "claimed_by"), None);
+    assert!(records.is_empty(), "{records:?}");
+
+    // A stray `claimed_by` with no `claimed_at` is not a claim: the status is
+    // left as it is.
+    let claimed_by_only = note(&[
+        ("status", text("open")),
+        ("claimed_by", text("ada")),
+        ("updated_at", text(T2)),
+    ]);
+    let (merged, records) = merge_notes(Some(&base), &claimed_by_only, &base);
+    assert_eq!(prop(&merged, "status"), Some(&text("open")));
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn a_status_group_changed_on_both_sides_with_the_same_deciding_key_takes_the_later_clock() {
+    // Both sides closed the issue, so the deciding key agrees and only the
+    // companions differ: the later side's group stands whole and there is no
+    // conflict to record.
+    let base = note(&[("status", text("open")), ("updated_at", text(T1))]);
+    let ours = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T2)),
+        ("close_reason", text("done")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("status", text("closed")),
+        ("closed_at", text(T3)),
+        ("close_reason", text("later")),
+        ("updated_at", text(T3)),
+    ]);
+
+    for (a, b) in [(&ours, &theirs), (&theirs, &ours)] {
+        let (merged, records) = merge_notes(Some(&base), a, b);
+        assert_eq!(prop(&merged, "status"), Some(&text("closed")));
+        assert_eq!(prop(&merged, "closed_at"), Some(&text(T3)));
+        assert_eq!(prop(&merged, "close_reason"), Some(&text("later")));
+        assert!(records.is_empty(), "{records:?}");
+    }
+}
+
+#[test]
+fn a_claim_group_changed_on_both_sides_without_a_new_claim_follows_the_note_clock() {
+    // Both sides changed the claim's details but neither made a new claim
+    // (`claimed_at` is still the base's): rule 2's side order chooses, with no
+    // record, since the two sides agree there is no new claim to report.
+    let base = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T1)),
+    ]);
+    let ours = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("grace")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("status", text("in_progress")),
+        ("claimed_by", text("bob")),
+        ("claimed_at", text(T1)),
+        ("updated_at", text(T3)),
+    ]);
+
+    for (a, b) in [(&ours, &theirs), (&theirs, &ours)] {
+        let (merged, records) = merge_notes(Some(&base), a, b);
+        assert_eq!(prop(&merged, "claimed_by"), Some(&text("bob")));
+        assert_eq!(prop(&merged, "claimed_at"), Some(&text(T1)));
+        assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+        assert!(records.is_empty(), "{records:?}");
+    }
+}
+
 // --- canonical_text --------------------------------------------------------
 
 #[test]

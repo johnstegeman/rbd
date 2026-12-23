@@ -403,3 +403,89 @@ fn a_zero_byte_base_file_is_an_add_add_too() {
         "the detail holds both original notes in full"
     );
 }
+
+/// Insert a relationship block into a note's frontmatter, just before the
+/// closing fence, so relate reads it as outgoing edges.
+fn with_frontmatter_block(bytes: &[u8], block: &str) -> Vec<u8> {
+    let text = String::from_utf8(bytes.to_vec()).expect("the note is UTF-8");
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in text.split_inclusive('\n') {
+        if !inserted && !out.is_empty() && line.trim_end() == "---" {
+            out.push_str(block);
+            if !block.ends_with('\n') {
+                out.push('\n');
+            }
+            inserted = true;
+        }
+        out.push_str(line);
+    }
+    assert!(inserted, "the note has a closing frontmatter fence");
+    out.into_bytes()
+}
+
+/// Replace one frontmatter line of a note with `replacement`.
+fn with_frontmatter_line(bytes: &[u8], key: &str, replacement: &str) -> Vec<u8> {
+    let text = String::from_utf8(bytes.to_vec()).expect("the note is UTF-8");
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        if !replaced && line.starts_with(&format!("{key}:")) {
+            out.push_str(replacement);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    assert!(replaced, "the note has a `{key}` line");
+    out.into_bytes()
+}
+
+#[test]
+fn a_note_with_two_same_type_edges_to_one_target_with_different_properties_exits_6() {
+    let store = Store::new("duplicate-edges");
+    let (base, ours, theirs, rel) = driver_files(&store.files, "T1", "T2");
+    let before = std::fs::read(&ours).expect("read our snapshot");
+    let theirs_bytes = std::fs::read(&theirs).expect("read their snapshot");
+    let duplicate = with_frontmatter_block(
+        &theirs_bytes,
+        "BLOCKS:\n  - created_at: 2026-12-23T09:00:00.000Z\n    created_by: ada\n    metadata: one\n    target: \"[[Issue/rbd-other]]\"\n  - created_at: 2026-12-23T09:00:00.000Z\n    created_by: ada\n    metadata: two\n    target: \"[[Issue/rbd-other]]\"\n",
+    );
+    std::fs::write(&theirs, &duplicate).expect("write the duplicate-edge note");
+
+    let out = store.merge_driver(&[&base, &ours, &theirs, &rel], &[("RBD_ACTOR", "bob")]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(6), "stderr: {stderr}");
+    assert!(
+        stderr.contains(REL),
+        "the failure names the note {REL}: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&ours).expect("read our snapshot"),
+        before,
+        "%A is byte-identical to before the failed merge"
+    );
+}
+
+#[test]
+fn a_note_with_an_unsupported_property_shape_exits_6_and_leaves_ours_untouched() {
+    let store = Store::new("unsupported-prop");
+    let (base, ours, theirs, rel) = driver_files(&store.files, "T1", "T2");
+    let before = std::fs::read(&ours).expect("read our snapshot");
+    let float_priority = with_frontmatter_line(&before, "priority", "priority: 1.5");
+    std::fs::write(&ours, &float_priority).expect("write the float-priority note");
+
+    let out = store.merge_driver(&[&base, &ours, &theirs, &rel], &[("RBD_ACTOR", "bob")]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(6), "stderr: {stderr}");
+    assert!(
+        stderr.contains(REL),
+        "the failure names the note {REL}: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&ours).expect("read our snapshot"),
+        float_priority,
+        "%A is byte-identical to before the failed merge"
+    );
+}

@@ -55,7 +55,7 @@ pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
     DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
 };
-pub use merge::{canonical_text, id_collision_detail, merge_notes, Note, Prop};
+pub use merge::{canonical_text, merge_notes, Note, Prop};
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,

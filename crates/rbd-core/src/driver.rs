@@ -15,7 +15,7 @@ use relate::{Value, ValueMap};
 use crate::conflicts::append_conflict;
 use crate::error::{Error, Result};
 use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
-use crate::merge::{id_collision_detail, merge_notes, Note, Prop};
+use crate::merge::{id_collision_detail, merge_notes, Note, Prop, ID_COLLISION_KIND};
 use crate::store::{open_store, OpenMode};
 use crate::time::now_rfc3339_millis;
 
@@ -225,6 +225,12 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
             LABELS.join(", ")
         )));
     }
+    if note.name.is_empty() || note.name.contains('/') {
+        return Err(Error::Validation(format!(
+            "cannot render {shown}: the note id {:?} must be a non-empty file name without `/`",
+            note.name
+        )));
+    }
 
     let vault = TempVault::new("render")?;
     let mut store = open_store(&vault.path, OpenMode::Writable)
@@ -348,7 +354,10 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
 
     // An `id_collision` record carries both original notes in full (design
     // 2.4 and section 6): their text is read before `%A` is overwritten.
-    let originals = if records.iter().any(|record| record.kind == "id_collision") {
+    let originals = if records
+        .iter()
+        .any(|record| record.kind == ID_COLLISION_KIND)
+    {
         Some((snapshot_text(ours, path)?, snapshot_text(theirs, path)?))
     } else {
         None
@@ -364,7 +373,7 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
         filled.actor = actor.clone();
         filled.sync = String::new();
         if let Some((ours_text, theirs_text)) = &originals {
-            if filled.kind == "id_collision" {
+            if filled.kind == ID_COLLISION_KIND {
                 filled.detail = id_collision_detail(ours_text, theirs_text);
             }
         }
