@@ -29,6 +29,8 @@ use rbd_core::{
     canonicalize, quote_shell_word, render_note, Config, Note, Prop, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
 
+use relate::Value;
+
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 /// The actor of clone A.
@@ -937,6 +939,92 @@ pub fn service_env(service: &str, signal: &Path) -> Vec<(String, String)> {
         ),
         ("GIT_CONFIG_VALUE_0".to_string(), command),
     ]
+}
+
+/// A text parameter value for a raw relate query.
+pub fn text_param(value: &str) -> Value {
+    Value::String(value.into())
+}
+
+/// The parameter map for a raw relate query.
+pub fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
+/// Insert one fixed-name `Issue` node with fixed timestamps, straight into the
+/// graph (issue ids carry a random nonce, so a seeded golden store's ids are
+/// fixed by inserting them rather than by `create_issue`).
+#[allow(clippy::too_many_arguments)]
+pub fn insert_issue(
+    conn: &mut relate::Connection,
+    name: &str,
+    title: &str,
+    type_: &str,
+    priority: i64,
+    status: &str,
+    created_at: &str,
+    created_by: &str,
+) -> Result<(), rbd_core::Error> {
+    let mut bound = params(&[
+        ("name", text_param(name)),
+        ("title", text_param(title)),
+        ("type", text_param(type_)),
+        ("priority", Value::Int(priority)),
+        ("status", text_param(status)),
+        ("created_at", text_param(created_at)),
+        ("updated_at", text_param(created_at)),
+        ("created_by", text_param(created_by)),
+    ]);
+    let mut props = String::from(
+        "name: $name, title: $title, type: $type, priority: $priority, \
+         status: $status, created_at: $created_at, updated_at: $updated_at, \
+         created_by: $created_by",
+    );
+    if status == "closed" {
+        bound.insert("closed_at".to_string(), text_param(created_at));
+        bound.insert("close_reason".to_string(), text_param("done"));
+        props.push_str(", closed_at: $closed_at, close_reason: $close_reason");
+    }
+    conn.query_with_params(&format!("CREATE (:Issue {{{props}}})"), bound)
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+    Ok(())
+}
+
+/// The golden file's path under `tests/golden/`.
+pub fn golden_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/golden")
+        .join(name)
+}
+
+/// Compare `actual` against the golden file `name`, or write it when
+/// `bless_env` is set in the environment (`RBD_BLESS_PRIME`,
+/// `RBD_BLESS_EXPORT`). `test` names the CLI test binary for the regeneration
+/// hint.
+pub fn compare_golden(bless_env: &str, test: &str, name: &str, actual: &str) {
+    let path = golden_path(name);
+    let regenerate = format!("{bless_env}=1 cargo test -p rbd-cli --test {test}");
+    if std::env::var_os(bless_env).is_some() {
+        std::fs::create_dir_all(path.parent().expect("golden dir")).expect("create golden dir");
+        std::fs::write(&path, actual).expect("write golden file");
+        eprintln!("blessed {}", path.display());
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "read {}: {err} (regenerate with {regenerate})",
+            path.display()
+        )
+    });
+    assert_eq!(
+        actual,
+        expected,
+        "{} differs from the golden file (regenerate with {regenerate})",
+        path.display()
+    );
 }
 
 /// The vault's `.gitignore` patterns and the predicates `read_tree` uses must

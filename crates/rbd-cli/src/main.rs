@@ -609,10 +609,19 @@ fn run() -> Result<u8, Error> {
             yes,
             command,
         }) => {
-            if *clear_conflicts && command.is_some() {
+            // `--clear-conflicts` truncates `conflicts.jsonl` on its own: it
+            // repairs nothing, so `--fix`, and it lists nothing, so a
+            // subcommand, cannot be combined with it.
+            if *clear_conflicts && (*fix || command.is_some()) {
                 return Err(Error::Usage(
-                    "`doctor conflicts` cannot be combined with `--clear-conflicts`".to_string(),
+                    "`doctor --clear-conflicts` cannot be combined with `--fix` or a subcommand"
+                        .to_string(),
                 ));
+            }
+            if *stale_days < 0 {
+                return Err(Error::Usage(format!(
+                    "--stale-days must not be negative (got {stale_days})"
+                )));
             }
             match command {
                 Some(DoctorCommand::Conflicts) => cmd_doctor_conflicts(&cli),
@@ -1005,9 +1014,7 @@ fn cmd_remember(cli: &Cli, text: &str, key: Option<&str>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let text = read_text(text)?;
     let now = now_rfc3339_millis();
-    let outcome = with_store_write(&where_out.data, |conn| {
-        remember(conn, &where_out.data, &text, key, &now)
-    })?;
+    let outcome = with_store_write(&where_out.data, |conn| remember(conn, &text, key, &now))?;
     if cli.json {
         println!("{}", Envelope::success(&outcome).to_json());
     } else {
@@ -1045,7 +1052,7 @@ fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<u8, Error> {
 /// `rbd forget`: one transaction under the exclusive lock.
 fn cmd_forget(cli: &Cli, key: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    with_store_write(&where_out.data, |conn| forget(conn, &where_out.data, key))?;
+    with_store_write(&where_out.data, |conn| forget(conn, key))?;
     if cli.json {
         println!("{}", Envelope::success(&()).to_json());
     } else {
@@ -1259,7 +1266,7 @@ fn cmd_wisp_promote(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let outcome: PromoteOutcome = with_store_write(&where_out.data, |conn| {
-        promote_wisp(conn, &where_out.data, id, &where_out.prefix, &now)
+        promote_wisp(conn, id, &where_out.prefix, &now)
     })?;
     if cli.json {
         println!("{}", Envelope::success(&outcome).to_json());
@@ -1278,9 +1285,7 @@ fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<u8, Error> {
         ));
     }
     let where_out = resolved(cli)?;
-    with_store_write(&where_out.data, |conn| {
-        delete_wisp(conn, &where_out.data, id)
-    })?;
+    with_store_write(&where_out.data, |conn| delete_wisp(conn, id))?;
     if cli.json {
         println!("{}", Envelope::success(&()).to_json());
     } else {
@@ -1295,17 +1300,15 @@ fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Resul
     let age = parse_age(age_text)?;
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let mut outcome: GcOutcome = if force {
+    let outcome: GcOutcome = if force {
         with_store_write(&where_out.data, |conn| {
-            wisp_gc(conn, &where_out.data, age, abandoned, true, &now)
+            wisp_gc(conn, age, age_text, abandoned, true, &now)
         })?
     } else {
         with_store_read(&where_out.data, |conn| {
-            wisp_gc(conn, &where_out.data, age, abandoned, false, &now)
+            wisp_gc(conn, age, age_text, abandoned, false, &now)
         })?
     };
-    // The JSON echoes the `--age` argument exactly.
-    outcome.age = age_text.to_string();
     if cli.json {
         println!("{}", Envelope::success(&outcome).to_json());
     } else {

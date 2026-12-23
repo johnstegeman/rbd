@@ -10,8 +10,6 @@
 //! `Wisp/<id>.md` note with the node, so no filesystem call is needed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use relate::{Connection, Value};
@@ -22,9 +20,10 @@ use crate::ids::{
     generate_id, generate_wisp_id, random_nonce, structural_shape_reason, MIN_HASH_LEN,
 };
 use crate::issues::{
-    check_priority, check_type, list_of_strings, normalise_labels, opt_i64, opt_str, params, run,
-    text, validate_title, Digest, NewIssue, DEFAULT_PRIORITY, DEFAULT_TYPE,
+    check_priority, check_type, create_note, list_of_strings, normalise_labels, opt_i64, opt_str,
+    params, run, text, validate_title, Digest, NewIssue, NewNote, DEFAULT_PRIORITY, DEFAULT_TYPE,
 };
+use crate::time::parse_rfc3339_millis;
 
 /// A wisp in full, as `wisp show` returns it: every Issue property except the
 /// digest-only `parent` and `blocked_by` fields, and no `edges` object.
@@ -107,50 +106,20 @@ pub fn create_wisp(
         &|candidate| Ok(existing.contains(candidate)),
     )?;
 
-    let mut props: Vec<&str> = vec![
-        "name: $name",
-        "title: $title",
-        "status: 'open'",
-        "priority: $priority",
-        "type: $type",
-        "created_at: $created_at",
-        "updated_at: $updated_at",
-        "created_by: $created_by",
-    ];
-    let mut bound: BTreeMap<String, Value> = BTreeMap::new();
-    bound.insert("name".to_string(), text(&id));
-    bound.insert("title".to_string(), text(&new.title));
-    bound.insert("priority".to_string(), Value::Int(priority));
-    bound.insert("type".to_string(), text(&type_));
-    bound.insert("created_at".to_string(), text(now));
-    bound.insert("updated_at".to_string(), text(now));
-    bound.insert("created_by".to_string(), text(actor));
-    for (key, value) in [
-        ("description", new.description.as_ref()),
-        ("design", new.design.as_ref()),
-        ("acceptance", new.acceptance.as_ref()),
-        ("notes", new.notes.as_ref()),
-    ] {
-        if let Some(value) = value {
-            props.push(match key {
-                "description" => "description: $description",
-                "design" => "design: $design",
-                "acceptance" => "acceptance: $acceptance",
-                _ => "notes: $notes",
-            });
-            bound.insert(key.to_string(), text(value));
-        }
-    }
-    if !labels.is_empty() {
-        props.push("labels: $labels");
-        bound.insert(
-            "labels".to_string(),
-            Value::List(Arc::new(crate::issues::texts(&labels))),
-        );
-    }
-
-    let cypher = format!("CREATE (w:Wisp {{{}}})", props.join(", "));
-    run(conn, &cypher, bound)?;
+    create_note(
+        conn,
+        &NewNote {
+            label: "Wisp",
+            id: &id,
+            new,
+            type_: &type_,
+            priority,
+            labels: &labels,
+            actor,
+            now,
+            write_external_ref: false,
+        },
+    )?;
 
     Ok(Digest {
         id,
@@ -262,7 +231,6 @@ pub fn close_wisp(
 /// the checkpoint). A closed wisp promotes as a closed issue.
 pub fn promote_wisp(
     conn: &mut Connection,
-    _data: &Path,
     input: &str,
     prefix: &str,
     now: &str,
@@ -321,8 +289,9 @@ pub fn promote_wisp(
     })
 }
 
-/// Delete a wisp and its note; a missing wisp is exit 3.
-pub fn delete_wisp(conn: &mut Connection, _data: &Path, input: &str) -> Result<()> {
+/// Delete a wisp and its note; a missing wisp is exit 3. Relate's checkpoint
+/// removes the `Wisp/<id>.md` note along with the node.
+pub fn delete_wisp(conn: &mut Connection, input: &str) -> Result<()> {
     let id = resolve_wisp_id(conn, input)?;
     run(
         conn,
@@ -335,11 +304,12 @@ pub fn delete_wisp(conn: &mut Connection, _data: &Path, input: &str) -> Result<(
 /// Garbage-collect old wisps. Candidates are closed wisps whose `closed_at`
 /// is older than `age`, plus (with `abandoned`) open wisps whose `updated_at`
 /// is older than `age`. `in_progress` and `deferred` wisps are never
-/// candidates. Nothing is deleted unless `force` is set.
+/// candidates. Nothing is deleted unless `force` is set. `age_text` is the
+/// caller's `--age` label, echoed back as [`GcOutcome.age`] exactly as given.
 pub fn wisp_gc(
     conn: &mut Connection,
-    _data: &Path,
     age: Duration,
+    age_text: &str,
     abandoned: bool,
     force: bool,
     now: &str,
@@ -388,7 +358,7 @@ pub fn wisp_gc(
     }
     Ok(GcOutcome {
         dry_run: !force,
-        age: format_age(age),
+        age: age_text.to_string(),
         candidates,
         deleted,
     })
@@ -547,75 +517,6 @@ fn wisp_from_row(id: &str, row: &[Value]) -> Wisp {
     }
 }
 
-/// Format an age duration as `<n>d`, `<n>h`, `<n>m` or `<n>s`, using the
-/// largest unit that divides it exactly.
-fn format_age(age: Duration) -> String {
-    let millis = age.as_millis();
-    for (unit, per) in [("d", 86_400_000u128), ("h", 3_600_000), ("m", 60_000)] {
-        if millis.is_multiple_of(per) {
-            return format!("{}{unit}", millis / per);
-        }
-    }
-    format!("{}s", millis / 1000)
-}
-
-/// Parse a fixed-width RFC 3339 UTC millisecond timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
-/// into milliseconds since the Unix epoch.
-fn parse_rfc3339_millis(text: &str) -> Option<u128> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 24
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'.'
-        || bytes[23] != b'Z'
-    {
-        return None;
-    }
-    let number = |start: usize, end: usize| -> Option<u32> { text.get(start..end)?.parse().ok() };
-    let year = i64::from(number(0, 4)?);
-    let month = number(5, 7)?;
-    let day = number(8, 10)?;
-    let hour = number(11, 13)?;
-    let minute = number(14, 16)?;
-    let second = number(17, 19)?;
-    let milli = number(20, 23)?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-        || milli > 999
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    if days < 0 {
-        return None;
-    }
-    Some(
-        days as u128 * 86_400_000
-            + u128::from(hour) * 3_600_000
-            + u128::from(minute) * 60_000
-            + u128::from(second) * 1_000
-            + u128::from(milli),
-    )
-}
-
-/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`, the inverse of [`crate::time`]'s `civil_from_days`).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = (year - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,28 +567,5 @@ mod tests {
         // No match is exit 3.
         let err = resolve_wisp_id_in(&store, "w-qqqq").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
-    }
-
-    #[test]
-    fn timestamps_round_trip_at_millisecond_precision() {
-        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(
-            parse_rfc3339_millis("2025-11-06T12:32:01.001Z"),
-            Some(1_762_432_321_001)
-        );
-        assert_eq!(
-            parse_rfc3339_millis("2024-02-29T00:00:00.000Z"),
-            Some(1_709_164_800_000)
-        );
-        assert_eq!(parse_rfc3339_millis("not a timestamp"), None);
-        assert_eq!(parse_rfc3339_millis("2024-13-01T00:00:00.000Z"), None);
-    }
-
-    #[test]
-    fn an_age_formats_in_the_largest_exact_unit() {
-        assert_eq!(format_age(Duration::from_secs(86_400)), "1d");
-        assert_eq!(format_age(Duration::from_secs(3600)), "1h");
-        assert_eq!(format_age(Duration::from_secs(1800)), "30m");
-        assert_eq!(format_age(Duration::from_secs(2 * 86_400)), "2d");
     }
 }

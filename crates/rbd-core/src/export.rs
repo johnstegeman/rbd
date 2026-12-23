@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use relate::Connection;
 use serde::Serialize;
 
+use crate::comments::all_comments;
 use crate::error::{Error, Result};
+use crate::gates::all_gates;
 use crate::issues::{list_of_strings, opt_i64, opt_str, run, DEFAULT_PRIORITY, DEFAULT_TYPE};
 
 /// The bd `type` of a dependency edge, or `None` for an edge that is not a
@@ -129,29 +131,20 @@ struct MemoryLine {
 /// `include_wisps` is set; they carry the issue shape with `dependencies: []`.
 pub fn export_lines(conn: &mut Connection, include_wisps: bool) -> Result<Vec<String>> {
     // Comments: the lines themselves and the per-issue comment counts.
-    let comment_rows = run(
-        conn,
-        "MATCH (c:Comment) OPTIONAL MATCH (c)-[:ON]->(i:Issue) \
-         RETURN c.name, i.name, c.author, c.created_at, c.description",
-        BTreeMap::new(),
-    )?;
     let mut comments: Vec<CommentLine> = Vec::new();
     let mut comment_counts: BTreeMap<String, i64> = BTreeMap::new();
-    for row in &comment_rows.rows {
-        let issue = row.get(1).and_then(opt_str);
+    for comment in all_comments(conn)? {
+        let issue = non_empty(comment.issue);
         if let Some(issue_id) = &issue {
             *comment_counts.entry(issue_id.clone()).or_default() += 1;
         }
-        let Some(id) = row.first().and_then(opt_str) else {
-            continue;
-        };
         comments.push(CommentLine {
             kind: "comment",
-            id,
+            id: comment.id,
             issue,
-            author: row.get(2).and_then(opt_str).unwrap_or_default(),
-            created_at: row.get(3).and_then(opt_str).unwrap_or_default(),
-            text: row.get(4).and_then(opt_str).unwrap_or_default(),
+            author: comment.author,
+            created_at: comment.created_at,
+            text: comment.text,
         });
     }
     comments.sort_by(|a, b| a.id.cmp(&b.id));
@@ -208,28 +201,18 @@ pub fn export_lines(conn: &mut Connection, include_wisps: bool) -> Result<Vec<St
     issues.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Gate lines, ordered by id.
-    let gate_rows = run(
-        conn,
-        "MATCH (g:Gate) OPTIONAL MATCH (g)-[:GATES]->(i:Issue) \
-         RETURN g.name, i.name, g.type, g.state, g.reason, g.checked_at, g.created_at, \
-         g.created_by",
-        BTreeMap::new(),
-    )?;
-    let mut gates: Vec<GateLine> = gate_rows
-        .rows
-        .iter()
-        .filter_map(|row| {
-            Some(GateLine {
-                kind: "gate",
-                id: row.first().and_then(opt_str)?,
-                issue: row.get(1).and_then(opt_str),
-                type_: row.get(2).and_then(opt_str).unwrap_or_default(),
-                state: row.get(3).and_then(opt_str).unwrap_or_default(),
-                reason: row.get(4).and_then(opt_str),
-                checked_at: row.get(5).and_then(opt_str),
-                created_at: row.get(6).and_then(opt_str),
-                created_by: row.get(7).and_then(opt_str),
-            })
+    let mut gates: Vec<GateLine> = all_gates(conn)?
+        .into_iter()
+        .map(|gate| GateLine {
+            kind: "gate",
+            id: gate.id,
+            issue: non_empty(gate.issue),
+            type_: gate.type_,
+            state: gate.state,
+            reason: gate.reason,
+            checked_at: gate.checked_at,
+            created_at: gate.created_at,
+            created_by: gate.created_by,
         })
         .collect();
     gates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -328,6 +311,16 @@ fn issue_lines(conn: &mut Connection, label: &str, kind: &'static str) -> Result
             })
         })
         .collect())
+}
+
+/// The issue id a comment or gate carries, with an empty one — an orphan
+/// comment or gate, whose `OPTIONAL MATCH` found no issue — as `None`.
+fn non_empty(id: String) -> Option<String> {
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
 }
 
 /// One line: the object as compact JSON, never containing a raw newline.

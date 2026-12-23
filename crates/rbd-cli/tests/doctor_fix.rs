@@ -528,3 +528,75 @@ fn conflicts_and_clear_conflicts_together_is_a_usage_error() {
         "a refused clear must leave the records alone"
     );
 }
+
+#[test]
+fn fix_and_clear_conflicts_together_is_a_usage_error() {
+    let (f, cwd) = store("doctor-fix-clear-combo");
+    let path = store_dir(&f).join("conflicts.jsonl");
+    let record = conflict_line(
+        AT,
+        "stub_removed",
+        "rbd-aaaa",
+        None,
+        serde_json::json!(null),
+        serde_json::json!(null),
+        serde_json::json!({"label": "Issue", "note": "Issue/rbd-aaaa.md"}),
+    );
+    std::fs::write(&path, format!("{record}\n")).expect("seed conflicts.jsonl");
+
+    // `--clear-conflicts` repairs nothing, so `--fix` cannot come with it: the
+    // combination is refused instead of silently ignoring `--fix`.
+    let run = run_as(
+        &f,
+        &cwd,
+        &["doctor", "--fix", "--clear-conflicts", "--yes"],
+        "ada",
+    );
+    run.failed(2);
+    assert!(
+        run.error_message().contains("cannot be combined"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read conflicts.jsonl"),
+        format!("{record}\n"),
+        "a refused clear must leave the records alone"
+    );
+}
+
+#[test]
+fn clear_conflicts_refuses_while_a_sync_merge_is_unfinished() {
+    let (f, cwd) = store("doctor-clear-merge-head");
+    let path = store_dir(&f).join("conflicts.jsonl");
+    let record = conflict_line(
+        AT,
+        "stub_removed",
+        "rbd-aaaa",
+        None,
+        serde_json::json!(null),
+        serde_json::json!(null),
+        serde_json::json!({"label": "Issue", "note": "Issue/rbd-aaaa.md"}),
+    );
+    std::fs::write(&path, format!("{record}\n")).expect("seed conflicts.jsonl");
+    std::fs::write(
+        data_dir(&f).join(".git").join("MERGE_HEAD"),
+        format!("{}\n", "0".repeat(40)),
+    )
+    .expect("write MERGE_HEAD");
+
+    // Truncating conflicts.jsonl is a write, so it refuses with exit 6 while a
+    // sync merge is unfinished, like every other write.
+    let run = run_as(&f, &cwd, &["doctor", "--clear-conflicts", "--yes"], "ada");
+    run.failed(6);
+    assert!(
+        run.error_message().contains("sync merge is unfinished"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read conflicts.jsonl"),
+        format!("{record}\n"),
+        "a refused clear must leave the records alone"
+    );
+}

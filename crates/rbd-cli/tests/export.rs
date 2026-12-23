@@ -11,12 +11,12 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 mod common;
 
-use common::{run_as, Fixture};
+use common::{compare_golden, run_as, Fixture};
 use relate::Value;
 
 /// The fixed clock of every seeded row: `export` prints timestamps as stored,
@@ -104,7 +104,6 @@ fn link(
 /// timestamps, actors, edge properties — is fixed.
 fn seed_golden_store(f: &Fixture) {
     let data = f.path("ws/.rbd/data");
-    let data_for_seed = data.clone();
     rbd_core::with_store_write(&data, |conn| {
         insert_node(
             conn,
@@ -178,13 +177,7 @@ fn seed_golden_store(f: &Fixture) {
             ],
         )?;
         link(conn, "cmt-bbbbbbbb", "ON", "rbd-aaaa")?;
-        rbd_core::remember(
-            conn,
-            &data_for_seed,
-            "The store lives in .rbd.",
-            Some("alpha-fact"),
-            AT,
-        )?;
+        rbd_core::remember(conn, "The store lives in .rbd.", Some("alpha-fact"), AT)?;
         insert_node(
             conn,
             "Wisp",
@@ -204,36 +197,6 @@ fn seed_golden_store(f: &Fixture) {
     .expect("seed the golden store");
 }
 
-/// The golden file's path under `tests/golden/`.
-fn golden_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/golden")
-        .join(name)
-}
-
-/// Compare `actual` against the golden file, or write it when
-/// `RBD_BLESS_EXPORT` is set.
-fn compare_golden(name: &str, actual: &str) {
-    let path = golden_path(name);
-    if std::env::var_os("RBD_BLESS_EXPORT").is_some() {
-        std::fs::create_dir_all(path.parent().expect("golden dir")).expect("create golden dir");
-        std::fs::write(&path, actual).expect("write golden file");
-        eprintln!("blessed {}", path.display());
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!(
-            "read {}: {err} (regenerate with RBD_BLESS_EXPORT=1 cargo test -p rbd-cli --test export)",
-            path.display()
-        )
-    });
-    assert_eq!(
-        actual, expected,
-        "{} differs from the golden file (regenerate with RBD_BLESS_EXPORT=1 cargo test -p rbd-cli --test export)",
-        path.display()
-    );
-}
-
 fn line_kind(line: &str) -> String {
     let value: serde_json::Value =
         serde_json::from_str(line).unwrap_or_else(|err| panic!("line is not JSON ({err}): {line}"));
@@ -247,7 +210,7 @@ fn export_golden_matches_the_fixed_store() {
 
     let run = run_as(&f, &cwd, &["export", "--include-wisps"], "ada");
     run.ok();
-    compare_golden("export.jsonl", &run.stdout);
+    compare_golden("RBD_BLESS_EXPORT", "export", "export.jsonl", &run.stdout);
 
     // Every kind appears once, in the documented order: issue lines (the
     // primary issue and the issue its dependencies point at), then gate,

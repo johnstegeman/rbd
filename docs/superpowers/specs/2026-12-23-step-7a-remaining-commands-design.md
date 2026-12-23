@@ -74,8 +74,9 @@ that makes it; write a new ADR if a decision in an accepted ADR changes.
 - `export` reads one consistent snapshot in a single read transaction.
 - Per-label id shapes (remaining-commands.md section 1): Wisp `<prefix>-w-<hash>` with the ADR 0005
   hash-length rule counted over `Wisp` nodes, Gate `gate-<8>`, Comment `cmt-<8>` (8 lowercase
-  base-36 characters, the last 8 of the SHA-256 digest of `(issue id, actor, created_at, nonce)`,
-  retried with a new nonce inside the transaction on collision), Memory slug key.
+  base-36 characters, the last 8 of the SHA-256 digest of `(issue id, actor, created_at, nonce,
+  attempt)`, retried with a new nonce and the next attempt inside the transaction on collision),
+  Memory slug key.
 - Free-text arguments accept `-` for stdin (UTF-8, trailing newline kept as given).
 
 ## Build order (the slices)
@@ -176,7 +177,8 @@ below; the one the owner ruled on is in the last section.
   first truncated to 58 characters with the same rule and the suffix appended, so a final key is
   always at most 60 characters.
 - **`prime` details (builder's call, except the `kind` which the document answers).** The workspace
-  line's `kind` is the exact string `where` reports (`primary` or `linked worktree`). `--budget` is
+  line's `kind` is the exact string `where` reports (`primary`, `linked_worktree`,
+  `bare_repository`, `jj_workspace` or `outside_repo`: `where`'s snake_case strings). `--budget` is
   measured over the whole emitted text, including the `(N more: rbd <command>)` markers; `--lean`
   ignores `--budget` and caps at 700 characters. A "digest" in `prime` is the `list` digest line
   `<id> P<n> <type> <title>`.

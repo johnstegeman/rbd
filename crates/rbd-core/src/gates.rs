@@ -166,6 +166,30 @@ pub fn list_gates(conn: &mut Connection, issue: Option<&str>, all: bool) -> Resu
     Ok(gates)
 }
 
+/// Every gate in the store with the issue it holds (an orphan gate, one with
+/// no `GATES` edge, has an empty `issue`), ordered by `created_at` then id —
+/// the same [`Gate`] shape and order `gate list` uses. `export` reads the
+/// whole store through this one query, so its gate lines cannot drift from
+/// `gate list`.
+pub(crate) fn all_gates(conn: &mut Connection) -> Result<Vec<Gate>> {
+    let rows = run(
+        conn,
+        &format!("MATCH (g:Gate) OPTIONAL MATCH (g)-[:GATES]->(i:Issue) RETURN {COLUMNS}"),
+        BTreeMap::new(),
+    )?;
+    let mut gates: Vec<Gate> = rows
+        .rows
+        .iter()
+        .filter_map(|row| gate_from_row(row))
+        .collect();
+    gates.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(gates)
+}
+
 /// Mark a gate passed inside the caller's write transaction.
 ///
 /// The gate id is exact (no abbreviation): a missing gate is exit 3. A gate

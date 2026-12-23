@@ -4,7 +4,6 @@
 //! no `created_at` and no `created_by` (the owner's ruling for step 7a).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use relate::Connection;
 use serde::Serialize;
@@ -154,12 +153,11 @@ fn truncate_key(key: &str, max: usize) -> String {
 /// `changed: false`; different text under the derived key takes `-2`..`-9`
 /// on the base truncated to 58 characters, then exit 6.
 ///
-/// Empty text and text over [`MAX_MEMORY_BYTES`] bytes are exit 6. `data` is
-/// the store's data work tree; relate's checkpoint writes (and, on delete,
-/// removes) the `Memory/<key>.md` note, so nothing is done with it here.
+/// Empty text and text over [`MAX_MEMORY_BYTES`] bytes are exit 6. Relate's
+/// checkpoint writes the `Memory/<key>.md` note, so no filesystem call is
+/// needed here.
 pub fn remember(
     conn: &mut Connection,
-    _data: &Path,
     text: &str,
     key: Option<&str>,
     now: &str,
@@ -274,7 +272,7 @@ pub fn list_memories(conn: &mut Connection, query: Option<&str>) -> Result<Vec<M
 
 /// Delete one memory by exact key; a missing key is exit 3. Relate's
 /// checkpoint removes the `Memory/<key>.md` note along with the node.
-pub fn forget(conn: &mut Connection, _data: &Path, key: &str) -> Result<()> {
+pub fn forget(conn: &mut Connection, key: &str) -> Result<()> {
     if read_memory(conn, key)?.is_none() {
         return Err(Error::NotFound(format!("memory {key} not found")));
     }

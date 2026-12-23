@@ -24,9 +24,11 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 |---|---|---|
 | Issue | `<prefix>-<hash>` and dotted children | unchanged; validation checks the store prefix and the hash floor (see the note under the table), with a dotted child's `.n` suffix not counted toward the hash. |
 | Wisp | `<prefix>-w-<hash>` | exactly two dashes, so it can never be an issue id (prefix has no dash). Validation checks the store prefix and the ADR 0005 floor (`MIN_HASH_LEN`, 4), never `hash_length(count)`. |
-| Gate | `gate-<8>` | 8 lowercase base-36 characters, the last 8 of the SHA-256 digest of (issue id, actor, created_at, nonce). A collision with an existing gate retries with a new nonce, inside the transaction. |
-| Comment | `cmt-<8>` | same derivation over (issue id, actor, created_at, nonce). |
+| Gate | `gate-<8>` | 8 lowercase base-36 characters, the last 8 of the SHA-256 digest of (issue id, actor, created_at, nonce, attempt). A collision with an existing gate retries with a new nonce and the next attempt, inside the transaction. |
+| Comment | `cmt-<8>` | same derivation over (issue id, actor, created_at, nonce, attempt). |
 | Memory | slug key | section 5. |
+
+The digest a Gate or Comment id is cut from includes the attempt counter: a colliding id retries with a new nonce and the next attempt inside the transaction, so the two attempts cannot hash to the same 8 characters.
 
 - Validation (`bad_id`) checks an `Issue` or `Wisp` id against the ADR 0005 floor (`MIN_HASH_LEN`, 4) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
 

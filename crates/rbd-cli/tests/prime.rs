@@ -13,15 +13,12 @@
 //! RBD_BLESS_PRIME=1 cargo test -p rbd-cli --test prime
 //! ```
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod common;
 
-use common::{run_as, Fixture};
-use relate::Value;
-
+use common::{compare_golden, insert_issue, run_as, Fixture};
 /// A timestamp used for every seeded row: `prime` prints no timestamps, and
 /// fixed timestamps keep the seeded graph identical on every run.
 const AT: &str = "2026-01-01T00:00:00.000Z";
@@ -37,63 +34,12 @@ fn project(tag: &str) -> (Fixture, PathBuf) {
     (f, cwd)
 }
 
-fn text_param(value: &str) -> Value {
-    Value::String(value.into())
-}
-
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| (key.to_string(), value.clone()))
-        .collect()
-}
-
-/// Insert one fixed-name `Issue` node with fixed timestamps, straight into the
-/// graph (issue ids carry a random nonce, so the golden store's ids are fixed
-/// by inserting them rather than by `create_issue`).
-#[allow(clippy::too_many_arguments)]
-fn insert_issue(
-    conn: &mut relate::Connection,
-    name: &str,
-    title: &str,
-    type_: &str,
-    priority: i64,
-    status: &str,
-    created_at: &str,
-    created_by: &str,
-) -> Result<(), rbd_core::Error> {
-    let mut bound = params(&[
-        ("name", text_param(name)),
-        ("title", text_param(title)),
-        ("type", text_param(type_)),
-        ("priority", Value::Int(priority)),
-        ("status", text_param(status)),
-        ("created_at", text_param(created_at)),
-        ("updated_at", text_param(created_at)),
-        ("created_by", text_param(created_by)),
-    ]);
-    let mut props = String::from(
-        "name: $name, title: $title, type: $type, priority: $priority, \
-         status: $status, created_at: $created_at, updated_at: $updated_at, \
-         created_by: $created_by",
-    );
-    if status == "closed" {
-        bound.insert("closed_at".to_string(), text_param(created_at));
-        bound.insert("close_reason".to_string(), text_param("done"));
-        props.push_str(", closed_at: $closed_at, close_reason: $close_reason");
-    }
-    conn.query_with_params(&format!("CREATE (:Issue {{{props}}})"), bound)
-        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
-    Ok(())
-}
-
 /// Seed the golden store: a fixed graph with every `prime` section exercised
 /// (claims, ready, blocked, a pending gate, a closed issue with a pending gate
 /// that must not count, two memories newest-first and a wisp that must never
 /// appear).
 fn seed_golden_store(f: &Fixture) {
     let data: PathBuf = f.path("A/.rbd/data");
-    let data_for_seed = data.clone();
     rbd_core::with_store_write(&data, |conn| {
         // Two in_progress issues claimed by ada (priority order: iiii first) and
         // one claimed by another actor (never in ada's claims).
@@ -204,14 +150,12 @@ fn seed_golden_store(f: &Fixture) {
         // `prime` collapses to a space.
         rbd_core::remember(
             conn,
-            &data_for_seed,
             "The store lives in .rbd.",
             Some("alpha-fact"),
             "2026-01-01T00:00:00.000Z",
         )?;
         rbd_core::remember(
             conn,
-            &data_for_seed,
             "Prefer small modules.\nKeep tests fast.",
             Some("zebra-notes"),
             "2026-01-02T00:00:00.000Z",
@@ -231,36 +175,6 @@ fn seed_golden_store(f: &Fixture) {
         Ok(())
     })
     .expect("seed the golden store");
-}
-
-/// The golden file's path under `tests/golden/`.
-fn golden_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/golden")
-        .join(name)
-}
-
-/// Compare `actual` (with the store path already normalised to `<store>`)
-/// against the golden file, or write it when `RBD_BLESS_PRIME` is set.
-fn compare_golden(name: &str, actual: &str) {
-    let path = golden_path(name);
-    if std::env::var_os("RBD_BLESS_PRIME").is_some() {
-        std::fs::create_dir_all(path.parent().expect("golden dir")).expect("create golden dir");
-        std::fs::write(&path, actual).expect("write golden file");
-        eprintln!("blessed {}", path.display());
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!(
-            "read {}: {err} (regenerate with RBD_BLESS_PRIME=1 cargo test -p rbd-cli --test prime)",
-            path.display()
-        )
-    });
-    assert_eq!(
-        actual, expected,
-        "{} differs from the golden file (regenerate with RBD_BLESS_PRIME=1 cargo test -p rbd-cli --test prime)",
-        path.display()
-    );
 }
 
 /// The golden store's prime output with the absolute store path replaced by
@@ -290,7 +204,7 @@ fn prime_golden_files_match_the_fixed_store() {
     );
     let store = f.path("A/.rbd");
     let full_golden = full.stdout.replace(&store.display().to_string(), "<store>");
-    compare_golden("prime-full.txt", &full_golden);
+    compare_golden("RBD_BLESS_PRIME", "prime", "prime-full.txt", &full_golden);
     assert!(
         full.stdout.chars().count() <= rbd_core::DEFAULT_PRIME_BUDGET,
         "the full text fits the default budget"
@@ -299,6 +213,8 @@ fn prime_golden_files_match_the_fixed_store() {
     // Lean mode: the golden file, and the 700-character hard cap on the real
     // (un-normalised) output.
     compare_golden(
+        "RBD_BLESS_PRIME",
+        "prime",
         "prime-lean.txt",
         &golden_output(&f, &cwd, &["prime", "--lean"]),
     );
@@ -314,6 +230,8 @@ fn prime_golden_files_match_the_fixed_store() {
     // `--budget 200` is below the fixed text, so every row is trimmed and every
     // section carries its `(N ...)` marker; the golden pins that.
     compare_golden(
+        "RBD_BLESS_PRIME",
+        "prime",
         "prime-over-budget.txt",
         &golden_output(&f, &cwd, &["prime", "--budget", "200"]),
     );

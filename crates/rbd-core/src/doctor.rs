@@ -31,7 +31,9 @@ use crate::issues::{opt_str, run};
 use crate::lock::{self, LockDeadline};
 use crate::store::{map_relate_error, open_store, open_within, OpenMode, Store};
 use crate::time::parse_rfc3339_millis;
-use crate::validate::{validate_store, CLAIM_LABELS, DURABLE_LABELS, GENERATED_VIEWS, NOTE_LABELS};
+use crate::validate::{
+    node_names, note_files, validate_store, CLAIM_LABELS, DURABLE_LABELS, NOTE_LABELS,
+};
 /// How many days an `in_progress` claim may stand before `stale_claims` warns.
 pub const DEFAULT_STALE_DAYS: i64 = 14;
 
@@ -217,7 +219,6 @@ pub fn doctor(store: &Path, opts: &DoctorOptions, actor: &str, now: &str) -> Res
                     &data,
                     prefix,
                     actor,
-                    now,
                     &deadline,
                     opts.stale_days,
                     now,
@@ -266,13 +267,12 @@ fn validation_fix(
     data: &Path,
     prefix: &str,
     actor: &str,
-    at: &str,
     deadline: &LockDeadline,
     stale_days: i64,
     now: &str,
     before: Vec<Check>,
 ) -> Result<Vec<Check>> {
-    let records = validate_once(data, prefix, actor, at, deadline)?;
+    let records = validate_once(data, prefix, actor, now, deadline)?;
     append_conflicts(store, &records)?;
 
     let opened = open_store(data, OpenMode::ReadOnly)?;
@@ -795,31 +795,13 @@ fn notes_check(data: &Path, prefix: Option<&str>) -> Check {
     let mut seen = 0usize;
     for label in NOTE_LABELS {
         let directory = data.join(label);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+        let files = match note_files(data, label) {
+            Ok(files) => files,
             Err(err) => {
-                problems.push(format!("cannot read {}: {err}", directory.display()));
+                problems.push(err.message().to_string());
                 continue;
             }
         };
-        let mut files: Vec<String> = Vec::new();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                problems.push(format!("cannot list {}", directory.display()));
-                continue;
-            };
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if GENERATED_VIEWS.contains(&file_name.as_str())
-                || !directory.join(&file_name).is_file()
-            {
-                continue;
-            }
-            if file_name.ends_with(".md") {
-                files.push(file_name);
-            }
-        }
-        files.sort();
         let mut by_lowercase: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for file_name in &files {
             by_lowercase
@@ -1174,10 +1156,16 @@ pub fn doctor_conflicts(store: &Path) -> Result<Vec<ConflictRecord>> {
 /// it held. The count does not parse the lines: a damaged record file is still
 /// cleared (the `conflicts` check warns about it) rather than failing the
 /// command. The file is left in place, empty.
+///
+/// The truncation is a write into the store, so it takes the exclusive lock
+/// and refuses with exit 6 while a sync merge is unfinished
+/// (`<data>/.git/MERGE_HEAD`), like every other write.
 pub fn clear_conflicts(store: &Path) -> Result<usize> {
     let data = store.join("data");
     let _guard = if data.is_dir() {
-        Some(lock::lock_exclusive(&data)?)
+        let guard = lock::lock_exclusive(&data)?;
+        crate::store::refuse_unfinished_merge(&data)?;
+        Some(guard)
     } else {
         None
     };
@@ -1213,23 +1201,6 @@ fn without_edge(conn: &mut Connection, label: &str, edge: &str) -> Result<Vec<St
         .into_iter()
         .filter(|name| !linked.contains(name))
         .collect())
-}
-
-/// Every node name of one label, sorted.
-fn node_names(conn: &mut Connection, label: &str) -> Result<Vec<String>> {
-    let rows = run(
-        conn,
-        &format!("MATCH (n:{label}) RETURN n.name"),
-        BTreeMap::new(),
-    )?;
-    let mut names: Vec<String> = rows
-        .rows
-        .iter()
-        .filter_map(|row| row.first().and_then(opt_str))
-        .collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
 }
 
 /// True when `<data>/<label>/<name>.md` is a file.

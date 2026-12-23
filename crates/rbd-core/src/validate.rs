@@ -170,7 +170,7 @@ fn remove_stubs(conn: &mut Connection, data: &Path, records: &mut Records) -> Re
 /// Every node name of one label, sorted, so a rule walks the graph in the same
 /// order on every clone. A node without a name has no note file to look for
 /// and no id to record: it is left alone.
-fn node_names(conn: &mut Connection, label: &str) -> Result<Vec<String>> {
+pub(crate) fn node_names(conn: &mut Connection, label: &str) -> Result<Vec<String>> {
     let rows = run(
         conn,
         &format!("MATCH (n:{label}) RETURN n.name"),
@@ -184,6 +184,40 @@ fn node_names(conn: &mut Connection, label: &str) -> Result<Vec<String>> {
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+/// The note files of one label directory (`<data>/<label>`), sorted by file
+/// name: every `.md` entry that is a regular file and not a generated view
+/// ([`GENERATED_VIEWS`]). A missing directory has no notes. `validate`'s
+/// `bad_id` rule and `doctor`'s `notes` check both walk the vault through this
+/// one helper, so the two see the same files and report the same read errors.
+pub(crate) fn note_files(data: &Path, label: &str) -> Result<Vec<String>> {
+    let directory = data.join(label);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(Error::Unexpected(format!(
+                "cannot read {}: {err}",
+                directory.display()
+            )))
+        }
+    };
+    let mut files: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            Error::Unexpected(format!("cannot read {}: {err}", directory.display()))
+        })?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if GENERATED_VIEWS.contains(&file_name.as_str()) || !directory.join(&file_name).is_file() {
+            continue;
+        }
+        if file_name.ends_with(".md") {
+            files.push(file_name);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Rule 2: delete every edge from a durable node to a `Wisp` node. A wisp is
@@ -504,34 +538,7 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
 /// silently.
 fn report_bad_ids(data: &Path, prefix: &str, records: &mut Records) -> Result<()> {
     for label in NOTE_LABELS {
-        let directory = data.join(label);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(Error::Unexpected(format!(
-                    "cannot read {}: {err}",
-                    directory.display()
-                )));
-            }
-        };
-        let mut files: Vec<String> = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                Error::Unexpected(format!("cannot read {}: {err}", directory.display()))
-            })?;
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if GENERATED_VIEWS.contains(&file_name.as_str())
-                || !directory.join(&file_name).is_file()
-            {
-                continue;
-            }
-            if file_name.ends_with(".md") {
-                files.push(file_name);
-            }
-        }
-        files.sort();
-        for file_name in files {
+        for file_name in note_files(data, label)? {
             let name = &file_name[..file_name.len() - ".md".len()];
             let Some(reason) = label_shape_reason(label, name, prefix) else {
                 continue;

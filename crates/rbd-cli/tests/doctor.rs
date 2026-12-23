@@ -507,6 +507,20 @@ fn stale_claims_warns_for_an_old_claim() {
 }
 
 #[test]
+fn negative_stale_days_is_a_usage_error() {
+    let (f, cwd) = store("doctor-negative-stale-days");
+    // A negative threshold would make every claim stale; it is refused as a
+    // usage error (exit 2) instead of reading as "all claims are old".
+    let run = run_as(&f, &cwd, &["doctor", "--stale-days=-1"], "ada");
+    run.failed(2);
+    assert!(
+        run.error_message().contains("--stale-days"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
 fn orphans_warns_for_an_orphan_comment_and_gate() {
     let (f, cwd) = store("doctor-orphans");
     seed_cypher(

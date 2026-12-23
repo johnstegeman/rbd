@@ -3,14 +3,11 @@
 //! one read transaction, driven through the built `rbd` binary against
 //! temporary stores.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod common;
 
-use common::{create_issue, run_as, Fixture};
-use relate::Value;
-
+use common::{create_issue, insert_issue, run_as, Fixture};
 /// A timestamp used for every seeded row: `stats` prints no timestamps, and
 /// fixed ones keep the seeded graph identical on every run.
 const AT: &str = "2026-01-01T00:00:00.000Z";
@@ -22,56 +19,6 @@ fn store(tag: &str) -> (Fixture, PathBuf) {
     let cwd = f.path("ws");
     run_as(&f, &cwd, &["init", "--local", "--prefix", "rbd"], "ada").ok();
     (f, cwd)
-}
-
-fn text_param(value: &str) -> Value {
-    Value::String(value.into())
-}
-
-fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| (key.to_string(), value.clone()))
-        .collect()
-}
-
-/// Insert one fixed-name `Issue` node with fixed timestamps, straight into the
-/// graph (issue ids carry a random nonce, so the seeded store's ids are fixed
-/// by inserting them rather than by `create_issue`).
-#[allow(clippy::too_many_arguments)]
-fn insert_issue(
-    conn: &mut relate::Connection,
-    name: &str,
-    title: &str,
-    type_: &str,
-    priority: i64,
-    status: &str,
-    created_at: &str,
-    created_by: &str,
-) -> Result<(), rbd_core::Error> {
-    let mut bound = params(&[
-        ("name", text_param(name)),
-        ("title", text_param(title)),
-        ("type", text_param(type_)),
-        ("priority", Value::Int(priority)),
-        ("status", text_param(status)),
-        ("created_at", text_param(created_at)),
-        ("updated_at", text_param(created_at)),
-        ("created_by", text_param(created_by)),
-    ]);
-    let mut props = String::from(
-        "name: $name, title: $title, type: $type, priority: $priority, \
-         status: $status, created_at: $created_at, updated_at: $updated_at, \
-         created_by: $created_by",
-    );
-    if status == "closed" {
-        bound.insert("closed_at".to_string(), text_param(created_at));
-        bound.insert("close_reason".to_string(), text_param("done"));
-        props.push_str(", closed_at: $closed_at, close_reason: $close_reason");
-    }
-    conn.query_with_params(&format!("CREATE (:Issue {{{props}}})"), bound)
-        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
-    Ok(())
 }
 
 /// Seed the fixed graph `stats` is checked against: every status, four types,
@@ -91,7 +38,6 @@ fn insert_issue(
 /// - wisps: 1 open, 1 closed
 fn seed_store(f: &Fixture) {
     let data = f.path("ws/.rbd/data");
-    let data_for_seed = data.clone();
     rbd_core::with_store_write(&data, |conn| {
         insert_issue(
             conn,
@@ -197,20 +143,8 @@ fn seed_store(f: &Fixture) {
         rbd_core::add_comment(conn, "rbd-bbbb", "third", "ada", AT)?;
 
         // Two memories.
-        rbd_core::remember(
-            conn,
-            &data_for_seed,
-            "The store lives in .rbd.",
-            Some("alpha-fact"),
-            AT,
-        )?;
-        rbd_core::remember(
-            conn,
-            &data_for_seed,
-            "Keep tests fast.",
-            Some("zebra-notes"),
-            AT,
-        )?;
+        rbd_core::remember(conn, "The store lives in .rbd.", Some("alpha-fact"), AT)?;
+        rbd_core::remember(conn, "Keep tests fast.", Some("zebra-notes"), AT)?;
 
         // Two wisps of a type no issue has: one left open, one closed.
         rbd_core::create_wisp(

@@ -4,6 +4,8 @@
 //! the issue (no edge properties). Two people commenting never touch the same
 //! file.
 
+use std::collections::BTreeMap;
+
 use relate::Connection;
 use serde::Serialize;
 
@@ -137,6 +139,38 @@ pub(crate) fn count_comments(conn: &mut Connection, issue_id: &str) -> Result<i6
         params(&[("issue", str_value(issue_id))]),
     )?;
     Ok(rows.rows.len() as i64)
+}
+
+/// Every comment in the store with the issue it hangs on (an orphan comment,
+/// one with no `ON` edge, has an empty `issue`), ordered by `created_at` then
+/// id. `export` reads the whole store through this one query, so its comment
+/// lines and per-issue counts come from the same source as `comment list`.
+pub(crate) fn all_comments(conn: &mut Connection) -> Result<Vec<Comment>> {
+    let rows = run(
+        conn,
+        "MATCH (c:Comment) OPTIONAL MATCH (c)-[:ON]->(i:Issue) \
+         RETURN c.name, i.name, c.author, c.created_at, c.description",
+        BTreeMap::new(),
+    )?;
+    let mut comments: Vec<Comment> = rows
+        .rows
+        .iter()
+        .filter_map(|row| {
+            Some(Comment {
+                id: row.first().and_then(opt_str)?,
+                issue: row.get(1).and_then(opt_str).unwrap_or_default(),
+                author: row.get(2).and_then(opt_str).unwrap_or_default(),
+                created_at: row.get(3).and_then(opt_str).unwrap_or_default(),
+                text: row.get(4).and_then(opt_str).unwrap_or_default(),
+            })
+        })
+        .collect();
+    comments.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(comments)
 }
 
 /// Resolve a `comment` command's issue argument: a Wisp id is refused before

@@ -406,6 +406,92 @@ fn join_ids(ids: &[&String]) -> String {
 
 // --- create ----------------------------------------------------------------
 
+/// The fixed part of one new note node (`Issue` or `Wisp`): the node label,
+/// the minted id, the validated fields and the actor and clock the note
+/// records. [`create_note`] writes the shared property mapping from it.
+pub(crate) struct NewNote<'a> {
+    /// The node label: `Issue`, or `Wisp` for the gitignored `Wisp/` folder.
+    pub label: &'static str,
+    pub id: &'a str,
+    pub new: &'a NewIssue,
+    /// The type the note carries (already checked by the caller).
+    pub type_: &'a str,
+    pub priority: i64,
+    /// The normalised labels (already checked by the caller).
+    pub labels: &'a [String],
+    pub actor: &'a str,
+    pub now: &'a str,
+    /// Whether the `external_ref` property is written: an issue's is, a wisp
+    /// never carries one.
+    pub write_external_ref: bool,
+}
+
+/// Write one new note node (`Issue` or `Wisp`) with the shared property
+/// mapping: `name`, `title`, `status: 'open'`, `priority`, `type`,
+/// `created_at`, `updated_at`, `created_by`, every body section that is set
+/// (`description`, `design`, `acceptance`, `notes`), `labels` when non-empty
+/// and — for an issue — `external_ref`. `create_issue` and `create_wisp` both
+/// call this, so their note properties cannot drift apart.
+pub(crate) fn create_note(conn: &mut Connection, note: &NewNote<'_>) -> Result<()> {
+    let mut props: Vec<&str> = vec![
+        "name: $name",
+        "title: $title",
+        "status: 'open'",
+        "priority: $priority",
+        "type: $type",
+        "created_at: $created_at",
+        "updated_at: $updated_at",
+        "created_by: $created_by",
+    ];
+    let mut bound: BTreeMap<String, Value> = BTreeMap::new();
+    bound.insert("name".to_string(), text(note.id));
+    bound.insert("title".to_string(), text(&note.new.title));
+    bound.insert("priority".to_string(), Value::Int(note.priority));
+    bound.insert("type".to_string(), text(note.type_));
+    bound.insert("created_at".to_string(), text(note.now));
+    bound.insert("updated_at".to_string(), text(note.now));
+    bound.insert("created_by".to_string(), text(note.actor));
+
+    let mut sections: Vec<(&str, Option<&String>, &str)> = vec![
+        (
+            "description",
+            note.new.description.as_ref(),
+            "description: $description",
+        ),
+        ("design", note.new.design.as_ref(), "design: $design"),
+        (
+            "acceptance",
+            note.new.acceptance.as_ref(),
+            "acceptance: $acceptance",
+        ),
+        ("notes", note.new.notes.as_ref(), "notes: $notes"),
+    ];
+    if note.write_external_ref {
+        sections.push((
+            "external_ref",
+            note.new.external_ref.as_ref(),
+            "external_ref: $external_ref",
+        ));
+    }
+    for (key, value, assignment) in sections {
+        if let Some(value) = value {
+            props.push(assignment);
+            bound.insert(key.to_string(), text(value));
+        }
+    }
+    if !note.labels.is_empty() {
+        props.push("labels: $labels");
+        bound.insert(
+            "labels".to_string(),
+            Value::List(Arc::new(texts(note.labels))),
+        );
+    }
+
+    let cypher = format!("CREATE (n:{} {{{}}})", note.label, props.join(", "));
+    run(conn, &cypher, bound)?;
+    Ok(())
+}
+
 /// Create a new issue and return its digest. All reads (existence of the
 /// parent, the issue count, collisions) and the write happen in the caller's
 /// one transaction, so the uniqueness check cannot race the create.
@@ -464,50 +550,20 @@ pub fn create_issue(
         }
     };
 
-    let mut props: Vec<&str> = vec![
-        "name: $name",
-        "title: $title",
-        "status: 'open'",
-        "priority: $priority",
-        "type: $type",
-        "created_at: $created_at",
-        "updated_at: $updated_at",
-        "created_by: $created_by",
-    ];
-    let mut bound: BTreeMap<String, Value> = BTreeMap::new();
-    bound.insert("name".to_string(), text(&id));
-    bound.insert("title".to_string(), text(&new.title));
-    bound.insert("priority".to_string(), Value::Int(priority));
-    bound.insert("type".to_string(), text(&type_));
-    bound.insert("created_at".to_string(), text(now));
-    bound.insert("updated_at".to_string(), text(now));
-    bound.insert("created_by".to_string(), text(actor));
-
-    for (key, value) in [
-        ("description", new.description.as_ref()),
-        ("design", new.design.as_ref()),
-        ("acceptance", new.acceptance.as_ref()),
-        ("notes", new.notes.as_ref()),
-        ("external_ref", new.external_ref.as_ref()),
-    ] {
-        if let Some(value) = value {
-            props.push(match key {
-                "description" => "description: $description",
-                "design" => "design: $design",
-                "acceptance" => "acceptance: $acceptance",
-                "notes" => "notes: $notes",
-                _ => "external_ref: $external_ref",
-            });
-            bound.insert(key.to_string(), text(value));
-        }
-    }
-    if !labels.is_empty() {
-        props.push("labels: $labels");
-        bound.insert("labels".to_string(), Value::List(Arc::new(texts(&labels))));
-    }
-
-    let cypher = format!("CREATE (i:Issue {{{}}})", props.join(", "));
-    run(conn, &cypher, bound)?;
+    create_note(
+        conn,
+        &NewNote {
+            label: "Issue",
+            id: &id,
+            new,
+            type_: &type_,
+            priority,
+            labels: &labels,
+            actor,
+            now,
+            write_external_ref: true,
+        },
+    )?;
 
     if let Some(parent) = &resolved_parent {
         run(
