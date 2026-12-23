@@ -295,6 +295,24 @@ fn wisp_create_text_output_stdin_and_validation() {
         "line one\nline two\n"
     );
 
+    // `-` for the title reads it from stdin too.
+    let run = run_with_stdin(
+        &f,
+        &cwd,
+        &["--json", "wisp", "create", "-"],
+        "ada",
+        "Title from stdin\n",
+    );
+    run.ok();
+    let third = run.json()["data"]["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    assert_eq!(
+        show_wisp(&f, &cwd, &third, "ada")["title"],
+        "Title from stdin\n"
+    );
+
     // Same validation as `create`: empty title is exit 6, bad type and
     // priority are exit 2.
     let run = run_as(&f, &cwd, &["wisp", "create", "  "], "ada");
@@ -733,6 +751,32 @@ fn wisp_list_orders_by_priority_then_created_at_then_id() {
     // two P2 wisps keep their creation order.
     assert_eq!(
         wisp_ids(&f, &cwd, &[], "ada"),
-        vec![p1, p2_first, p2_second]
+        vec![p1.clone(), p2_first.clone(), p2_second.clone()]
     );
+
+    // Two wisps with the same priority and `created_at` order by id.
+    let data = data_dir(&cwd);
+    let seeded = rbd_core::with_store_write(&data, |conn| {
+        let mut ids = Vec::new();
+        for title in ["Tie one", "Tie two"] {
+            let digest = rbd_core::create_wisp(
+                conn,
+                &rbd_core::NewIssue {
+                    title: title.to_string(),
+                    priority: Some(0),
+                    ..rbd_core::NewIssue::default()
+                },
+                "rbd",
+                "ada",
+                "2000-01-01T00:00:00.000Z",
+            )?;
+            ids.push(digest.id);
+        }
+        Ok(ids)
+    })
+    .expect("seed tie-break wisps");
+    let mut expected = seeded;
+    expected.sort();
+    expected.extend([p1, p2_first, p2_second]);
+    assert_eq!(wisp_ids(&f, &cwd, &[], "ada"), expected);
 }

@@ -161,6 +161,12 @@ pub const DEP_TYPES: &[&str] = &[
     DEP_EDGES[4].0,
 ];
 
+/// The relationship labels of the dependency edges, in `DEP_EDGES` order.
+#[cfg(test)]
+pub(crate) fn dep_labels() -> impl Iterator<Item = &'static str> {
+    DEP_EDGES.iter().map(|(_, label)| *label)
+}
+
 /// The JSON data of `dep add` and `dep rm`: the resolved endpoints, the edge
 /// type, and whether anything changed (`false` only when an existing edge was
 /// re-added).

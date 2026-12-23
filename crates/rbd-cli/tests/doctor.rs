@@ -635,3 +635,56 @@ fn exit_code_is_six_when_an_error_coexists_with_a_warning() {
         serde_json::json!({"ok": 12, "warn": 1, "error": 1, "fixed": 0})
     );
 }
+
+#[test]
+fn conflicts_damaged_is_an_error_and_exits_six() {
+    let (f, cwd) = store("doctor-conflicts-damaged");
+    std::fs::write(store_dir(&f).join("conflicts.jsonl"), "not json\n")
+        .expect("write a damaged conflicts.jsonl");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "conflicts"), "error");
+    assert!(
+        message(&run, "conflicts").contains("cannot read conflicts.jsonl"),
+        "{:?}",
+        message(&run, "conflicts")
+    );
+    assert_eq!(
+        run.json()["data"]["summary"],
+        serde_json::json!({"ok": 13, "warn": 0, "error": 1, "fixed": 0})
+    );
+}
+
+#[test]
+fn stale_claims_reports_a_wisp_with_an_unparseable_claimed_at() {
+    let (f, cwd) = store("doctor-stale-wisp");
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "wisp", "create", "Stale scratch"],
+        "ada",
+    );
+    run.ok();
+    let id = run.json()["data"]["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    seed_cypher(
+        &f,
+        "MATCH (w:Wisp {name: $id}) SET w.status = 'in_progress', \
+         w.claimed_by = 'ada', w.claimed_at = 'not-a-timestamp'",
+        &[("id", &id)],
+    );
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.ok();
+    assert_eq!(status(&run, "claims"), "ok");
+    assert_eq!(status(&run, "stale_claims"), "ok");
+    assert!(
+        message(&run, "stale_claims")
+            .contains("1 in-progress claim(s) have an unparseable claimed_at"),
+        "{:?}",
+        message(&run, "stale_claims")
+    );
+}

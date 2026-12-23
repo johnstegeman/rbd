@@ -600,3 +600,21 @@ fn clear_conflicts_refuses_while_a_sync_merge_is_unfinished() {
         "a refused clear must leave the records alone"
     );
 }
+
+#[test]
+fn clear_conflicts_clears_a_non_utf8_record_file() {
+    let (f, cwd) = store("doctor-clear-non-utf8");
+    let path = store_dir(&f).join("conflicts.jsonl");
+    std::fs::write(&path, [b'a', 0xff, b'\n', 0xfe, 0xff, b'\n'])
+        .expect("seed a non-UTF-8 conflicts.jsonl");
+
+    let run = run_as(&f, &cwd, &["doctor", "--clear-conflicts", "--yes"], "ada");
+    run.ok();
+    assert_eq!(
+        run.stdout.trim(),
+        "cleared 2 conflict record(s)",
+        "{:?}",
+        run.stdout
+    );
+    assert_eq!(std::fs::read(&path).expect("read conflicts.jsonl"), b"");
+}

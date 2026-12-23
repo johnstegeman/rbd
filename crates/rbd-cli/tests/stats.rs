@@ -174,7 +174,7 @@ fn seed_store(f: &Fixture) {
             "ada",
             AT,
         )?;
-        rbd_core::close_wisp(conn, &closed.id, Some("done"), AT)?;
+        rbd_core::close_wisp(conn, &closed.id, "rbd", Some("done"), AT)?;
         Ok(())
     })
     .expect("seed the store");

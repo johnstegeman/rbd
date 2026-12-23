@@ -391,5 +391,11 @@ mod tests {
                 "deps::DEP_TYPES names {dep_name:?} with no bd export type"
             );
         }
+        for label in crate::deps::dep_labels() {
+            assert!(
+                dependency_name(label).is_some(),
+                "deps label {label:?} has no export mapping"
+            );
+        }
     }
 }

@@ -400,7 +400,8 @@ pub fn random_nonce() -> [u8; 16] {
 }
 
 /// The base-36 form of the SHA-256 digest of title, creation time, nonce and
-/// attempt, left-padded to 50 characters so slices of any length are stable.
+/// attempt, left-padded to [`PADDED_BASE36_LEN`] characters so slices of any
+/// length are stable.
 fn digest_base36(title: &str, created_at: &str, nonce: &[u8; 16], attempt: u32) -> String {
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
@@ -456,7 +457,8 @@ fn base36(bytes: &[u8]) -> String {
 /// Mint a Gate (`kind` `"gate"`) or Comment (`kind` `"cmt"`) id: `kind`
 /// followed by the last [`SHORT_ID_LEN`] characters of the base-36 SHA-256
 /// digest of issue id, actor, creation time, nonce and attempt, left-padded to
-/// 50 characters so the slice is stable. On a collision the caller retries
+/// [`PADDED_BASE36_LEN`] characters so the slice is stable. On a collision the
+/// caller retries
 /// with the next `attempt`; inside a store transaction the retry also draws a
 /// fresh nonce.
 pub fn mint_short_id(

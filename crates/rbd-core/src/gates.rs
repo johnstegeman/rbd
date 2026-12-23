@@ -204,8 +204,8 @@ pub(crate) fn all_gates(conn: &mut Connection) -> Result<Vec<Gate>> {
 /// The gate id is exact (no abbreviation): a missing gate is exit 3. A gate
 /// that already passed is a no-op success with `changed: false` and nothing
 /// written; otherwise `state` becomes `passed`, `checked_at` and `updated_at`
-/// are set to `now`. `issue_ready` is true when the gated issue has no
-/// remaining readiness reason.
+/// are set to `now`. `issue_ready` is true when the gated issue is open and
+/// has no remaining readiness reason.
 pub fn resolve_gate(conn: &mut Connection, gate_id: &str, now: &str) -> Result<GateResolution> {
     let existing = read_gate(conn, gate_id)?
         .ok_or_else(|| Error::NotFound(format!("gate {gate_id} not found")))?;

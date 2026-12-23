@@ -554,3 +554,85 @@ fn the_gate_note_is_stored_under_gate_with_a_gates_edge() {
     assert!(note.contains("checked_at: "), "{note}");
     assert!(note.contains("updated_at: "), "{note}");
 }
+
+#[test]
+fn gate_add_drops_a_blank_reason() {
+    let (f, cwd) = store("gate-blank-reason");
+    let issue = create_issue(&f, &cwd, "Blank reasons", "ada");
+
+    for blank in ["", " ", "  \t\n"] {
+        let data = add_gate_json(&f, &cwd, &[&issue, "--reason", blank], "ada");
+        assert!(
+            data["reason"].is_null(),
+            "a blank reason is dropped: {blank:?}: {data}"
+        );
+    }
+    let listed = listed_gates(&f, &cwd, &["--all"]);
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert!(listed.iter().all(|gate| gate["reason"].is_null()));
+}
+
+#[test]
+fn orphan_gate_resolve_is_exit_6() {
+    let (f, cwd) = store("gate-orphan");
+    let issue = create_issue(&f, &cwd, "Orphan gate target", "ada");
+    let gate_id = add_gate_json(&f, &cwd, &[&issue], "ada")["id"]
+        .as_str()
+        .expect("gate id")
+        .to_string();
+    let data = cwd.join(".rbd").join("data");
+    let mut params = std::collections::BTreeMap::new();
+    params.insert(
+        "id".to_string(),
+        relate::Value::String(gate_id.as_str().into()),
+    );
+    rbd_core::with_store_write(&data, |conn| {
+        conn.query_with_params(
+            "MATCH (g:Gate {name: $id})-[r:GATES]->(i) DELETE r",
+            params.clone(),
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("remove the GATES edge");
+
+    let run = run_as(&f, &cwd, &["--json", "gate", "resolve", &gate_id], "ada");
+    run.failed(6);
+    let envelope = run.json();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "validation", "{envelope}");
+    assert_eq!(
+        envelope["error"]["message"],
+        format!("gate {gate_id} has no issue")
+    );
+    let run = run_as(&f, &cwd, &["gate", "resolve", &gate_id], "ada");
+    run.failed(6);
+    assert_eq!(run.error_message(), format!("gate {gate_id} has no issue"));
+}
+
+#[test]
+fn gate_resolve_reports_not_ready_for_a_closed_issue() {
+    let (f, cwd) = store("gate-closed-ready");
+    let issue = create_issue(&f, &cwd, "Closed under a gate", "ada");
+    let gate_id = add_gate_json(&f, &cwd, &[&issue], "ada")["id"]
+        .as_str()
+        .expect("gate id")
+        .to_string();
+    run_as(&f, &cwd, &["close", &issue, "--reason", "done"], "ada").ok();
+
+    let run = run_as(&f, &cwd, &["--json", "gate", "resolve", &gate_id], "ada");
+    run.ok();
+    let data = run.json()["data"].clone();
+    assert_eq!(data["state"], "passed", "{data}");
+    assert_eq!(data["changed"], true, "{data}");
+    assert_eq!(
+        data["issue_ready"], false,
+        "a closed issue is not ready: {data}"
+    );
+    let run = run_as(&f, &cwd, &["gate", "resolve", &gate_id], "ada");
+    run.ok();
+    assert_eq!(
+        run.stdout.trim(),
+        format!("already passed {gate_id}; issue {issue} is not ready")
+    );
+}

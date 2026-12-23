@@ -173,9 +173,10 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
     Ok(picked.into_iter().map(|(_, _, digest)| digest).collect())
 }
 
-/// Read one wisp in full; a missing wisp is exit 3.
-pub fn show_wisp(conn: &mut Connection, input: &str) -> Result<Wisp> {
-    let id = resolve_wisp_id(conn, input)?;
+/// Read one wisp in full; a missing wisp is exit 3. `prefix` is the store's
+/// configured id prefix.
+pub fn show_wisp(conn: &mut Connection, input: &str, prefix: &str) -> Result<Wisp> {
+    let id = resolve_wisp_id(conn, input, prefix)?;
     let rows = run(
         conn,
         &format!("MATCH (w:Wisp {{name: $id}}) RETURN {COLUMNS}"),
@@ -194,10 +195,11 @@ pub fn show_wisp(conn: &mut Connection, input: &str) -> Result<Wisp> {
 pub fn close_wisp(
     conn: &mut Connection,
     input: &str,
+    prefix: &str,
     reason: Option<&str>,
     now: &str,
 ) -> Result<Digest> {
-    let id = resolve_wisp_id(conn, input)?;
+    let id = resolve_wisp_id(conn, input, prefix)?;
     let status = read_wisp_status(conn, &id)?;
     if status == "closed" {
         return read_wisp_digest(conn, &id);
@@ -235,7 +237,7 @@ pub fn promote_wisp(
     prefix: &str,
     now: &str,
 ) -> Result<PromoteOutcome> {
-    let id = resolve_wisp_id(conn, input)?;
+    let id = resolve_wisp_id(conn, input, prefix)?;
     let rows = run(
         conn,
         "MATCH (w:Wisp {name: $id}) RETURN properties(w)",
@@ -291,8 +293,8 @@ pub fn promote_wisp(
 
 /// Delete a wisp and its note; a missing wisp is exit 3. Relate's checkpoint
 /// removes the `Wisp/<id>.md` note along with the node.
-pub fn delete_wisp(conn: &mut Connection, input: &str) -> Result<()> {
-    let id = resolve_wisp_id(conn, input)?;
+pub fn delete_wisp(conn: &mut Connection, input: &str, prefix: &str) -> Result<()> {
+    let id = resolve_wisp_id(conn, input, prefix)?;
     run(
         conn,
         "MATCH (w:Wisp {name: $id}) DETACH DELETE w",
@@ -377,12 +379,12 @@ pub fn wisp_gc(
 /// an unambiguous match resolving (several matches are exit 6 naming the
 /// candidates; no match is exit 3). A bare hash is not a valid wisp reference
 /// (exit 6).
-pub(crate) fn resolve_wisp_id(conn: &mut Connection, input: &str) -> Result<String> {
+pub(crate) fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Result<String> {
     let ids = wisp_names(conn)?;
-    resolve_wisp_id_in(&ids, input)
+    resolve_wisp_id_in(&ids, input, prefix)
 }
 
-fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str) -> Result<String> {
+fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Result<String> {
     let needle = input.to_ascii_lowercase();
     if structural_shape_reason("Wisp", &needle).is_none() {
         if ids.contains(&needle) {
@@ -391,11 +393,8 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str) -> Result<String> {
         // A full-id-shaped argument with the store's own prefix matches
         // exactly or not at all; a dash-truncated prefix is a suffix
         // abbreviation and falls through below.
-        let store_prefix = ids
-            .iter()
-            .find_map(|id| id.rsplit_once("-w-").map(|(prefix, _)| prefix));
-        let prefix_part = needle.rsplit_once("-w-").map(|(prefix, _)| prefix);
-        if store_prefix.is_some() && store_prefix == prefix_part {
+        let prefix_part = needle.rsplit_once("-w-").map(|(head, _)| head);
+        if prefix_part == Some(prefix) {
             return Err(Error::NotFound(format!("wisp {input} not found")));
         }
     }
@@ -429,8 +428,8 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str) -> Result<String> {
 
 /// The prefix part and hash abbreviation of a wisp-id suffix: `-w-<hash>`
 /// and `w-<hash>` carry an empty prefix part; `<prefix>-w-<hash>` carries the
-/// given prefix part (a full-id-shaped argument never reaches this, because it
-/// is matched exactly first).
+/// given prefix part (a full-id-shaped argument with the store's own prefix
+/// never reaches this, because it is matched exactly first).
 fn wisp_suffix_parts(needle: &str) -> Option<(&str, &str)> {
     if let Some(rest) = needle.strip_prefix("w-") {
         return Some(("", rest));
@@ -542,12 +541,12 @@ mod tests {
     fn a_full_wisp_id_matches_exactly_and_never_abbreviates() {
         let store = ids(&["rbd-w-abcd1", "rbd-w-abcd2"]);
         assert_eq!(
-            resolve_wisp_id_in(&store, "rbd-w-abcd1").unwrap(),
+            resolve_wisp_id_in(&store, "rbd-w-abcd1", "rbd").unwrap(),
             "rbd-w-abcd1"
         );
-        let err = resolve_wisp_id_in(&store, "rbd-w-abcd").unwrap_err();
+        let err = resolve_wisp_id_in(&store, "rbd-w-abcd", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
-        let err = resolve_wisp_id_in(&store, "rbd-w-zzzz").unwrap_err();
+        let err = resolve_wisp_id_in(&store, "rbd-w-zzzz", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
     }
 
@@ -556,34 +555,40 @@ mod tests {
         let store = ids(&["rbd-w-abcd1", "rbd-w-abcd2", "rbd-w-zzzz"]);
         // The marker plus an unambiguous hash abbreviation resolves.
         assert_eq!(
-            resolve_wisp_id_in(&store, "w-abcd1").unwrap(),
+            resolve_wisp_id_in(&store, "w-abcd1", "rbd").unwrap(),
             "rbd-w-abcd1"
         );
         assert_eq!(
-            resolve_wisp_id_in(&store, "-w-abcd1").unwrap(),
+            resolve_wisp_id_in(&store, "-w-abcd1", "rbd").unwrap(),
             "rbd-w-abcd1"
         );
         // A dash-truncated prefix abbreviates the prefix too.
         assert_eq!(
-            resolve_wisp_id_in(&store, "bd-w-abcd1").unwrap(),
+            resolve_wisp_id_in(&store, "bd-w-abcd1", "rbd").unwrap(),
             "rbd-w-abcd1"
         );
-        assert_eq!(resolve_wisp_id_in(&store, "w-zzzz").unwrap(), "rbd-w-zzzz");
-        assert_eq!(resolve_wisp_id_in(&store, "W-ZZZZ").unwrap(), "rbd-w-zzzz");
+        assert_eq!(
+            resolve_wisp_id_in(&store, "w-zzzz", "rbd").unwrap(),
+            "rbd-w-zzzz"
+        );
+        assert_eq!(
+            resolve_wisp_id_in(&store, "W-ZZZZ", "rbd").unwrap(),
+            "rbd-w-zzzz"
+        );
         // Several matches is exit 6 naming the candidates.
-        let err = resolve_wisp_id_in(&store, "w-abcd").unwrap_err();
+        let err = resolve_wisp_id_in(&store, "w-abcd", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 6, "{err:?}");
         assert!(err.message().contains("rbd-w-abcd1"), "{}", err.message());
         assert!(err.message().contains("rbd-w-abcd2"), "{}", err.message());
         // A bare hash is not a wisp reference; a short suffix is refused.
         for bare in ["abcd1", "abcd"] {
-            let err = resolve_wisp_id_in(&store, bare).unwrap_err();
+            let err = resolve_wisp_id_in(&store, bare, "rbd").unwrap_err();
             assert_eq!(err.exit_code(), 6, "{bare}: {err:?}");
         }
-        let err = resolve_wisp_id_in(&store, "w-abc").unwrap_err();
+        let err = resolve_wisp_id_in(&store, "w-abc", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 6, "{err:?}");
         // No match is exit 3.
-        let err = resolve_wisp_id_in(&store, "w-qqqq").unwrap_err();
+        let err = resolve_wisp_id_in(&store, "w-qqqq", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
     }
 }

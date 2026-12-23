@@ -107,7 +107,8 @@ pub fn list_comments(conn: &mut Connection, issue: &str) -> Result<Vec<Comment>>
 }
 
 /// Every comment attached to the resolved issue `issue_id`, ordered by
-/// `created_at`, then id.
+/// `created_at`, then id. A row whose `name` is missing reports an empty `id`
+/// rather than being dropped.
 pub(crate) fn read_comments(conn: &mut Connection, issue_id: &str) -> Result<Vec<Comment>> {
     let rows = run(
         conn,
@@ -149,10 +150,12 @@ pub(crate) fn count_comments(conn: &mut Connection, issue_id: &str) -> Result<i6
         .and_then(opt_i64)
         .unwrap_or(0))
 }
+
 /// Every comment in the store with the issue it hangs on (an orphan comment,
 /// one with no `ON` edge, has an empty `issue`), ordered by `created_at` then
 /// id. `export` reads the whole store through this one query, so its comment
-/// lines and per-issue counts come from the same source as `comment list`.
+/// lines and per-issue counts come from the same source as `comment list`; a
+/// row whose `name` is missing reports an empty `id` rather than being dropped.
 pub(crate) fn all_comments(conn: &mut Connection) -> Result<Vec<Comment>> {
     let rows = run(
         conn,

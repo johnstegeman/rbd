@@ -52,13 +52,27 @@ pub(crate) const DURABLE_LABELS: [&str; 4] = ["Issue", "Gate", "Comment", "Memor
 /// labels that carry the Issue property model.
 pub(crate) const CLAIM_LABELS: [&str; 2] = ["Issue", "Wisp"];
 
-/// The status a claim-field inconsistency should normalise to, or `None` when
-/// the claim fields and status agree: a claim on an `open` node makes it
-/// `in_progress`, and an `in_progress` node with no claim becomes `open`.
-pub(crate) fn claim_inconsistency(status: &str, claimed: bool) -> Option<&'static str> {
+/// One claim-field inconsistency: the status it normalises to and the problem
+/// phrase `doctor` reports for the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaimInconsistency {
+    pub target: &'static str,
+    pub problem: &'static str,
+}
+
+/// The claim-field inconsistency of a node, or `None` when the claim fields
+/// and status agree: a claim on an `open` node makes it `in_progress`, and an
+/// `in_progress` node with no claim becomes `open`.
+pub(crate) fn claim_inconsistency(status: &str, claimed: bool) -> Option<ClaimInconsistency> {
     match (status, claimed) {
-        ("open", true) => Some("in_progress"),
-        ("in_progress", false) => Some("open"),
+        ("open", true) => Some(ClaimInconsistency {
+            target: "in_progress",
+            problem: "is open but carries a claim",
+        }),
+        ("in_progress", false) => Some(ClaimInconsistency {
+            target: "open",
+            problem: "is in_progress with no claim",
+        }),
         _ => None,
     }
 }
@@ -520,13 +534,13 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
             run(
                 conn,
                 &format!("MATCH (n:{label} {{name: $id}}) SET n.status = $status"),
-                params(&[("id", text(&id)), ("status", text(fixed))]),
+                params(&[("id", text(&id)), ("status", text(fixed.target))]),
             )?;
             records.push(NewRecord {
                 kind: "claim_normalised",
                 id,
                 field: Some("status"),
-                kept: serde_json::json!(fixed),
+                kept: serde_json::json!(fixed.target),
                 lost: serde_json::json!(status),
                 detail: serde_json::json!({ "claimed_by": claimed_by, "claimed_at": claimed_at }),
             });

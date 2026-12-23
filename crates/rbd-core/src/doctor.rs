@@ -978,13 +978,8 @@ fn claims_check(conn: &mut Connection) -> Result<Check> {
             };
             let status = row.get(1).and_then(opt_str).unwrap_or_default();
             let claimed = row.get(2).and_then(opt_str).is_some();
-            if claim_inconsistency(&status, claimed).is_some() {
-                let problem = if status == "open" {
-                    format!("{id} is open but carries a claim")
-                } else {
-                    format!("{id} is in_progress with no claim")
-                };
-                problems.push(problem);
+            if let Some(inconsistency) = claim_inconsistency(&status, claimed) {
+                problems.push(format!("{id} {}", inconsistency.problem));
             }
         }
     }

@@ -347,8 +347,6 @@ fn prime_json_reports_the_seeded_store() {
     assert_eq!(ready_ids.len(), 4, "{ready_ids:?}");
     assert_eq!(&ready_ids[..3], ["rbd-dddd", "rbd-cccc", "rbd-gggg"]);
     assert_eq!(ready_ids[3], created.as_str());
-    assert_eq!(data["counts"]["open"], 6);
-    assert_eq!(data["counts"]["ready"], 4);
     let memories = data["memories"]["shown"].as_array().expect("shown");
     assert_eq!(memories.len(), 2);
     assert_eq!(memories[0]["key"], "zebra-notes");

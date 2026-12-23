@@ -709,8 +709,13 @@ fn cmd_init(
 
 /// `rbd create`: one transaction; the text form prints the id, `--json` the
 /// digest.
-fn cmd_create(cli: &Cli, new: NewIssue) -> Result<u8, Error> {
+fn cmd_create(cli: &Cli, mut new: NewIssue) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
+    new.title = read_text(&new.title)?;
+    new.description = opt_read_text(new.description)?;
+    new.design = opt_read_text(new.design)?;
+    new.acceptance = opt_read_text(new.acceptance)?;
+    new.notes = opt_read_text(new.notes)?;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| {
@@ -1263,7 +1268,9 @@ fn cmd_wisp_list(cli: &Cli, all: bool) -> Result<u8, Error> {
 /// `rbd wisp show`: the full wisp.
 fn cmd_wisp_show(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let wisp = with_store_read(&where_out.data, |conn| show_wisp(conn, id))?;
+    let wisp = with_store_read(&where_out.data, |conn| {
+        show_wisp(conn, id, &where_out.prefix)
+    })?;
     if cli.json {
         println!("{}", Envelope::success(&wisp).to_json());
     } else {
@@ -1278,7 +1285,7 @@ fn cmd_wisp_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<u8, Err
     let reason = opt_read_text(reason)?;
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| {
-        close_wisp(conn, id, reason.as_deref(), &now)
+        close_wisp(conn, id, &where_out.prefix, reason.as_deref(), &now)
     })?;
     if cli.json {
         println!("{}", Envelope::success(&digest).to_json());
@@ -1312,7 +1319,9 @@ fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<u8, Error> {
         ));
     }
     let where_out = resolved(cli)?;
-    with_store_write(&where_out.data, |conn| delete_wisp(conn, id))?;
+    with_store_write(&where_out.data, |conn| {
+        delete_wisp(conn, id, &where_out.prefix)
+    })?;
     if cli.json {
         println!("{}", Envelope::success(&()).to_json());
     } else {

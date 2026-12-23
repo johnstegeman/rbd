@@ -2,8 +2,9 @@
 //! update, close and reopen, driven through the built `rbd` binary against a
 //! temporary store.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -48,6 +49,26 @@ impl Project {
             command.env(key, value);
         }
         command.output().expect("run rbd")
+    }
+
+    fn raw_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbd"));
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env_remove("RBD_DIR")
+            .env_remove("RBD_ACTOR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("run rbd");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        child.wait_with_output().expect("wait rbd")
     }
 
     fn ok_json_env(&self, args: &[&str], env: &[(&str, &str)]) -> Value {
@@ -773,4 +794,53 @@ fn perf_list_under_500ms_at_2000_issues() {
         elapsed < std::time::Duration::from_millis(500),
         "list took {elapsed:?}, over the 500 ms budget"
     );
+}
+
+#[test]
+fn create_reads_the_title_and_body_flags_from_stdin() {
+    let project = Project::new("create-stdin");
+
+    // `-` for the title reads stdin.
+    let out = project.raw_with_stdin(
+        &["--json", "--actor", "tester", "create", "-"],
+        "Title from stdin\n",
+    );
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let title_id = created["data"]["id"]
+        .as_str()
+        .expect("issue id")
+        .to_string();
+    let shown = project.ok_json(&["show", &title_id]);
+    assert_eq!(shown["data"]["title"], "Title from stdin\n");
+
+    // `-` for `--description` reads stdin too.
+    let out = project.raw_with_stdin(
+        &[
+            "--json",
+            "--actor",
+            "tester",
+            "create",
+            "Has a stdin body",
+            "--description",
+            "-",
+        ],
+        "Body from stdin\n",
+    );
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let body_id = created["data"]["id"]
+        .as_str()
+        .expect("issue id")
+        .to_string();
+    let shown = project.ok_json(&["show", &body_id]);
+    assert_eq!(shown["data"]["description"], "Body from stdin\n");
 }
