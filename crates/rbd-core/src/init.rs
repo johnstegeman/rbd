@@ -203,9 +203,9 @@ fn driver_command_for(exe: &str) -> String {
 }
 
 /// Register the rbd merge driver and `core.autocrlf=false` in the data
-/// repository at `data` (design section 5). `init` writes this; `sync` and
-/// `doctor` will re-assert it every run so a moved or upgraded binary heals
-/// itself (design intent, not yet wired up).
+/// repository at `data` (design section 5). `init` writes this and `sync`
+/// re-asserts it on every run so a moved or upgraded binary heals itself;
+/// `doctor` will do the same (step 7).
 pub fn register_merge_driver(data: &Path) -> Result<()> {
     run_git(
         data,
