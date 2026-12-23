@@ -321,6 +321,14 @@ fn a_derived_key_no_op_and_the_suffix_chain() {
         assert_eq!(data["changed"], true);
     }
 
+    // Remembering the text stored under -2 again is a no-op with changed: false.
+    let text = format!("Alpha beta{}", "!".repeat(2));
+    let run = run_as(&f, &cwd, &["--json", "remember", &text], "ada");
+    run.ok();
+    let data = run.json()["data"].clone();
+    assert_eq!(data["key"], "alpha-beta-2");
+    assert_eq!(data["changed"], false);
+
     // No suffix left: exit 6.
     let text = format!("Alpha beta{}", "!".repeat(10));
     let run = run_as(&f, &cwd, &["--json", "remember", &text], "ada");

@@ -10,8 +10,10 @@ use relate::{Connection, Value};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::ids::{mint_short_id, random_nonce, structural_shape_reason};
-use crate::issues::{opt_str, params, resolve_issue_id, run, text as str_value, IdMode};
+use crate::ids::{mint_short_id, random_nonce};
+use crate::issues::{
+    opt_str, params, resolve_issue_id_refusing_wisp, run, text as str_value, IdMode,
+};
 
 /// The gate types v0.1 offers: only a person (`human`).
 pub const GATE_TYPES: &[&str] = &["human"];
@@ -73,7 +75,9 @@ pub fn add_gate(
     now: &str,
 ) -> Result<Gate> {
     check_type(type_)?;
-    let issue_id = resolve_gate_issue(conn, issue, IdMode::Write)?;
+    let reason = reason.filter(|reason| !reason.trim().is_empty());
+    let issue_id =
+        resolve_issue_id_refusing_wisp(conn, issue, IdMode::Write, "gates are for issues")?;
     check_issue_open(conn, &issue_id)?;
     for attempt in 0..ID_ATTEMPTS {
         let id = mint_short_id(GATE_KIND, &issue_id, actor, now, &random_nonce(), attempt);
@@ -131,7 +135,12 @@ pub fn add_gate(
 /// exit 3.
 pub fn list_gates(conn: &mut Connection, issue: Option<&str>, all: bool) -> Result<Vec<Gate>> {
     let issue_id = match issue {
-        Some(input) => Some(resolve_gate_issue(conn, input, IdMode::Read)?),
+        Some(input) => Some(resolve_issue_id_refusing_wisp(
+            conn,
+            input,
+            IdMode::Read,
+            "gates are for issues",
+        )?),
         None => None,
     };
     let mut filter = String::new();
@@ -200,6 +209,9 @@ pub(crate) fn all_gates(conn: &mut Connection) -> Result<Vec<Gate>> {
 pub fn resolve_gate(conn: &mut Connection, gate_id: &str, now: &str) -> Result<GateResolution> {
     let existing = read_gate(conn, gate_id)?
         .ok_or_else(|| Error::NotFound(format!("gate {gate_id} not found")))?;
+    if existing.issue.is_empty() {
+        return Err(Error::Validation(format!("gate {gate_id} has no issue")));
+    }
     if existing.state == "passed" {
         let issue_ready = issue_ready(conn, &existing.issue)?;
         return Ok(GateResolution {
@@ -228,8 +240,8 @@ pub fn resolve_gate(conn: &mut Connection, gate_id: &str, now: &str) -> Result<G
 }
 
 /// One gate by its exact id, or `None` when no `Gate` node carries the name.
-/// An orphan gate (no `GATES` edge, reported by `doctor`) resolves with an
-/// empty `issue`.
+/// An orphan gate (no `GATES` edge) reads with an empty `issue`; `resolve_gate`
+/// refuses it with exit 6 (`gate <id> has no issue`).
 fn read_gate(conn: &mut Connection, gate_id: &str) -> Result<Option<Gate>> {
     let rows = run(
         conn,
@@ -242,11 +254,12 @@ fn read_gate(conn: &mut Connection, gate_id: &str) -> Result<Option<Gate>> {
     Ok(rows.rows.first().and_then(|row| gate_from_row(row)))
 }
 
-/// True when the resolved issue `issue_id` has no readiness reason left
-/// (`readiness::blocked_issues` lists every open issue that has one).
+/// True when the resolved issue `issue_id` is in the ready frontier: open and
+/// with no remaining readiness reason ([`crate::readiness::ready_issues`]).
 fn issue_ready(conn: &mut Connection, issue_id: &str) -> Result<bool> {
-    let blocked = crate::readiness::blocked_issues(conn)?;
-    Ok(!blocked.iter().any(|blocked| blocked.digest.id == issue_id))
+    Ok(crate::readiness::ready_issues(conn, None)?
+        .iter()
+        .any(|digest| digest.id == issue_id))
 }
 
 fn gate_from_row(row: &[Value]) -> Option<Gate> {
@@ -294,17 +307,6 @@ fn check_issue_open(conn: &mut Connection, issue_id: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Resolve a `gate` command's issue argument: a Wisp id is refused before any
-/// lookup (a Wisp is never an Issue, so it would otherwise read as a missing
-/// issue) with the documented `gates are for issues` message.
-fn resolve_gate_issue(conn: &mut Connection, input: &str, mode: IdMode) -> Result<String> {
-    let needle = input.to_ascii_lowercase();
-    if structural_shape_reason("Wisp", &needle).is_none() {
-        return Err(Error::Validation("gates are for issues".to_string()));
-    }
-    resolve_issue_id(conn, input, mode)
 }
 
 /// True when a `Gate` node already carries this name.

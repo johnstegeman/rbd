@@ -131,11 +131,16 @@ fn seed_store(f: &Fixture) {
         )?;
 
         // dddd is blocked by a blocker, eeee by a pending gate, and ffff is
-        // closed under a pending gate that must not count in gates_pending.
+        // closed under a pending gate that must not count in gates_pending;
+        // aaaa carries a passed gate that must not count either.
         rbd_core::dep_add(conn, "rbd-cccc", "blocks", "rbd-dddd", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-eeee", Some("owner review"), "human", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-ffff", None, "human", "ada", AT)?;
         rbd_core::close_issue(conn, "rbd-ffff", Some("done"), AT)?;
+        // A gate resolved to passed on an open issue: only `state = 'pending'`
+        // counts in gates_pending, so this one is excluded too.
+        let passed_gate = rbd_core::add_gate(conn, "rbd-aaaa", None, "human", "ada", AT)?;
+        rbd_core::resolve_gate(conn, &passed_gate.id, AT)?;
 
         // Three comments on two issues.
         rbd_core::add_comment(conn, "rbd-aaaa", "first", "ada", AT)?;

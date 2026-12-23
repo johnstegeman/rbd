@@ -14,15 +14,27 @@ use crate::error::{Error, Result};
 use crate::gates::all_gates;
 use crate::issues::{list_of_strings, opt_i64, opt_str, run, DEFAULT_PRIORITY, DEFAULT_TYPE};
 
-/// The bd `type` of a dependency edge, or `None` for an edge that is not a
-/// dependency (`GATES` and `ON` are not exported as dependencies).
-fn dependency_type(edge_type: &str) -> Option<&'static str> {
+/// The deps name of an exported edge label, or `None` for an edge that is not
+/// a dependency (`GATES` and `ON` are not exported as dependencies).
+fn dependency_name(edge_type: &str) -> Option<&'static str> {
     Some(match edge_type {
         "BLOCKS" => "blocks",
-        "WAITS_FOR" => "waits-for",
-        "PARENT_OF" => "parent-child",
+        "WAITS_FOR" => "waits_for",
+        "PARENT_OF" => "parent_of",
         "RELATED" => "related",
-        "DISCOVERED_FROM" => "discovered-from",
+        "DISCOVERED_FROM" => "discovered_from",
+        _ => return None,
+    })
+}
+
+/// The bd `type` name of a deps name, or `None` when export has no mapping.
+fn bd_dependency_type(dep_name: &str) -> Option<&'static str> {
+    Some(match dep_name {
+        "blocks" => "blocks",
+        "waits_for" => "waits-for",
+        "parent_of" => "parent-child",
+        "related" => "related",
+        "discovered_from" => "discovered-from",
         _ => return None,
     })
 }
@@ -31,20 +43,27 @@ fn dependency_type(edge_type: &str) -> Option<&'static str> {
 /// (`issue_id`, the dependent), the issue it points at (`depends_on_id`) and
 /// the bd type name.
 ///
-/// `BLOCKS a->b` and `PARENT_OF p->c` store the dependency-to-dependent
-/// direction, so their ends are reversed; `WAITS_FOR w->x`, `RELATED` and
-/// `DISCOVERED_FROM` already point from the dependent to the other end.
+/// The three precedence types (`blocks`, `waits_for`, `parent_of`) derive the
+/// pair through [`crate::deps::precedence_edge`] and emit `(second, first)`:
+/// `precedence_edge` yields `(before, after)`, so the second is the dependent
+/// (`issue_id`) and the first is what it depends on. `related` and
+/// `discovered_from` already point from the dependent to the other end and
+/// are kept forward.
 fn dependency_ends(
     edge_type: &str,
     from: &str,
     to: &str,
 ) -> Option<(String, String, &'static str)> {
-    let bd_type = dependency_type(edge_type)?;
-    let (issue_id, depends_on_id) = match edge_type {
-        "BLOCKS" | "PARENT_OF" => (to, from),
-        _ => (from, to),
+    let dep_name = dependency_name(edge_type)?;
+    let bd_type = bd_dependency_type(dep_name)?;
+    let (issue_id, depends_on_id) = match dep_name {
+        "blocks" | "waits_for" | "parent_of" => {
+            let (first, second) = crate::deps::precedence_edge(dep_name, from, to)?;
+            (second, first)
+        }
+        _ => (from.to_string(), to.to_string()),
     };
-    Some((issue_id.to_string(), depends_on_id.to_string(), bd_type))
+    Some((issue_id, depends_on_id, bd_type))
 }
 
 /// The line shape of an issue, and of a wisp (the same shape with
@@ -362,5 +381,15 @@ mod tests {
         // GATES and ON are not dependencies.
         assert_eq!(dependency_ends("GATES", "g", "a"), None);
         assert_eq!(dependency_ends("ON", "c", "a"), None);
+    }
+
+    #[test]
+    fn every_dep_type_has_a_bd_export_type() {
+        for dep_name in crate::deps::DEP_TYPES {
+            assert!(
+                bd_dependency_type(dep_name).is_some(),
+                "deps::DEP_TYPES names {dep_name:?} with no bd export type"
+            );
+        }
     }
 }

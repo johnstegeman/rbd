@@ -761,7 +761,10 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&comments).to_json());
     } else {
-        for comment in &comments {
+        for (index, comment) in comments.iter().enumerate() {
+            if index > 0 {
+                println!();
+            }
             print_comment(comment);
         }
     }
@@ -1030,7 +1033,10 @@ fn cmd_recall(cli: &Cli, key: &str) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&memory).to_json());
     } else {
-        println!("{}", memory.text);
+        print!("{}", memory.text);
+        if !memory.text.ends_with('\n') {
+            println!();
+        }
     }
     Ok(0)
 }
@@ -1175,37 +1181,58 @@ fn cmd_export(
         text.push('\n');
     }
     match output {
-        Some(path) if path != Path::new("-") => {
-            std::fs::write(path, text.as_bytes()).map_err(|err| {
-                Error::Unexpected(format!("cannot write {}: {err}", path.display()))
-            })?;
-        }
+        Some(path) if path != Path::new("-") => write_atomic(path, text.as_bytes())?,
         _ => print!("{text}"),
     }
     Ok(0)
 }
 
+/// Write `bytes` to `path` through a sibling temporary file in the same
+/// directory and rename it into place, so an existing destination is never
+/// truncated by a failed write.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        Error::Unexpected(format!(
+            "cannot write {}: the path has no file name",
+            path.display()
+        ))
+    })?;
+    let mut temp_name = file_name.to_os_string();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp_path = parent.join(temp_name);
+    if let Err(err) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(Error::Unexpected(format!(
+            "cannot write {}: {err}",
+            path.display()
+        )));
+    }
+    if let Err(err) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(Error::Unexpected(format!(
+            "cannot write {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// `rbd wisp create`: one transaction under the exclusive lock; the text form
 /// prints the id, `--json` the digest. The free-text flags accept `-` for
 /// stdin.
-fn cmd_wisp_create(cli: &Cli, new: NewIssue) -> Result<u8, Error> {
+fn cmd_wisp_create(cli: &Cli, mut new: NewIssue) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let description = opt_read_text(new.description)?;
-    let design = opt_read_text(new.design)?;
-    let acceptance = opt_read_text(new.acceptance)?;
-    let notes = opt_read_text(new.notes)?;
-    let new = NewIssue {
-        title: new.title,
-        type_: new.type_,
-        priority: new.priority,
-        description,
-        design,
-        acceptance,
-        notes,
-        parent: None,
-        labels: new.labels,
-        external_ref: None,
-    };
+    new.title = read_text(&new.title)?;
+    new.description = opt_read_text(new.description)?;
+    new.design = opt_read_text(new.design)?;
+    new.acceptance = opt_read_text(new.acceptance)?;
+    new.notes = opt_read_text(new.notes)?;
+    new.parent = None;
+    new.external_ref = None;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| {
@@ -1592,7 +1619,11 @@ fn print_comment(comment: &Comment) {
     let first = comment.text.lines().next().unwrap_or("");
     println!("{} {}: {}", comment.created_at, comment.author, first);
     for line in comment.text.lines() {
-        println!("  {line}");
+        if line.is_empty() {
+            println!();
+        } else {
+            println!("  {line}");
+        }
     }
 }
 /// The text form of `wisp show`: one `label: value` line per set property,
@@ -1654,19 +1685,19 @@ fn print_gc(outcome: &GcOutcome) {
 
 /// The text form of `stats`: one `key: value` line per top-level field, the
 /// nested counts as `name=count` pairs (`by_type`'s types in key order).
-fn print_stats(stats: &Stats) {
+fn print_stats(counts: &Stats) {
     println!(
         "issues: open={} in_progress={} blocked={} deferred={} closed={} total={}",
-        stats.issues.open,
-        stats.issues.in_progress,
-        stats.issues.blocked,
-        stats.issues.deferred,
-        stats.issues.closed,
-        stats.issues.total
+        counts.issues.open,
+        counts.issues.in_progress,
+        counts.issues.blocked,
+        counts.issues.deferred,
+        counts.issues.closed,
+        counts.issues.total
     );
-    println!("ready: {}", stats.ready);
-    println!("blocked_by_reasons: {}", stats.blocked_by_reasons);
-    let pairs: Vec<String> = stats
+    println!("ready: {}", counts.ready);
+    println!("blocked_by_reasons: {}", counts.blocked_by_reasons);
+    let pairs: Vec<String> = counts
         .by_type
         .iter()
         .map(|(type_, count)| format!("{type_}={count}"))
@@ -1676,12 +1707,12 @@ fn print_stats(stats: &Stats) {
     } else {
         println!("by_type: {}", pairs.join(" "));
     }
-    println!("gates_pending: {}", stats.gates_pending);
-    println!("comments: {}", stats.comments);
-    println!("memories: {}", stats.memories);
+    println!("gates_pending: {}", counts.gates_pending);
+    println!("comments: {}", counts.comments);
+    println!("memories: {}", counts.memories);
     println!(
         "wisps: open={} closed={}",
-        stats.wisps.open, stats.wisps.closed
+        counts.wisps.open, counts.wisps.closed
     );
 }
 

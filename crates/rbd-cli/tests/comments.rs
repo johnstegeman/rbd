@@ -236,6 +236,16 @@ fn show_carries_comments_only_with_the_flag_and_counts_them() {
     assert_eq!(data["comments"], serde_json::json!([]));
     assert_eq!(data["comment_count"], 0);
 
+    // The text form adds no blank line when there are no comments.
+    let plain = run_as(&f, &cwd, &["show", &issue], "ada");
+    plain.ok();
+    let empty_with_flag = run_as(&f, &cwd, &["show", &issue, "--comments"], "ada");
+    empty_with_flag.ok();
+    assert_eq!(
+        empty_with_flag.stdout, plain.stdout,
+        "no comments adds no blank line to the text form"
+    );
+
     let first = add_comment(&f, &cwd, &issue, "first comment", "ada");
     sleep(Duration::from_millis(5));
     let second = add_comment(&f, &cwd, &issue, "second comment", "grace");
@@ -261,6 +271,20 @@ fn show_carries_comments_only_with_the_flag_and_counts_them() {
     assert_eq!(comments[1]["issue"], issue.as_str());
     assert_eq!(comments[1]["author"], "grace");
     assert_eq!(comments[1]["text"], "second comment");
+
+    // The text form shows each comment as a blank line, its header line and
+    // the indented text.
+    let text = run_as(&f, &cwd, &["show", &issue, "--comments"], "ada");
+    text.ok();
+    let second_created = comments[1]["created_at"].as_str().expect("created_at");
+    let expected = format!(
+        "\n\n{created_at} ada: first comment\n  first comment\n\n{second_created} grace: second comment\n  second comment\n"
+    );
+    assert!(
+        text.stdout.contains(&expected),
+        "comment blocks in the text form: {:?}",
+        text.stdout
+    );
 }
 
 #[test]
@@ -342,7 +366,7 @@ fn comment_list_text_output_and_id_rules() {
     let run = run_as(&f, &cwd, &["comment", "list", &issue], "ada");
     run.ok();
     let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines.len(), 7, "{lines:?}");
     let first_created = list[0]["created_at"].as_str().expect("created_at");
     let second_created = list[1]["created_at"].as_str().expect("created_at");
     assert_eq!(
@@ -352,6 +376,7 @@ fn comment_list_text_output_and_id_rules() {
             "  first line".to_string(),
             "  second line".to_string(),
             "  third line".to_string(),
+            String::new(),
             format!("{second_created} grace: a one-liner"),
             "  a one-liner".to_string(),
         ]

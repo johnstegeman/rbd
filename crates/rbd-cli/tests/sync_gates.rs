@@ -16,18 +16,6 @@ use std::time::Duration;
 use rbd_core::read_conflicts;
 use serde_json::Value;
 
-/// The gate objects of `rbd --json gate list <extra...>`, in order.
-fn gate_list(f: &Fixture, cwd: &Path, extra: &[&str]) -> Vec<Value> {
-    let mut args = vec!["--json", "gate", "list"];
-    args.extend_from_slice(extra);
-    let run = run_as(f, cwd, &args, ACTOR_A);
-    run.ok();
-    run.json()["data"]
-        .as_array()
-        .unwrap_or_else(|| panic!("gate list data is not an array: {}", run.stdout))
-        .clone()
-}
-
 /// The ids of `show --json`'s inbound `GATES` edges for one issue.
 fn gate_edges(f: &Fixture, cwd: &Path, issue: &str) -> Vec<Value> {
     show(f, cwd, issue)["edges"]["GATES"]["in"]
@@ -78,7 +66,6 @@ fn a_gate_added_on_one_clone_is_visible_and_resolvable_on_the_other() {
 
     // B resolves the gate and both sync: A sees it passed with the same
     // `checked_at`, and the issue is ready again in both clones.
-    sleep(Duration::from_millis(5));
     let run = run_as(&f, &c.b, &["--json", "gate", "resolve", &gate_id], ACTOR_B);
     run.ok();
     let resolved = run.json()["data"].clone();
@@ -168,12 +155,12 @@ fn both_clones_resolving_the_same_gate_converge_without_a_conflict_record() {
         "B resolved the later of the two: A {clock_a}, B {clock_b}"
     );
 
-    // A publishes first, B merges A's resolve through the driver and
-    // publishes the merge, then A catches up.
-    sync_ok(&f, &c.a, ACTOR_A);
+    // B publishes first; A merges B's later clock through the driver as the
+    // `theirs` side and publishes the merge, then B catches up.
     sync_ok(&f, &c.b, ACTOR_B);
     sync_ok(&f, &c.a, ACTOR_A);
     sync_ok(&f, &c.b, ACTOR_B);
+    sync_ok(&f, &c.a, ACTOR_A);
     c.assert_converged(&f, "the same gate resolved on both clones");
 
     // The Gate status group comes whole from the side with the later note

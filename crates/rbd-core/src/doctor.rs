@@ -32,7 +32,8 @@ use crate::lock::{self, LockDeadline};
 use crate::store::{map_relate_error, open_store, open_within, OpenMode, Store};
 use crate::time::parse_rfc3339_millis;
 use crate::validate::{
-    node_names, note_files, validate_store, CLAIM_LABELS, DURABLE_LABELS, NOTE_LABELS,
+    claim_inconsistency, node_names, note_files, validate_store, CLAIM_LABELS, DURABLE_LABELS,
+    NOTE_LABELS,
 };
 /// How many days an `in_progress` claim may stand before `stale_claims` warns.
 pub const DEFAULT_STALE_DAYS: i64 = 14;
@@ -301,6 +302,9 @@ fn validation_fix(
 /// `doctor --fix` holds the exclusive `.rbd/lock`, so this is the only rbd
 /// writer; relate's write-write conflict against an outside relate writer
 /// still retries the whole attempt like [`crate::store::with_store_write`].
+/// A conflict that arrives after a commit has already applied the repair
+/// yields no records on the retry for that already-applied repair, matching
+/// `with_store_write`.
 fn validate_once(
     data: &Path,
     prefix: &str,
@@ -974,12 +978,13 @@ fn claims_check(conn: &mut Connection) -> Result<Check> {
             };
             let status = row.get(1).and_then(opt_str).unwrap_or_default();
             let claimed = row.get(2).and_then(opt_str).is_some();
-            match (status.as_str(), claimed) {
-                ("open", true) => problems.push(format!("{id} is open but carries a claim")),
-                ("in_progress", false) => {
-                    problems.push(format!("{id} is in_progress with no claim"))
-                }
-                _ => {}
+            if claim_inconsistency(&status, claimed).is_some() {
+                let problem = if status == "open" {
+                    format!("{id} is open but carries a claim")
+                } else {
+                    format!("{id} is in_progress with no claim")
+                };
+                problems.push(problem);
             }
         }
     }
@@ -1014,40 +1019,51 @@ fn stale_claims_check(conn: &mut Connection, stale_days: i64, now: &str) -> Resu
         ));
     };
     let threshold = i128::from(stale_days) * 86_400_000;
-    let rows = run(
-        conn,
-        "MATCH (i:Issue) WHERE i.status = 'in_progress' RETURN i.name, i.claimed_at",
-        BTreeMap::new(),
-    )?;
     let mut stale: Vec<String> = Vec::new();
-    for row in &rows.rows {
-        let Some(id) = row.first().and_then(opt_str) else {
-            continue;
-        };
-        let Some(claimed_at) = row.get(1).and_then(opt_str) else {
-            continue;
-        };
-        let Some(claimed_ms) = parse_rfc3339_millis(&claimed_at) else {
-            continue;
-        };
-        let age = now_ms as i128 - claimed_ms as i128;
-        if age > threshold {
-            stale.push(id);
+    let mut unparsed = 0usize;
+    for label in CLAIM_LABELS {
+        let rows = run(
+            conn,
+            &format!(
+                "MATCH (n:{label}) WHERE n.status = 'in_progress' RETURN n.name, n.claimed_at"
+            ),
+            BTreeMap::new(),
+        )?;
+        for row in &rows.rows {
+            let Some(id) = row.first().and_then(opt_str) else {
+                continue;
+            };
+            let Some(claimed_at) = row.get(1).and_then(opt_str) else {
+                continue;
+            };
+            let Some(claimed_ms) = parse_rfc3339_millis(&claimed_at) else {
+                unparsed += 1;
+                continue;
+            };
+            let age = now_ms as i128 - claimed_ms as i128;
+            if age > threshold {
+                stale.push(id);
+            }
         }
     }
     stale.sort();
+    let unparsed_note = if unparsed > 0 {
+        format!("; {unparsed} in-progress claim(s) have an unparseable claimed_at")
+    } else {
+        String::new()
+    };
     if stale.is_empty() {
         Ok(Check::new(
             "stale_claims",
             CheckStatus::Ok,
-            format!("no in-progress claim is older than {stale_days} day(s)"),
+            format!("no in-progress claim is older than {stale_days} day(s){unparsed_note}"),
         ))
     } else {
         Ok(Check::new(
             "stale_claims",
             CheckStatus::Warn,
             format!(
-                "{} in-progress claim(s) older than {stale_days} day(s): {}",
+                "{} in-progress claim(s) older than {stale_days} day(s): {}{unparsed_note}",
                 stale.len(),
                 listed(&stale)
             ),
@@ -1133,7 +1149,7 @@ fn conflicts_check(store: &Path) -> Check {
         }
         Err(err) => Check::new(
             "conflicts",
-            CheckStatus::Warn,
+            CheckStatus::Error,
             format!("cannot read conflicts.jsonl: {}", err.message()),
         ),
     }
@@ -1170,8 +1186,11 @@ pub fn clear_conflicts(store: &Path) -> Result<usize> {
         None
     };
     let path = conflicts_path(store);
-    let count = match std::fs::read_to_string(&path) {
-        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).count(),
+    let count = match std::fs::read(&path) {
+        Ok(bytes) => bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.iter().all(|byte| byte.is_ascii_whitespace()))
+            .count(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
         Err(err) => {
             return Err(Error::Unexpected(format!(

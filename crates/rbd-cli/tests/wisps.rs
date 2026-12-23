@@ -710,3 +710,29 @@ fn wisp_gc_rejects_a_bad_age_with_exit_2() {
         .to_string();
     assert!(message.contains("--age"), "{message}");
 }
+
+#[test]
+fn wisp_list_orders_by_priority_then_created_at_then_id() {
+    let (f, cwd) = store("wisp-order");
+    let p2_first = create_wisp_json(&f, &cwd, &["First two", "-p", "2"], "ada")["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let p1 = create_wisp_json(&f, &cwd, &["Later one", "-p", "1"], "ada")["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let p2_second = create_wisp_json(&f, &cwd, &["Second two", "-p", "2"], "ada")["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+
+    // Priority first, then `created_at`, then id: the P1 wisp leads, and the
+    // two P2 wisps keep their creation order.
+    assert_eq!(
+        wisp_ids(&f, &cwd, &[], "ada"),
+        vec![p1, p2_first, p2_second]
+    );
+}

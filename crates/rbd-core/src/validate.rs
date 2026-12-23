@@ -52,6 +52,16 @@ pub(crate) const DURABLE_LABELS: [&str; 4] = ["Issue", "Gate", "Comment", "Memor
 /// labels that carry the Issue property model.
 pub(crate) const CLAIM_LABELS: [&str; 2] = ["Issue", "Wisp"];
 
+/// The status a claim-field inconsistency should normalise to, or `None` when
+/// the claim fields and status agree: a claim on an `open` node makes it
+/// `in_progress`, and an `in_progress` node with no claim becomes `open`.
+pub(crate) fn claim_inconsistency(status: &str, claimed: bool) -> Option<&'static str> {
+    match (status, claimed) {
+        ("open", true) => Some("in_progress"),
+        ("in_progress", false) => Some("open"),
+        _ => None,
+    }
+}
 /// Rule 3's scheduling edge types as `(relationship label, dep type)`. The
 /// dep type is the name [`precedence_edge`] takes.
 const SCHEDULING: [(&str, &str); 3] = [
@@ -504,10 +514,8 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
             .collect();
         nodes.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, status, claimed_by, claimed_at) in nodes {
-            let fixed = match (status.as_str(), claimed_by.is_some()) {
-                ("open", true) => "in_progress",
-                ("in_progress", false) => "open",
-                _ => continue,
+            let Some(fixed) = claim_inconsistency(&status, claimed_by.is_some()) else {
+                continue;
             };
             run(
                 conn,

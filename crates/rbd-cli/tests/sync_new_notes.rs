@@ -13,40 +13,11 @@ mod common;
 
 use common::*;
 
-use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
 use rbd_core::read_conflicts;
 use serde_json::Value;
-
-/// One issue's comments as `rbd --json comment list` returns them.
-fn comments(f: &Fixture, cwd: &Path, issue: &str) -> Vec<Value> {
-    let args = vec![
-        "--json".to_string(),
-        "comment".to_string(),
-        "list".to_string(),
-        issue.to_string(),
-    ];
-    let output = f
-        .rbd(&args, cwd, &f.home, &[])
-        .expect("run rbd comment list");
-    let run = Run::from_output(output);
-    run.ok();
-    run.json()["data"]
-        .as_array()
-        .unwrap_or_else(|| panic!("comment list data is not an array: {}", run.stdout))
-        .clone()
-}
-
-/// One memory as `rbd --json recall` returns it.
-fn recall(f: &Fixture, cwd: &Path, key: &str) -> Value {
-    let args = vec!["--json".to_string(), "recall".to_string(), key.to_string()];
-    let output = f.rbd(&args, cwd, &f.home, &[]).expect("run rbd recall");
-    let run = Run::from_output(output);
-    run.ok();
-    run.json()["data"].clone()
-}
 
 /// A's comment, and the one B adds five milliseconds later.
 const COMMENT_A: &str = "A: looks good from here";
@@ -103,8 +74,14 @@ fn two_clones_commenting_on_one_issue_keep_both_comments() {
 
     c.assert_converged(&f, "comments on one issue");
 
-    let list_a = comments(&f, &c.a, &id);
-    let list_b = comments(&f, &c.b, &id);
+    let list_a = ok_json(&f, &c.a, &["comment", "list", &id])["data"]
+        .as_array()
+        .expect("comments array")
+        .clone();
+    let list_b = ok_json(&f, &c.b, &["comment", "list", &id])["data"]
+        .as_array()
+        .expect("comments array")
+        .clone();
     assert_eq!(
         list_a, list_b,
         "both clones list the same comments in the same order"
@@ -141,7 +118,8 @@ fn two_clones_remembering_the_same_key_keep_the_later_text() {
         ACTOR_A,
     )
     .ok();
-    let clock_a = recall(&f, &c.a, "shared")["updated_at"]
+    let memory_a = ok_json(&f, &c.a, &["recall", "shared"]);
+    let clock_a = memory_a["data"]["updated_at"]
         .as_str()
         .expect("A's updated_at")
         .to_string();
@@ -153,7 +131,8 @@ fn two_clones_remembering_the_same_key_keep_the_later_text() {
         ACTOR_B,
     )
     .ok();
-    let clock_b = recall(&f, &c.b, "shared")["updated_at"]
+    let memory_b = ok_json(&f, &c.b, &["recall", "shared"]);
+    let clock_b = memory_b["data"]["updated_at"]
         .as_str()
         .expect("B's updated_at")
         .to_string();
@@ -174,10 +153,13 @@ fn two_clones_remembering_the_same_key_keep_the_later_text() {
 
     // The later text wins in both clones, with `updated_at` the max clock.
     for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
-        let memory = recall(&f, cwd, "shared");
-        assert_eq!(memory["text"], MEMORY_B, "{name}: the later text wins");
+        let memory = ok_json(&f, cwd, &["recall", "shared"]);
         assert_eq!(
-            memory["updated_at"], clock_b,
+            memory["data"]["text"], MEMORY_B,
+            "{name}: the later text wins"
+        );
+        assert_eq!(
+            memory["data"]["updated_at"], clock_b,
             "{name}: `updated_at` is the max of the two clocks"
         );
     }
@@ -204,7 +186,7 @@ fn two_clones_remembering_the_same_key_keep_the_later_text() {
         "the fast-forwarded clone records no conflict"
     );
 
-    // A Memory note carries no `created_by` line in either clone.
+    // A Memory note carries no `created_by` or `created_at` line in either clone.
     for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
         let tree = read_tree(data);
         let bytes = tree
@@ -212,8 +194,10 @@ fn two_clones_remembering_the_same_key_keep_the_later_text() {
             .unwrap_or_else(|| panic!("{name}: Memory/shared.md is missing"));
         let text = std::str::from_utf8(bytes).expect("the memory note is UTF-8");
         assert!(
-            !text.lines().any(|line| line.starts_with("created_by")),
-            "{name}: a Memory note carries no `created_by` line: {text}"
+            !text
+                .lines()
+                .any(|line| line.starts_with("created_by") || line.starts_with("created_at")),
+            "{name}: a Memory note carries no `created_by` or `created_at` line: {text}"
         );
     }
 }

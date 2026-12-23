@@ -208,7 +208,12 @@ fn export_golden_matches_the_fixed_store() {
     let (f, cwd) = store("export-golden");
     seed_golden_store(&f);
 
-    let run = run_as(&f, &cwd, &["export", "--include-wisps"], "ada");
+    let run = run_as(
+        &f,
+        &cwd,
+        &["export", "--format", "jsonl", "--include-wisps"],
+        "ada",
+    );
     run.ok();
     compare_golden("RBD_BLESS_EXPORT", "export", "export.jsonl", &run.stdout);
 
@@ -423,6 +428,36 @@ fn export_output_file_matches_stdout_and_a_bad_path_writes_nothing() {
         "`--output <path>` writes the same bytes as stdout"
     );
 
+    // With `--json` and a successful `--output <path>`, stdout is empty and
+    // the file holds the same bytes as plain stdout.
+    let json_path = out_dir.join("export-json.jsonl");
+    let json_path_arg = json_path
+        .to_str()
+        .expect("the output path is UTF-8")
+        .to_string();
+    let json_to_file = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "export",
+            "--include-wisps",
+            "--output",
+            &json_path_arg,
+        ],
+        "ada",
+    );
+    json_to_file.ok();
+    assert_eq!(
+        json_to_file.stdout, "",
+        "`--json` with `--output <path>` prints nothing to stdout"
+    );
+    assert_eq!(
+        std::fs::read(&json_path).expect("read the exported JSON file"),
+        stdout_run.stdout.as_bytes(),
+        "`--json` with `--output <path>` writes the same bytes as plain stdout"
+    );
+
     // `--output -` is stdout.
     let dash = run_as(
         &f,
@@ -492,4 +527,31 @@ fn export_of_an_empty_store_writes_nothing() {
     run.ok();
     assert_eq!(run.stdout, "", "an empty store exports no lines");
     assert_eq!(run.stderr, "");
+}
+
+#[test]
+fn bare_gate_and_comment_nodes_export_with_a_null_issue() {
+    let (f, cwd) = store("export-bare");
+    let data = f.path("ws/.rbd/data");
+    rbd_core::with_store_write(&data, |conn| {
+        insert_node(conn, "Gate", &[("name", text("gate-bare"))])?;
+        insert_node(conn, "Comment", &[("name", text("cmt-bare"))])?;
+        Ok(())
+    })
+    .expect("seed bare gate and comment nodes");
+
+    let run = run_as(&f, &cwd, &["export"], "ada");
+    run.ok();
+    let lines: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["kind"], "gate");
+    assert_eq!(lines[0]["id"], "gate-bare");
+    assert!(lines[0]["issue"].is_null(), "{lines:?}");
+    assert_eq!(lines[1]["kind"], "comment");
+    assert_eq!(lines[1]["id"], "cmt-bare");
+    assert!(lines[1]["issue"].is_null(), "{lines:?}");
 }

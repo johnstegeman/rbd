@@ -306,6 +306,8 @@ pub fn delete_wisp(conn: &mut Connection, input: &str) -> Result<()> {
 /// is older than `age`. `in_progress` and `deferred` wisps are never
 /// candidates. Nothing is deleted unless `force` is set. `age_text` is the
 /// caller's `--age` label, echoed back as [`GcOutcome.age`] exactly as given.
+/// A wisp whose `closed_at` or `updated_at` is missing or not a fixed-width
+/// millisecond RFC 3339 timestamp is skipped and never collected.
 pub fn wisp_gc(
     conn: &mut Connection,
     age: Duration,
@@ -366,11 +368,13 @@ pub fn wisp_gc(
 
 /// Resolve a wisp-id argument through the one helper every wisp command uses.
 ///
-/// A well-formed full id (`<prefix>-w-<hash>`) matches exactly or not at all
-/// (exit 3). Otherwise the argument must carry the `w-` marker and at least
-/// [`MIN_HASH_LEN`] characters after it: a suffix of the id such as
-/// `w-abcd` or `-w-abcd` abbreviates the hash like an issue read, with an
-/// unambiguous match resolving (several matches are exit 6 naming the
+/// A well-formed full id (`<prefix>-w-<hash>`) with the store's own prefix
+/// matches exactly or not at all (exit 3). Otherwise the argument must carry
+/// the `w-` marker and at least [`MIN_HASH_LEN`] characters after it: a suffix
+/// of the id such as `w-abcd` or `-w-abcd` abbreviates the hash like an issue
+/// read, and a dash-truncated prefix such as `bd-w-abcd1` abbreviates both the
+/// prefix and the hash (the prefix part is a suffix of the id's prefix), with
+/// an unambiguous match resolving (several matches are exit 6 naming the
 /// candidates; no match is exit 3). A bare hash is not a valid wisp reference
 /// (exit 6).
 pub(crate) fn resolve_wisp_id(conn: &mut Connection, input: &str) -> Result<String> {
@@ -384,7 +388,16 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str) -> Result<String> {
         if ids.contains(&needle) {
             return Ok(needle);
         }
-        return Err(Error::NotFound(format!("wisp {input} not found")));
+        // A full-id-shaped argument with the store's own prefix matches
+        // exactly or not at all; a dash-truncated prefix is a suffix
+        // abbreviation and falls through below.
+        let store_prefix = ids
+            .iter()
+            .find_map(|id| id.rsplit_once("-w-").map(|(prefix, _)| prefix));
+        let prefix_part = needle.rsplit_once("-w-").map(|(prefix, _)| prefix);
+        if store_prefix.is_some() && store_prefix == prefix_part {
+            return Err(Error::NotFound(format!("wisp {input} not found")));
+        }
     }
     let Some((prefix_part, hash_needle)) = wisp_suffix_parts(&needle) else {
         return Err(Error::Validation(format!(
@@ -548,6 +561,11 @@ mod tests {
         );
         assert_eq!(
             resolve_wisp_id_in(&store, "-w-abcd1").unwrap(),
+            "rbd-w-abcd1"
+        );
+        // A dash-truncated prefix abbreviates the prefix too.
+        assert_eq!(
+            resolve_wisp_id_in(&store, "bd-w-abcd1").unwrap(),
             "rbd-w-abcd1"
         );
         assert_eq!(resolve_wisp_id_in(&store, "w-zzzz").unwrap(), "rbd-w-zzzz");

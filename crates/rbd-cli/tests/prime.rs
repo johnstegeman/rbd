@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use common::{compare_golden, insert_issue, run_as, Fixture};
+use common::{compare_golden, create_issue, insert_issue, run_as, Fixture};
 /// A timestamp used for every seeded row: `prime` prints no timestamps, and
 /// fixed timestamps keep the seeded graph identical on every run.
 const AT: &str = "2026-01-01T00:00:00.000Z";
@@ -311,6 +311,9 @@ fn prime_on_an_empty_store_prints_the_workspace_counts_and_rules_only() {
 fn prime_json_reports_the_seeded_store() {
     let (f, cwd) = project("prime-json");
     seed_golden_store(&f);
+    // One extra issue created through the CLI (its id and clocks are random)
+    // appears in `counts.open` and in `ready`.
+    let created = create_issue(&f, &cwd, "Created after the seed", "ada");
     let run = run_as(&f, &cwd, &["--json", "prime"], "ada");
     run.ok();
     let data = run.json()["data"].clone();
@@ -320,8 +323,8 @@ fn prime_json_reports_the_seeded_store() {
     assert_eq!(
         data["counts"],
         serde_json::json!({
-            "open": 5,
-            "ready": 3,
+            "open": 6,
+            "ready": 4,
             "blocked": 2,
             "in_progress": 3,
             "gates_pending": 1,
@@ -341,7 +344,11 @@ fn prime_json_reports_the_seeded_store() {
         .iter()
         .map(|digest| digest["id"].as_str().expect("id"))
         .collect();
-    assert_eq!(ready_ids, ["rbd-dddd", "rbd-cccc", "rbd-gggg"]);
+    assert_eq!(ready_ids.len(), 4, "{ready_ids:?}");
+    assert_eq!(&ready_ids[..3], ["rbd-dddd", "rbd-cccc", "rbd-gggg"]);
+    assert_eq!(ready_ids[3], created.as_str());
+    assert_eq!(data["counts"]["open"], 6);
+    assert_eq!(data["counts"]["ready"], 4);
     let memories = data["memories"]["shown"].as_array().expect("shown");
     assert_eq!(memories.len(), 2);
     assert_eq!(memories[0]["key"], "zebra-notes");

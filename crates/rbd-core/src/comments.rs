@@ -10,8 +10,10 @@ use relate::Connection;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::ids::{mint_short_id, random_nonce, structural_shape_reason};
-use crate::issues::{opt_str, params, resolve_issue_id, run, text as str_value, IdMode};
+use crate::ids::{mint_short_id, random_nonce};
+use crate::issues::{
+    opt_i64, opt_str, params, resolve_issue_id_refusing_wisp, run, text as str_value, IdMode,
+};
 
 /// The longest comment text, in bytes.
 pub const MAX_COMMENT_BYTES: usize = 65536;
@@ -38,7 +40,9 @@ pub struct Comment {
 /// Add a comment to an issue inside the caller's write transaction.
 ///
 /// The issue resolves with the write rules (the full id or an exact bare
-/// hash); a Wisp id is exit 6 (`comments are for issues`) and a missing issue
+/// hash); a Wisp id is exit 6 (`comments are for issues`)
+/// (the check is shape-only, so a foreign-prefix `<x>-w-<hash>` id is
+/// deliberately reported as a wisp too), and a missing issue
 /// exit 3. Empty or whitespace-only text, and text over
 /// [`MAX_COMMENT_BYTES`] bytes, is exit 6. A closed issue accepts comments and
 /// nothing is set on the issue, so `updated_at` never moves and a comment
@@ -51,7 +55,8 @@ pub fn add_comment(
     actor: &str,
     now: &str,
 ) -> Result<Comment> {
-    let issue_id = resolve_comment_issue(conn, issue, IdMode::Write)?;
+    let issue_id =
+        resolve_issue_id_refusing_wisp(conn, issue, IdMode::Write, "comments are for issues")?;
     check_text(text)?;
     for attempt in 0..ID_ATTEMPTS {
         let id = mint_short_id(
@@ -96,7 +101,8 @@ pub fn add_comment(
 /// The issue resolves with the read rules (abbreviations allowed); a Wisp id
 /// is exit 6 (`comments are for issues`) and a missing issue exit 3.
 pub fn list_comments(conn: &mut Connection, issue: &str) -> Result<Vec<Comment>> {
-    let issue_id = resolve_comment_issue(conn, issue, IdMode::Read)?;
+    let issue_id =
+        resolve_issue_id_refusing_wisp(conn, issue, IdMode::Read, "comments are for issues")?;
     read_comments(conn, &issue_id)
 }
 
@@ -112,14 +118,12 @@ pub(crate) fn read_comments(conn: &mut Connection, issue_id: &str) -> Result<Vec
     let mut comments: Vec<Comment> = rows
         .rows
         .iter()
-        .filter_map(|row| {
-            Some(Comment {
-                id: row.first().and_then(opt_str)?,
-                issue: issue_id.to_string(),
-                author: row.get(1).and_then(opt_str).unwrap_or_default(),
-                created_at: row.get(2).and_then(opt_str).unwrap_or_default(),
-                text: row.get(3).and_then(opt_str).unwrap_or_default(),
-            })
+        .map(|row| Comment {
+            id: row.first().and_then(opt_str).unwrap_or_default(),
+            issue: issue_id.to_string(),
+            author: row.get(1).and_then(opt_str).unwrap_or_default(),
+            created_at: row.get(2).and_then(opt_str).unwrap_or_default(),
+            text: row.get(3).and_then(opt_str).unwrap_or_default(),
         })
         .collect();
     comments.sort_by(|a, b| {
@@ -135,12 +139,16 @@ pub(crate) fn read_comments(conn: &mut Connection, issue_id: &str) -> Result<Vec
 pub(crate) fn count_comments(conn: &mut Connection, issue_id: &str) -> Result<i64> {
     let rows = run(
         conn,
-        "MATCH (c:Comment)-[:ON]->(i:Issue {name: $issue}) RETURN c.name",
+        "MATCH (c:Comment)-[:ON]->(i:Issue {name: $issue}) RETURN count(c) AS n",
         params(&[("issue", str_value(issue_id))]),
     )?;
-    Ok(rows.rows.len() as i64)
+    Ok(rows
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(opt_i64)
+        .unwrap_or(0))
 }
-
 /// Every comment in the store with the issue it hangs on (an orphan comment,
 /// one with no `ON` edge, has an empty `issue`), ordered by `created_at` then
 /// id. `export` reads the whole store through this one query, so its comment
@@ -155,14 +163,12 @@ pub(crate) fn all_comments(conn: &mut Connection) -> Result<Vec<Comment>> {
     let mut comments: Vec<Comment> = rows
         .rows
         .iter()
-        .filter_map(|row| {
-            Some(Comment {
-                id: row.first().and_then(opt_str)?,
-                issue: row.get(1).and_then(opt_str).unwrap_or_default(),
-                author: row.get(2).and_then(opt_str).unwrap_or_default(),
-                created_at: row.get(3).and_then(opt_str).unwrap_or_default(),
-                text: row.get(4).and_then(opt_str).unwrap_or_default(),
-            })
+        .map(|row| Comment {
+            id: row.first().and_then(opt_str).unwrap_or_default(),
+            issue: row.get(1).and_then(opt_str).unwrap_or_default(),
+            author: row.get(2).and_then(opt_str).unwrap_or_default(),
+            created_at: row.get(3).and_then(opt_str).unwrap_or_default(),
+            text: row.get(4).and_then(opt_str).unwrap_or_default(),
         })
         .collect();
     comments.sort_by(|a, b| {
@@ -171,17 +177,6 @@ pub(crate) fn all_comments(conn: &mut Connection) -> Result<Vec<Comment>> {
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(comments)
-}
-
-/// Resolve a `comment` command's issue argument: a Wisp id is refused before
-/// any lookup (a Wisp is never an Issue, so it would otherwise read as a
-/// missing issue) with the documented `comments are for issues` message.
-fn resolve_comment_issue(conn: &mut Connection, input: &str, mode: IdMode) -> Result<String> {
-    let needle = input.to_ascii_lowercase();
-    if structural_shape_reason("Wisp", &needle).is_none() {
-        return Err(Error::Validation("comments are for issues".to_string()));
-    }
-    resolve_issue_id(conn, input, mode)
 }
 
 fn check_text(text: &str) -> Result<()> {

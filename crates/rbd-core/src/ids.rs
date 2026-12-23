@@ -20,6 +20,9 @@ pub const MIN_HASH_LEN: usize = 4;
 /// The length, in characters, of the hash in a Gate or Comment id.
 pub const SHORT_ID_LEN: usize = 8;
 
+/// The length of the left-padded base-36 SHA-256 digest that id hashes are
+/// cut from.
+const PADDED_BASE36_LEN: usize = 50;
 /// The base-36 alphabet (lowercase, so ids stay lowercase).
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -109,11 +112,11 @@ pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'sta
         }
         "Wisp" => {
             // `structural_shape_reason` already checked `<prefix>-w-<hash>`
-            // with a hash of at least `MIN_HASH_LEN`; the prefix is what
-            // remains, and the first `-` splits it from `w-<hash>`.
-            let Some((wisp_prefix, _)) = name.split_once('-') else {
-                return Some("the prefix is not the store's prefix");
-            };
+            // with two dashes, so the prefix is what remains and
+            // `split_once('-')` cannot fail.
+            let (wisp_prefix, _) = name
+                .split_once('-')
+                .expect("structural_shape_reason checked the two dashes");
             if wisp_prefix != prefix {
                 return Some("the prefix is not the store's prefix");
             }
@@ -407,8 +410,14 @@ fn digest_base36(title: &str, created_at: &str, nonce: &[u8; 16], attempt: u32) 
     hasher.update(nonce);
     hasher.update(attempt.to_be_bytes());
     let digest = hasher.finalize();
-    let encoded = base36(&digest);
-    format!("{encoded:0>50}")
+    padded_base36(&digest)
+}
+
+/// The base-36 form of a digest, left-padded to [`PADDED_BASE36_LEN`]
+/// characters so slices of any length are stable.
+fn padded_base36(bytes: &[u8]) -> String {
+    let encoded = base36(bytes);
+    format!("{:0>width$}", encoded, width = PADDED_BASE36_LEN)
 }
 
 /// Big-endian base-36 encoding of a byte string, lowercased.
@@ -447,8 +456,9 @@ fn base36(bytes: &[u8]) -> String {
 /// Mint a Gate (`kind` `"gate"`) or Comment (`kind` `"cmt"`) id: `kind`
 /// followed by the last [`SHORT_ID_LEN`] characters of the base-36 SHA-256
 /// digest of issue id, actor, creation time, nonce and attempt, left-padded to
-/// 50 characters so the slice is stable. A collision retries with the next
-/// `attempt` (a fresh nonce inside the transaction).
+/// 50 characters so the slice is stable. On a collision the caller retries
+/// with the next `attempt`; inside a store transaction the retry also draws a
+/// fresh nonce.
 pub fn mint_short_id(
     kind: &str,
     issue_id: &str,
@@ -466,8 +476,7 @@ pub fn mint_short_id(
     hasher.update([0u8]);
     hasher.update(nonce);
     hasher.update(attempt.to_be_bytes());
-    let encoded = base36(&hasher.finalize());
-    let padded = format!("{encoded:0>50}");
+    let padded = padded_base36(&hasher.finalize());
     let start = padded.len() - SHORT_ID_LEN;
     format!("{kind}-{}", &padded[start..])
 }
@@ -725,6 +734,14 @@ mod tests {
             a,
             mint_short_id("gate", "rbd-abd", "alice", "t", &[1u8; 16], 0)
         );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "grace", "t", &[1u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "u", &[1u8; 16], 0)
+        );
     }
 
     #[test]
@@ -740,6 +757,9 @@ mod tests {
         .unwrap();
         assert!(id.starts_with("rbd-w-"), "{id}");
         assert_eq!(id.len(), "rbd-w-".len() + 4);
+        assert!(id["rbd-w-".len()..]
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()));
     }
 
     #[test]

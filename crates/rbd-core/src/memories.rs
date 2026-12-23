@@ -238,28 +238,26 @@ pub fn recall(conn: &mut Connection, key: &str) -> Result<Memory> {
 /// Every memory, newest `updated_at` first, then key. With `query`, only
 /// memories whose key or text contains it, case-insensitively.
 pub fn list_memories(conn: &mut Connection, query: Option<&str>) -> Result<Vec<Memory>> {
-    let rows = run(
-        conn,
-        "MATCH (m:Memory) RETURN m.name, m.description, m.updated_at",
-        BTreeMap::new(),
-    )?;
-    let needle = query.map(str::to_lowercase);
+    let (cypher, bound) = match query {
+        Some(query) => (
+            "MATCH (m:Memory) \
+             WHERE toLower(m.name) CONTAINS $q OR toLower(m.description) CONTAINS $q \
+             RETURN m.name, m.description, m.updated_at",
+            params(&[("q", text(&query.to_lowercase()))]),
+        ),
+        None => (
+            "MATCH (m:Memory) RETURN m.name, m.description, m.updated_at",
+            BTreeMap::new(),
+        ),
+    };
+    let rows = run(conn, cypher, bound)?;
     let mut memories: Vec<Memory> = rows
         .rows
         .iter()
-        .filter_map(|row| {
-            Some(Memory {
-                key: row.first().and_then(opt_str)?,
-                text: row.get(1).and_then(opt_str).unwrap_or_default(),
-                updated_at: row.get(2).and_then(opt_str).unwrap_or_default(),
-            })
-        })
-        .filter(|memory| match &needle {
-            Some(needle) => {
-                memory.key.to_lowercase().contains(needle)
-                    || memory.text.to_lowercase().contains(needle)
-            }
-            None => true,
+        .map(|row| Memory {
+            key: row.first().and_then(opt_str).unwrap_or_default(),
+            text: row.get(1).and_then(opt_str).unwrap_or_default(),
+            updated_at: row.get(2).and_then(opt_str).unwrap_or_default(),
         })
         .collect();
     memories.sort_by(|a, b| {
@@ -287,7 +285,7 @@ pub fn forget(conn: &mut Connection, key: &str) -> Result<()> {
 fn check_text(text: &str) -> Result<()> {
     if text.trim().is_empty() {
         return Err(Error::Validation(
-            "memory text must not be empty".to_string(),
+            "memory text must not be blank".to_string(),
         ));
     }
     if text.len() > MAX_MEMORY_BYTES {

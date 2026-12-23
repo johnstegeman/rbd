@@ -302,6 +302,16 @@ pub fn run_as(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> Run {
     Run::from_output(output)
 }
 
+/// Run `rbd --json <args>` in `cwd` as [`ACTOR_A`], expect exit 0 and return
+/// the parsed JSON envelope.
+pub fn ok_json(f: &Fixture, cwd: &Path, args: &[&str]) -> serde_json::Value {
+    let mut full = vec!["--json"];
+    full.extend_from_slice(args);
+    let run = run_as(f, cwd, &full, ACTOR_A);
+    run.ok();
+    run.json()
+}
+
 /// Run the `rbd` binary at `binary` in `cwd` as `actor`.
 pub fn run_as_binary(f: &Fixture, binary: &Path, cwd: &Path, args: &[&str], actor: &str) -> Run {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -358,6 +368,16 @@ pub fn list_all(f: &Fixture, cwd: &Path) -> serde_json::Value {
     let run = Run::from_output(output);
     run.ok();
     run.json()["data"].clone()
+}
+
+/// The gate objects of `rbd --json gate list <extra...>`, in order.
+pub fn gate_list(f: &Fixture, cwd: &Path, extra: &[&str]) -> Vec<serde_json::Value> {
+    let mut args = vec!["gate", "list"];
+    args.extend_from_slice(extra);
+    ok_json(f, cwd, &args)["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("gate list data is not an array"))
+        .clone()
 }
 
 /// Two clones of one store, both synced with one local bare remote.

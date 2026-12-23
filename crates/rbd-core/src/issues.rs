@@ -12,7 +12,9 @@ use serde::Serialize;
 
 use crate::comments::Comment;
 use crate::error::{Error, Result};
-use crate::ids::{child_id, generate_id, hash_part, id_shape_reason, random_nonce};
+use crate::ids::{
+    child_id, generate_id, hash_part, id_shape_reason, random_nonce, structural_shape_reason,
+};
 use crate::store::map_relate_error;
 
 /// Every issue status the data model knows (section 4). `blocked` is kept for
@@ -349,6 +351,23 @@ pub fn resolve_issue_id(conn: &mut Connection, input: &str, mode: IdMode) -> Res
         .collect();
     ids.sort();
     resolve_id_in(&ids, input, &needle, mode)
+}
+
+/// Resolve a command's issue argument, refusing a Wisp id with `refusal`
+/// before any lookup: a Wisp is never an Issue, so it would otherwise read
+/// as a missing issue. The check is shape-only, so a foreign-prefix
+/// `<x>-w-<hash>` id is deliberately reported as a wisp too.
+pub(crate) fn resolve_issue_id_refusing_wisp(
+    conn: &mut Connection,
+    input: &str,
+    mode: IdMode,
+    refusal: &str,
+) -> Result<String> {
+    let needle = input.to_ascii_lowercase();
+    if structural_shape_reason("Wisp", &needle).is_none() {
+        return Err(Error::Validation(refusal.to_string()));
+    }
+    resolve_issue_id(conn, input, mode)
 }
 
 pub(crate) fn resolve_id_in(

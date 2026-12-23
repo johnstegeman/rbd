@@ -53,11 +53,7 @@ fn add_gate_json(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> serde_j
 
 /// The gate objects of `rbd --json gate list <extra...>`, in order.
 fn listed_gates(f: &Fixture, cwd: &Path, extra: &[&str]) -> Vec<serde_json::Value> {
-    let mut args = vec!["--json", "gate", "list"];
-    args.extend_from_slice(extra);
-    let run = run_as(f, cwd, &args, "ada");
-    run.ok();
-    run.json()["data"].as_array().expect("array").clone()
+    common::gate_list(f, cwd, extra)
 }
 
 /// The gate ids of `rbd --json gate list <extra...>`, in order.

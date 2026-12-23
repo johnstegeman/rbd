@@ -60,9 +60,9 @@ Properties: `name`, `type` (`human`), `state` (`pending`, `passed`), `reason` (o
 |---|---|
 | `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. `--reason` is free text (`-` reads stdin) and lands on the gate as its `reason` property; the issue itself is not touched (`updated_at` unchanged). Text output: the gate id. `--json` data: the full gate object `{id, issue, type, state, reason, checked_at, created_at, created_by}` (step 7a task 6). |
 | `gate list [<issue>] [--all]` | Pending gates whose issue is not closed, ordered by `created_at` then id; `--all` lists every gate (passed ones, and pending gates on closed issues); `<issue>` filters (read rules; a Wisp id is exit 6). Text output: `<id> <state> <type> <issue>`, then `: <first line of the reason>` when the gate has one. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at`). |
-| `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`), nothing written. Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue now has no remaining reason). Text output: `resolved <gate-id>; issue <issue> is ready` (or `is not ready`), and `already passed <gate-id>; ...` for a no-op. |
+| `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`), nothing written. Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue is open and has no remaining reason). Text output: `resolved <gate-id>; issue <issue> is ready` (or `is not ready`), and `already passed <gate-id>; ...` for a no-op. |
 
-Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A pending gate on a closed issue is excluded from `gate list` without `--all` and from the `prime` and `stats` gate counts (section 6); `gate list --all` always lists it. A gate id is resolved exactly (no abbreviation). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
+Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A pending gate on a closed issue is excluded from `gate list` without `--all` and from the `prime` and `stats` gate counts (section 6); `gate list --all` always lists it. A gate id is resolved exactly (no abbreviation). An orphan gate (a `Gate` with no `GATES` edge) is refused by `gate resolve` with exit 6 (`gate <id> has no issue`). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
 
 ## 4. Wisps
 
@@ -91,7 +91,7 @@ Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, body 
 | `remember <text> [--key k]` | Text is `-` for stdin. Empty text or over 2,048 bytes is exit 6. With `--key`: the key is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, else exit 6) and an existing memory with that key is overwritten (`updated_at` set, `changed: true`). Without `--key`: a single token that already looks like a key (matches the key pattern, no spaces) is exit 2 with `give an explicit --key to store a single word`. Otherwise the key is derived (below); if that key exists with different text the base is truncated to 58 characters with the same boundary rule and `-2`, `-3`, ... up to `-9` is appended (the key stays at most 60 characters; no suffix left is exit 6). Identical text under the derived key is a no-op success (`changed:false`). No author is recorded. Text output: the key. |
 | `recall <key>` | Prints the text. A missing key is exit 3. Exact key only. |
 | `memories [query]` | Lists `key: first line (truncated to 80 characters)`, newest `updated_at` first, then key. With `query`: case-insensitive substring match over key and text. `--json` data: `[{key, text, updated_at}]` (full text). |
-| `forget <key>` | Deletes the node and the note. Missing key is exit 3. |
+| `forget <key>` | Deletes the node and the note. Missing key is exit 3. Text output: `forgot <key>`. `--json` data: `null`. |
 
 Derived key: lowercase the text (folding Latin letters with diacritics to their ASCII base letter, so `Ünïcode — ok` derives `unicode-ok`), replace each run of characters outside `[a-z0-9]` with one `-`, take the first 8 words, trim leading and trailing `-`, truncate to 60 characters (cut at a `-` boundary when one exists after character 20), reject an empty result (exit 6).
 
@@ -105,6 +105,7 @@ Full mode, in order, as plain text; `--budget` (default 6,000 characters) trims 
 
 1. `# rbd active` then one line `workspace: <prefix> in <kind> (store <path>)` (`kind` is the exact string `where` reports: `primary`, `linked_worktree`, `bare_repository`, `jj_workspace` or `outside_repo`).
 2. `counts: <open> open (<ready> ready, <blocked> blocked), <in_progress> in progress, <gates> pending gates` (`<gates>` counts only pending gates whose issue is not closed: the `gate list` rule).
+`counts.open` is the count of issues whose stored status is `open`; `counts.blocked` is the open-with-a-reason count, not issues whose stored status is `blocked`.
 3. `## Your claims`: in_progress issues whose `claimed_by` is the actor, one digest line each (`<id> P<n> <type> <title>`), ordered as `list`. Omitted when none.
 4. `## Ready`: up to 10 ready digests in `ready` order, then `(N more: rbd ready)`.
 5. `## Memories`: newest first by `updated_at` then key, `key: text` (newlines collapsed to spaces), up to 4,000 characters in total, then `(N memories not shown: rbd memories)`. Omitted when none.
@@ -114,7 +115,7 @@ Lean mode (`--lean`, target 150 tokens, hard cap 700 characters): the workspace 
 
 `--json` data: `{mode, workspace: {store, prefix, kind}, counts: {open, ready, blocked, in_progress, gates_pending}, claimed: [digest], ready: [digest], memories: {shown: [{key, text}], omitted}, omitted: {ready}, text}`. `text` is the exact text output.
 
-`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. `gates_pending` counts only pending gates whose issue is not closed (the `gate list` rule). All counts come from one read transaction.
+`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. `gates_pending` counts only pending gates whose issue is not closed (the `gate list` rule). All counts come from one read transaction. Text form: one `key: value` line per top-level field, with the nested counts as `name=count` pairs (for example `issues: open=5 in_progress=1 blocked=1 deferred=1 closed=1 total=9` and `by_type: bug=2 chore=1`). `by_type` covers every issue including closed ones and skips a row whose `type` is missing.
 
 ## 7. `doctor`
 
@@ -140,7 +141,7 @@ Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this o
 | `conflicts` | unreviewed entries in `conflicts.jsonl` (count by kind) | none |
 
 
-Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `locks` and `conflicts`.
+Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `locks` and `conflicts` (a readable `conflicts.jsonl` with entries; an unreadable or damaged one is an `error`).
 `doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
 
 Corrected in the step 7a build: relate leaves `.relate.lock` and `.relate.writer` beside every healthy sidecar (it never unlinks the writer lease on close, and the read-only open requires `.relate.lock`), so `locks` is `ok` in a healthy store and warns only when one of those files is present beside a missing `.relate/` sidecar, where the `sidecar` check reports the `error`. A directory without `config.yaml` is not a store to resolution, so `rbd doctor` exits 3 there before the `layout` check runs; from the CLI the check reports `data/` that is not a git work tree or not on the configured branch, and its `config.yaml` arm is reached by a direct `rbd-core` call. `doctor --fix` is a write into the data work tree, so it refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists, before any check runs (an error envelope, not a report); `doctor` without `--fix` still reports `merge_state` as an `error`.
