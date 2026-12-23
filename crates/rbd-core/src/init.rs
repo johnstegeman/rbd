@@ -924,7 +924,10 @@ fn build_staged_store(
     // on each git call in the data repository, so init works with no identity
     // configured, hostile config cannot block it and independent inits hash
     // the same.
-    let hooks = format!("core.hooksPath={}", data.join(".rbd-no-hooks").display());
+    let hooks = format!(
+        "core.hooksPath={}",
+        data.join(".git").join("rbd-no-hooks").display()
+    );
     let hooks_arg = hooks.as_str();
     let isolated = [
         "-c",

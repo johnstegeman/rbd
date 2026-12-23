@@ -158,7 +158,6 @@ enum Command {
         reason: Option<String>,
     },
     /// Reopen a closed issue.
-    /// Reopen a closed issue.
     Reopen {
         /// The issue id.
         id: String,

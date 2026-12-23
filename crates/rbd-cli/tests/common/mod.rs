@@ -470,10 +470,9 @@ pub fn bare_remote(f: &Fixture, rel: &str) -> Result<PathBuf, String> {
 /// Every non-ignored file under the data work tree `data` — notes,
 /// `.gitignore`, `.gitattributes`, `ontology.yaml` — as vault-relative path
 /// (forward slashes) to bytes, for byte-identity assertions. The repository
-/// (`.git/`), `init`'s hooks directory (`.rbd-no-hooks`), relate's local cache
-/// (`.relate/`, `.relate.lock`, `.relate.writer`) and the paths the vault's
-/// `.gitignore` ignores (`Wisp/`, `index.md`, `log.md`, `**/index.md`) are
-/// skipped.
+/// (`.git/`), relate's local cache (`.relate/`, `.relate.lock`,
+/// `.relate.writer`) and the paths the vault's `.gitignore` ignores (`Wisp/`,
+/// `index.md`, `log.md`, `**/index.md`) are skipped.
 pub fn read_tree(data: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut tree = BTreeMap::new();
     walk_tree(data, "", &mut tree);
@@ -514,7 +513,7 @@ fn walk_tree(root: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
 }
 
 fn is_ignored_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".relate" | ".rbd-no-hooks" | "Wisp")
+    matches!(name, ".git" | ".relate" | "Wisp")
 }
 
 fn is_ignored_file(name: &str) -> bool {

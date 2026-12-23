@@ -77,7 +77,7 @@ Fallback if the round trip proves too slow or fragile in the thin slice: a hand-
 
 ## 3. Sync state machine (replaces spec section 7 steps)
 
-Commands run in `data/` (a git work tree of the project remote, branch `rbd-data`). Commits use `-c user.name=<actor> -c user.email=rbd@localhost -c commit.gpgsign=false -c core.hooksPath=<empty> -c core.autocrlf=false -c core.safecrlf=false`; the repository-local config keeps `core.autocrlf=false` (written by init, re-asserted by `sync` and `doctor`). Merge: `git merge --no-edit -X rename-threshold=100% <remote>/rbd-data`.
+Commands run in `data/` (a git work tree of the project remote, branch `rbd-data`). Commits use `-c user.name=<actor> -c user.email=rbd@localhost -c commit.gpgsign=false -c core.hooksPath=<data>/.git/rbd-no-hooks -c core.autocrlf=false -c core.safecrlf=false`; the hook path sits inside `.git/`, which no checkout can create, so no hook runs; the repository-local config keeps `core.autocrlf=false` (written by init, re-asserted by `sync` and `doctor`). Merge: `git merge --no-commit -X rename-threshold=100% <remote>/rbd-data`.
 
 The exclusive `.rbd/lock` is held in phases so a slow network never makes readers time out:
 
@@ -97,6 +97,7 @@ Summary printed last: notes added, changed, removed, merged with conflicts, vali
 | Push rejected | Section above: one retry of B to D, then exit 4. |
 | Fetch or push cannot reach the remote | exit 7, retryable, local work committed and intact. |
 | Merge leaves unmerged paths | exit 6 naming them; git state untouched; rerun resumes at C. |
+| The data index holds a symbolic link (mode 120000) | exit 6 naming the link; rbd never reads or writes through a link and leaves git's state alone. |
 | Validation finds something it cannot fix (bad id) | reported, sync completes, exit 0 with warnings. |
 | Dirty `data/` at start | Phase A commits it (all non-ignored changes are rbd's own writes). |
 | Crash between phases | Everything is in git state: a commit not yet pushed is pushed next time (D always pushes when ahead); `MERGE_HEAD` resumes C; nothing else is held across processes. |

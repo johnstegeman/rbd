@@ -387,6 +387,7 @@ fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
     if merge_in_progress(data) {
         return Ok(true);
     }
+    refuse_tracked_symlinks(data)?;
     let at = now_rfc3339_millis();
     // 4.1: the collision is settled in the index before the store opens. Only
     // that settle mutates the index, and its `bad_id` records carry the commit
@@ -503,6 +504,11 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
             }
         }
     }
+
+    // A data branch carries regular files only: a symbolic link (a remote
+    // tree can plant one) is refused before anything reads or writes the work
+    // tree, so rbd never follows a link out of the vault.
+    refuse_tracked_symlinks(data)?;
 
     // Settle what the merge left before the store opens, so relate never reads
     // a note it would refuse (design sections 3 and 3.2 to 3.3).
@@ -882,8 +888,7 @@ fn normalise_note_line_endings(data: &Path) -> Result<Vec<String>> {
             continue;
         }
         let normalised = to_lf(&bytes);
-        std::fs::write(&file, &normalised)
-            .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", file.display())))?;
+        write_worktree_file(data, &path, &normalised)?;
         rewritten.push(path);
     }
     Ok(rewritten)
@@ -909,7 +914,14 @@ fn to_lf(bytes: &[u8]) -> Vec<u8> {
 fn note_paths(data: &Path) -> Vec<String> {
     let mut paths = Vec::new();
     for label in NOTE_LABELS {
-        let entries = match std::fs::read_dir(data.join(label)) {
+        let dir = data.join(label);
+        // A label directory that is a symlink (or not a directory) is not
+        // followed: `read_dir` would read through the link.
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(_) => continue,
         };
@@ -918,7 +930,15 @@ fn note_paths(data: &Path) -> Vec<String> {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !name.ends_with(".md") || name.len() <= 3 || !entry.path().is_file() {
+            if !name.ends_with(".md") || name.len() <= 3 {
+                continue;
+            }
+            // `symlink_metadata` (not `is_file`, which follows links) keeps a
+            // symlink out of marker scanning and CRLF normalisation.
+            let is_regular = std::fs::symlink_metadata(entry.path())
+                .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_regular {
                 continue;
             }
             paths.push(format!("{label}/{name}"));
@@ -1061,6 +1081,33 @@ fn tracked_paths(data: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Refuse an index that holds a symbolic link (git mode `120000`) before any
+/// worktree read or write: the data branch carries regular files only, and a
+/// remote tree must not be able to make rbd follow a link out of the vault.
+/// The refusal is `Error::Validation` (exit 6) naming the first link path.
+fn refuse_tracked_symlinks(data: &Path) -> Result<()> {
+    let listed = run_local(data, &to_args(&["ls-files", "-s", "-z"]))?;
+    if !listed.success {
+        return Err(Error::Unexpected(format!(
+            "git ls-files -s failed in {}: {}",
+            data.display(),
+            redact_urls(&listed.detail())
+        )));
+    }
+    for entry in listed.stdout.split('\0') {
+        let Some((info, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mode = info.split_whitespace().next().unwrap_or("");
+        if mode == "120000" {
+            return Err(Error::Validation(format!(
+                "{path} in the data work tree is a symbolic link; rbd never reads or writes through a link; restore it as a regular file and run `rbd sync` again"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// True when the index holds two tracked paths that differ only by case, so
 /// design 4.1 has something to settle before the store opens.
 fn has_case_collisions(data: &Path) -> Result<bool> {
@@ -1106,8 +1153,12 @@ pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<
             let text = index_text(data, dropped)?;
             remove_from_index(data, dropped)?;
             remove_dropped_file(data, dropped)?;
-            if !data.join(kept).is_file() {
-                let kept_text = index_text(data, kept)?;
+            let kept_text = index_text(data, kept)?;
+            let on_disk = std::fs::symlink_metadata(data.join(kept))
+                .ok()
+                .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                .and_then(|_| std::fs::read(data.join(kept)).ok());
+            if on_disk.as_deref() != Some(kept_text.as_bytes()) {
                 write_file(data, kept, &kept_text)?;
             }
             records.push(conflict_record(
@@ -1232,16 +1283,57 @@ fn remove_dropped_file(data: &Path, dropped: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write `text` to `data/<path>`, creating its directory when missing.
-fn write_file(data: &Path, path: &str, text: &str) -> Result<()> {
+/// Write `bytes` to `data/<path>`, creating its directory when missing, and
+/// never through a symbolic link: a symlink at the target is unlinked first
+/// (so the write creates a regular file where the link was), and a symlinked
+/// directory on the way to the target is refused.
+fn write_worktree_file(data: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let target = data.join(path);
+    if let Ok(relative) = target.strip_prefix(data) {
+        let mut current = data.to_path_buf();
+        for component in relative.components() {
+            current.push(component);
+            if current == target {
+                break;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::Unexpected(format!(
+                        "refusing to write {} through the symbolic link {}",
+                        target.display(),
+                        current.display()
+                    )));
+                }
+            }
+        }
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             Error::Unexpected(format!("cannot create {}: {err}", parent.display()))
         })?;
     }
-    std::fs::write(&target, text)
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&target).map_err(|err| {
+                Error::Unexpected(format!(
+                    "cannot remove the symbolic link {}: {err}",
+                    target.display()
+                ))
+            })?;
+        } else if meta.is_dir() {
+            return Err(Error::Unexpected(format!(
+                "cannot write {}: a directory is in the way",
+                target.display()
+            )));
+        }
+    }
+    std::fs::write(&target, bytes)
         .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", target.display())))
+}
+
+/// Write `text` to `data/<path>` without following a symbolic link.
+fn write_file(data: &Path, path: &str, text: &str) -> Result<()> {
+    write_worktree_file(data, path, text.as_bytes())
 }
 
 /// Count the notes the sync added, changed and removed (`A`, `M`, `D` in
@@ -1360,7 +1452,10 @@ fn isolated_args(data: &Path, actor: &str, extra: &[&str]) -> Vec<String> {
         "-c".to_string(),
         "commit.gpgsign=false".to_string(),
         "-c".to_string(),
-        format!("core.hooksPath={}", data.join(".rbd-no-hooks").display()),
+        format!(
+            "core.hooksPath={}",
+            data.join(".git").join("rbd-no-hooks").display()
+        ),
         "-c".to_string(),
         "core.autocrlf=false".to_string(),
         "-c".to_string(),

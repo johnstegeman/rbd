@@ -2181,6 +2181,88 @@ fn init_ignores_a_global_remote_origin_url() {
     assert_eq!(data_json["sync_available"], false);
 }
 
+#[test]
+fn init_remote_never_runs_a_hook_from_the_checked_out_branch() {
+    let f = Fixture::new("init-remote-hook").expect("fixture");
+    layout_a(&f).expect("layout");
+    let note = issue_note("abc-1", "One");
+    let remote = f
+        .bare_remote_with_branch("remotes/data.git", &[("abc-1.md", &note)])
+        .expect("remote with branch");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let plain = f.path("plain-hook");
+    let plain_arg = plain.to_str().expect("the plain path is UTF-8").to_string();
+    f.git(
+        &f.root,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            rbd_core::DEFAULT_BRANCH,
+            &remote_arg,
+            &plain_arg,
+        ],
+    )
+    .expect("clone the remote branch");
+    let hooks = plain.join(".rbd-no-hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    std::fs::write(
+        hooks.join("pre-commit"),
+        "#!/bin/sh\necho ran > rbd-hook-ran.txt\nexit 1\n",
+    )
+    .expect("write pre-commit");
+    std::fs::write(
+        hooks.join("post-checkout"),
+        "#!/bin/sh\necho ran > rbd-hook-ran.txt\nexit 0\n",
+    )
+    .expect("write post-checkout");
+    for name in ["pre-commit", "post-checkout"] {
+        let rel = format!(".rbd-no-hooks/{name}");
+        f.git(&plain, &["add", &rel]).expect("stage the hook");
+        f.git(&plain, &["update-index", "--chmod=+x", &rel])
+            .expect("mark the hook executable in the index");
+    }
+    f.git(
+        &plain,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "add a hook directory to the data branch",
+        ],
+    )
+    .expect("commit the hooks");
+    f.git(&plain, &["push", "-q", "origin", rbd_core::DEFAULT_BRANCH])
+        .expect("push the hooks");
+
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg]);
+    run.ok();
+    let store = canonicalize(&f.path("A/.rbd"));
+    let data = store.join("data");
+    let remote_head = f
+        .git(
+            &remote,
+            &[
+                "rev-parse",
+                &format!("refs/heads/{}", rbd_core::DEFAULT_BRANCH),
+            ],
+        )
+        .expect("the remote branch head");
+    assert_eq!(
+        f.git(&data, &["rev-parse", "HEAD"]).expect("HEAD"),
+        remote_head,
+        "the remote branch is checked out with no new commit"
+    );
+    assert!(
+        !data.join("rbd-hook-ran.txt").exists(),
+        "neither the checkout hook nor a commit hook from the branch may run"
+    );
+    assert!(
+        data.join(".rbd-no-hooks").join("post-checkout").is_file(),
+        "the branch's hook directory is checked out as plain files"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Remote fixtures used only by these init tests.
 // ---------------------------------------------------------------------------

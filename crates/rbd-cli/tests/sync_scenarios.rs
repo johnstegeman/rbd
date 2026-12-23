@@ -1579,6 +1579,39 @@ fn plain_push_file(f: &Fixture, plain: &Path, rel: &str, bytes: &[u8], message: 
         .expect("push the plain client's change");
 }
 
+/// Commit a symbolic link at `rel` pointing at `target` from the plain client,
+/// through git's index only (mode `120000`), so the test does not depend on
+/// the platform's symlink support.
+fn plain_push_symlink(f: &Fixture, plain: &Path, rel: &str, target: &Path, message: &str) {
+    let target_arg = target
+        .to_str()
+        .expect("the symlink target path is UTF-8")
+        .replace('\\', "/");
+    let blob = f.path(&format!("symlink-blob-{}", rel.replace(['/', '\\'], "-")));
+    std::fs::write(&blob, &target_arg).expect("write the symlink blob");
+    let blob_arg = blob.to_str().expect("the blob path is UTF-8");
+    let sha = f
+        .git(plain, &["hash-object", "-w", blob_arg])
+        .expect("hash the symlink target");
+    f.git(
+        plain,
+        &["update-index", "--add", "--cacheinfo", "120000", &sha, rel],
+    )
+    .expect("stage the symlink in the index");
+    f.git(plain, &["commit", "-q", "-m", message])
+        .expect("commit the symlink");
+    f.git(plain, &["push", "-q", "origin", DEFAULT_BRANCH])
+        .expect("push the symlink");
+}
+
+/// Stage `rel` in `repo` with the executable bit set in the index (git mode
+/// `100755`), whether or not the file system records it.
+fn stage_executable(f: &Fixture, repo: &Path, rel: &str) {
+    f.git(repo, &["add", rel]).expect("stage the hook file");
+    f.git(repo, &["update-index", "--chmod=+x", rel])
+        .expect("mark the hook executable in the index");
+}
+
 #[test]
 fn both_create_different_ids() {
     let f = Fixture::new("scn-both-create").expect("fixture");
@@ -3020,4 +3053,125 @@ fn three_clones_converge_after_round_robin_sync() {
             );
         }
     }
+}
+
+#[test]
+fn a_remote_hook_directory_never_executes() {
+    let f = Fixture::new("scn-remote-hook").expect("fixture");
+    let c = two_clones(&f, "remote-hook");
+    let plain = plain_client(&f, &c.bare, "plain-remote-hook");
+    let hook_rel = ".rbd-no-hooks/pre-commit";
+    let hook_path = plain.join(hook_rel);
+    std::fs::create_dir_all(hook_path.parent().expect("the hook directory"))
+        .expect("create the hook directory");
+    std::fs::write(
+        &hook_path,
+        "#!/bin/sh\necho ran > rbd-hook-ran.txt\nexit 1\n",
+    )
+    .expect("write the hook");
+    stage_executable(&f, &plain, hook_rel);
+    f.git(
+        &plain,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "add a hook directory to the data branch",
+        ],
+    )
+    .expect("commit the hook");
+    f.git(&plain, &["push", "-q", "origin", DEFAULT_BRANCH])
+        .expect("push the hook");
+
+    // A's own issue makes its next sync a three-way merge and therefore a
+    // merge commit; B fast-forwards to the same tip. A later local commit in A
+    // would run a hook from the merged tree too.
+    let _ = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let _ = create_issue(&f, &c.a, "A's second issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        assert!(
+            !data.join("rbd-hook-ran.txt").exists(),
+            "{name}: the remote hook directory must never execute"
+        );
+        assert!(
+            data.join(hook_rel).is_file(),
+            "{name}: the remote hook file is in the merged tree"
+        );
+    }
+}
+
+#[test]
+fn a_remote_symlink_ontology_never_writes_through_the_link() {
+    let f = Fixture::new("scn-symlink-ontology").expect("fixture");
+    let c = two_clones(&f, "symlink-ontology");
+    let victim = f.path("victim-ontology.yaml");
+    let victim_bytes = b"# victim\nclobbered: never\r\n".to_vec();
+    std::fs::write(&victim, &victim_bytes).expect("write the victim");
+
+    let plain = plain_client(&f, &c.bare, "plain-symlink-ontology");
+    plain_push_symlink(
+        &f,
+        &plain,
+        ONTOLOGY_FILE,
+        &victim,
+        "make ontology.yaml a symbolic link",
+    );
+
+    // A local issue makes the sync merge the remote change in.
+    let _ = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(ONTOLOGY_FILE),
+        "the refusal names {ONTOLOGY_FILE}: {:?}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read the victim"),
+        victim_bytes,
+        "the symlink target outside the vault is untouched"
+    );
+}
+
+#[test]
+fn a_remote_symlink_note_never_reads_or_writes_through_the_link() {
+    let f = Fixture::new("scn-symlink-note").expect("fixture");
+    let c = two_clones(&f, "symlink-note");
+    let id = create_issue(&f, &c.a, "Symlink target issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let rel = format!("Issue/{id}.md");
+
+    let victim = f.path("victim-note.md");
+    let victim_bytes =
+        b"---\r\ntype: Issue\r\nname: victim\r\nstatus: open\r\ntitle: Victim\r\n---\r\n\r\nCRLF body\r\n"
+            .to_vec();
+    assert!(
+        victim_bytes.windows(2).any(|pair| pair == b"\r\n"),
+        "the victim carries CRLF bytes"
+    );
+    std::fs::write(&victim, &victim_bytes).expect("write the victim");
+
+    let plain = plain_client(&f, &c.bare, "plain-symlink-note");
+    plain_push_symlink(&f, &plain, &rel, &victim, "make a note a symbolic link");
+
+    // A's own issue makes the sync merge the remote change in.
+    let _ = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&rel),
+        "the refusal names the note {rel}: {:?}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read the victim"),
+        victim_bytes,
+        "the CRLF symlink target outside the vault is untouched"
+    );
 }
