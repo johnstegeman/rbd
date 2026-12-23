@@ -275,16 +275,11 @@ fn validation_fix(
     let records = validate_once(data, prefix, actor, at, deadline)?;
     append_conflicts(store, &records)?;
 
-    let opened = open_store(data, OpenMode::ReadOnly).ok();
-    let mut connection = match &opened {
-        Some(store) => Some(store.connect()?),
-        None => None,
-    };
+    let opened = open_store(data, OpenMode::ReadOnly)?;
+    let mut connection = Some(opened.connect()?);
     let mut after = graph_checks(&mut connection, data, stale_days, now);
     drop(connection);
-    if let Some(store) = opened {
-        store.close()?;
-    }
+    opened.close()?;
     for check in &mut after {
         if !is_validation_check(&check.check) {
             continue;
@@ -302,7 +297,36 @@ fn validation_fix(
 /// One validation pass in a writable open: the transaction, the explicit
 /// checkpoint (so the repaired notes are written in relate's canonical form)
 /// and the close. The records come back with `at`/`actor` set and `sync` empty.
+///
+/// `doctor --fix` holds the exclusive `.rbd/lock`, so this is the only rbd
+/// writer; relate's write-write conflict against an outside relate writer
+/// still retries the whole attempt like [`crate::store::with_store_write`].
 fn validate_once(
+    data: &Path,
+    prefix: &str,
+    actor: &str,
+    at: &str,
+    deadline: &LockDeadline,
+) -> Result<Vec<ConflictRecord>> {
+    let mut retries = 0;
+    loop {
+        match validate_once_attempt(data, prefix, actor, at, deadline) {
+            Ok(records) => return Ok(records),
+            Err(err)
+                if crate::store::is_write_conflict(&err)
+                    && retries < crate::store::WRITE_CONFLICT_RETRIES =>
+            {
+                retries += 1;
+                crate::lock::sleep_short_random();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// One attempt of [`validate_once`]: writable open, one transaction, the
+/// explicit checkpoint and the close.
+fn validate_once_attempt(
     data: &Path,
     prefix: &str,
     actor: &str,
@@ -1133,13 +1157,23 @@ fn conflicts_check(store: &Path) -> Check {
     }
 }
 
-/// Every record in the store's `conflicts.jsonl`, oldest first.
+/// Every record in the store's `conflicts.jsonl`, oldest first. A record file
+/// with a damaged line is an error (`read_conflicts` is strict), never a
+/// silently skipped entry. Reads take the shared lock like every other read.
 pub fn doctor_conflicts(store: &Path) -> Result<Vec<ConflictRecord>> {
+    let data = store.join("data");
+    let _guard = if data.is_dir() {
+        Some(lock::lock_shared(&data)?)
+    } else {
+        None
+    };
     read_conflicts(store)
 }
 
-/// Truncate the store's `conflicts.jsonl`, returning how many entries it held.
-/// The file is left in place, empty.
+/// Truncate the store's `conflicts.jsonl`, returning how many non-empty lines
+/// it held. The count does not parse the lines: a damaged record file is still
+/// cleared (the `conflicts` check warns about it) rather than failing the
+/// command. The file is left in place, empty.
 pub fn clear_conflicts(store: &Path) -> Result<usize> {
     let data = store.join("data");
     let _guard = if data.is_dir() {
@@ -1147,8 +1181,17 @@ pub fn clear_conflicts(store: &Path) -> Result<usize> {
     } else {
         None
     };
-    let count = read_conflicts(store)?.len();
     let path = conflicts_path(store);
+    let count = match std::fs::read_to_string(&path) {
+        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).count(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            return Err(Error::Unexpected(format!(
+                "cannot read {}: {err}",
+                path.display()
+            )))
+        }
+    };
     std::fs::write(&path, "")
         .map_err(|err| Error::Unexpected(format!("cannot truncate {}: {err}", path.display())))?;
     Ok(count)

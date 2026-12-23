@@ -201,15 +201,28 @@ fn fix_leaves_the_data_work_tree_uncommitted_and_keeps_every_note_file() {
     let head_before = f.git(&data, &["rev-parse", "HEAD"]).expect("head sha");
     let notes_before = note_files(&data);
     assert!(!notes_before.is_empty(), "the fixture has no notes");
+    let status_before = f.git(&data, &["status", "--porcelain"]).expect("status");
+    assert!(
+        status_before.contains("ontology.yaml"),
+        "the fixture is dirty before --fix: {status_before:?}"
+    );
 
     doctor_json(&f, &cwd, &["--fix"]).ok();
 
     let head_after = f.git(&data, &["rev-parse", "HEAD"]).expect("head sha");
     assert_eq!(head_after, head_before, "doctor --fix must not commit");
-    let status_out = f.git(&data, &["status", "--porcelain"]).expect("status");
+    let status_after = f.git(&data, &["status", "--porcelain"]).expect("status");
     assert!(
-        !status_out.trim().is_empty(),
+        !status_after.trim().is_empty(),
         "doctor --fix must leave uncommitted changes in data/"
+    );
+    assert_ne!(
+        status_after, status_before,
+        "doctor --fix did not change what data/ has uncommitted"
+    );
+    assert!(
+        data.join("ontology.yaml").is_file(),
+        "doctor --fix must write the missing ontology back"
     );
     for note in &notes_before {
         assert!(
@@ -258,6 +271,29 @@ fn fix_rebuilds_a_missing_sidecar() {
     assert!(
         sidecar.is_dir(),
         "doctor --fix must rebuild the .relate sidecar"
+    );
+}
+
+#[test]
+fn fix_deletes_and_rebuilds_a_broken_sidecar_without_touching_the_notes() {
+    let (f, cwd) = store("doctor-fix-broken-sidecar");
+    let data = data_dir(&f);
+    std::fs::remove_file(data.join(".relate").join("manifest.json"))
+        .expect("corrupt the sidecar's manifest");
+    let before = common::read_tree(&data);
+
+    let run = doctor_json(&f, &cwd, &["--fix"]);
+    run.ok();
+    assert_eq!(status(&run, "sidecar"), "ok", "{}", run.stdout);
+    assert!(fixed(&run, "sidecar"), "{}", run.stdout);
+    assert!(
+        data.join(".relate").join("manifest.json").is_file(),
+        "doctor --fix must rebuild a broken .relate sidecar"
+    );
+    assert_eq!(
+        common::read_tree(&data),
+        before,
+        "rebuilding the sidecar must not touch a note file"
     );
 }
 
@@ -425,4 +461,70 @@ fn clear_conflicts_with_yes_prints_the_count_and_leaves_an_empty_file() {
     cleared.ok();
     assert_eq!(cleared.json()["data"], 1, "{}", cleared.stdout);
     assert_eq!(std::fs::read(&path).expect("read conflicts.jsonl"), b"");
+}
+
+#[test]
+fn clear_conflicts_clears_a_damaged_record_file() {
+    let (f, cwd) = store("doctor-clear-damaged");
+    let path = store_dir(&f).join("conflicts.jsonl");
+    std::fs::write(&path, "not a conflict record\n\n{\"partial\":\n")
+        .expect("seed a damaged conflicts.jsonl");
+
+    let run = run_as(&f, &cwd, &["doctor", "--clear-conflicts", "--yes"], "ada");
+    run.ok();
+    assert_eq!(
+        run.stdout.trim(),
+        "cleared 2 conflict record(s)",
+        "{:?}",
+        run.stdout
+    );
+    assert_eq!(std::fs::read(&path).expect("read conflicts.jsonl"), b"");
+}
+
+#[test]
+fn conflicts_and_clear_conflicts_together_is_a_usage_error() {
+    let (f, cwd) = store("doctor-conflicts-clear-combo");
+    let path = store_dir(&f).join("conflicts.jsonl");
+    let record = conflict_line(
+        AT,
+        "stub_removed",
+        "rbd-aaaa",
+        None,
+        serde_json::json!(null),
+        serde_json::json!(null),
+        serde_json::json!({"label": "Issue", "note": "Issue/rbd-aaaa.md"}),
+    );
+    std::fs::write(&path, format!("{record}\n")).expect("seed conflicts.jsonl");
+    // Clap rejects the trailing flag on the subcommand; the parent-flag order
+    // reaches the command's own usage refusal. Both are exit 2 and clear
+    // nothing.
+    let trailing = run_as(
+        &f,
+        &cwd,
+        &["doctor", "conflicts", "--clear-conflicts", "--yes"],
+        "ada",
+    );
+    trailing.failed(2);
+    assert!(
+        trailing.error_message().contains("--clear-conflicts"),
+        "{:?}",
+        trailing.stderr
+    );
+    let leading = run_as(
+        &f,
+        &cwd,
+        &["doctor", "--clear-conflicts", "--yes", "conflicts"],
+        "ada",
+    );
+    leading.failed(2);
+    assert!(
+        leading.error_message().contains("cannot be combined"),
+        "{:?}",
+        leading.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read conflicts.jsonl"),
+        format!("{record}\n"),
+        "a refused clear must leave the records alone"
+    );
 }

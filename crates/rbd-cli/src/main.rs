@@ -596,11 +596,18 @@ fn run() -> Result<u8, Error> {
             clear_conflicts,
             yes,
             command,
-        }) => match command {
-            Some(DoctorCommand::Conflicts) => cmd_doctor_conflicts(&cli),
-            None if *clear_conflicts => cmd_doctor_clear_conflicts(&cli, *yes),
-            None => cmd_doctor(&cli, *fix, *stale_days),
-        },
+        }) => {
+            if *clear_conflicts && command.is_some() {
+                return Err(Error::Usage(
+                    "`doctor conflicts` cannot be combined with `--clear-conflicts`".to_string(),
+                ));
+            }
+            match command {
+                Some(DoctorCommand::Conflicts) => cmd_doctor_conflicts(&cli),
+                None if *clear_conflicts => cmd_doctor_clear_conflicts(&cli, *yes),
+                None => cmd_doctor(&cli, *fix, *stale_days),
+            }
+        }
         Some(Command::MergeDriver {
             base,
             ours,

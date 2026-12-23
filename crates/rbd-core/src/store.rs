@@ -139,7 +139,7 @@ impl Drop for Store {
 
 /// How many times a relate write-write conflict retries the whole command
 /// before the conflict is reported (spec section 8).
-const WRITE_CONFLICT_RETRIES: u32 = 3;
+pub(crate) const WRITE_CONFLICT_RETRIES: u32 = 3;
 
 /// How many times a read tries to rebuild a missing `.relate/` sidecar before
 /// giving up (design: docs/design/lock-and-claim.md section 3).
@@ -147,7 +147,7 @@ const SIDECAR_REBUILDS: u32 = 2;
 
 /// True when `err` is relate's write-write conflict, which retries the whole
 /// command under the exclusive lock.
-fn is_write_conflict(err: &Error) -> bool {
+pub(crate) fn is_write_conflict(err: &Error) -> bool {
     matches!(err, Error::Unexpected(message) if message == RELATE_WRITE_CONFLICT)
 }
 
