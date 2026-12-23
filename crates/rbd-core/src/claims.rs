@@ -46,12 +46,15 @@ struct ClaimState {
 /// The observed states, in this order (design section 4):
 /// no such issue is exit 3; a Wisp is exit 6; an `in_progress` issue claimed
 /// by this actor is an idempotent success (`changed: false`, nothing written);
-/// an issue claimed by another actor is exit 4 with `details`
-/// `{claimed_by, claimed_at}`; any status other than `open` is exit 6 "not
-/// claimable" with `details` `{status}`; an `open` issue with a readiness
-/// reason is exit 6 with `details` `{reasons}` (the reason ids, the shape of
-/// the digest's `blocked_by`); an `open`, ready issue is claimed: `claimed_by`,
-/// `claimed_at` (now), `status = in_progress` and `updated_at`.
+/// an `in_progress` issue claimed by another actor is exit 4 with `details`
+/// `{claimed_by, claimed_at}`; any other status than `open` (closed,
+/// `deferred`, `blocked`, or `in_progress` with no owner) is exit 6 "not
+/// claimable" with `details` `{status}` — checked before the holder check, so
+/// a closed issue that still carries another actor's claim is exit 6, not 4;
+/// an `open` issue with a readiness reason is exit 6 with `details`
+/// `{reasons}` (the reason ids, the shape of the digest's `blocked_by`); an
+/// `open`, ready issue is claimed: `claimed_by`, `claimed_at` (now),
+/// `status = in_progress` and `updated_at`.
 pub fn claim_issue(conn: &mut Connection, id: &str, actor: &str, now: &str) -> Result<ClaimResult> {
     if actor.trim().is_empty() || actor == UNKNOWN_ACTOR {
         return Err(Error::Validation(
@@ -66,17 +69,18 @@ pub fn claim_issue(conn: &mut Connection, id: &str, actor: &str, now: &str) -> R
     if state.status == "in_progress" && state.claimed_by.as_deref() == Some(actor) {
         return finish(conn, &id, false);
     }
-    if let Some(owner) = state.claimed_by.as_deref() {
-        if owner != actor {
+    // An `in_progress` issue is the only one another actor's claim keeps: any
+    // other status that is not `open` is not claimable, whatever claim fields
+    // it still carries (closing leaves them; `update --status` does not clear
+    // them), and that refusal comes before the holder check.
+    if state.status == "in_progress" {
+        if let Some(owner) = state.claimed_by.as_deref() {
             return Err(holder_conflict(&id, owner, state.claimed_at.as_deref()));
         }
+        return Err(not_claimable(&id, &state.status));
     }
     if state.status != "open" {
-        return Err(Error::Validation(format!(
-            "issue {id} is not claimable: its status is {}",
-            state.status
-        ))
-        .with_details(serde_json::json!({ "status": state.status })));
+        return Err(not_claimable(&id, &state.status));
     }
     let reasons = reasons_map(conn)?.remove(&id).unwrap_or_default();
     if !reasons.is_empty() {
@@ -111,9 +115,10 @@ pub fn claim_issue(conn: &mut Connection, id: &str, actor: &str, now: &str) -> R
 /// A Wisp is exit 6; a closed issue is exit 6 (closing leaves the claim
 /// fields; `reopen` clears them); an unclaimed issue is a no-op success
 /// (`changed: false`); a claim held by this actor, or any claim with `force`,
-/// sets `status = open`, clears `claimed_by` and `claimed_at` and sets
-/// `updated_at`; another actor's claim without `force` is exit 4 with
-/// `details` `{claimed_by, claimed_at}`.
+/// clears `claimed_by` and `claimed_at` and sets `updated_at`, and sets
+/// `status = open` only when the status is `in_progress` (a claim on a
+/// deferred or blocked issue keeps its status); another actor's claim without
+/// `force` is exit 4 with `details` `{claimed_by, claimed_at}`.
 pub fn release_issue(
     conn: &mut Connection,
     id: &str,
@@ -135,13 +140,31 @@ pub fn release_issue(
     if owner != actor && !force {
         return Err(holder_conflict(&id, owner, state.claimed_at.as_deref()));
     }
+    // Only an in-progress claim puts the issue back to `open`: a claim that
+    // survives an `update --status deferred` (or `blocked`) keeps that status.
+    let set_status = if state.status == "in_progress" {
+        "i.status = 'open', "
+    } else {
+        ""
+    };
     run(
         conn,
-        "MATCH (i:Issue {name: $id}) SET i.status = 'open', i.claimed_by = null, \
-         i.claimed_at = null, i.updated_at = $now",
+        &format!(
+            "MATCH (i:Issue {{name: $id}}) SET {set_status}i.claimed_by = null, \
+             i.claimed_at = null, i.updated_at = $now"
+        ),
         params(&[("id", text(&id)), ("now", text(now))]),
     )?;
     finish(conn, &id, true)
+}
+
+/// The exit-6 "not claimable" refusal for a status other than `open`, with
+/// `details` `{status}`.
+fn not_claimable(id: &str, status: &str) -> Error {
+    Error::Validation(format!(
+        "issue {id} is not claimable: its status is {status}"
+    ))
+    .with_details(serde_json::json!({ "status": status }))
 }
 
 /// The exit-4 refusal naming the holder, with `details`

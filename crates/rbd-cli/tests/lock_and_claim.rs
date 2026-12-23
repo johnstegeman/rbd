@@ -484,6 +484,47 @@ fn release_clears_own_claims_and_refuses_another_actors_without_force() {
     assert!(project.ok_json(&["show", &id])["data"]["claimed_by"].is_null());
 }
 
+/// Releasing a claim on a deferred (or blocked) issue clears the claim fields
+/// and keeps the status: only an in-progress claim goes back to `open`.
+#[test]
+fn release_clears_the_claim_but_keeps_a_deferred_status() {
+    let project = Project::new("release-deferred");
+    let id = project.create("Deferred after claiming");
+    project.ok_json(&["--actor", "ada", "claim", &id]);
+    project.ok_json(&["--actor", "tester", "update", &id, "--status", "deferred"]);
+
+    let released = project.ok_json(&["--actor", "ada", "release", &id]);
+    assert_eq!(released["data"]["changed"], true);
+    assert_eq!(released["data"]["status"], "deferred");
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["status"], "deferred");
+    assert!(shown["data"]["claimed_by"].is_null(), "{shown}");
+    assert!(shown["data"]["claimed_at"].is_null(), "{shown}");
+
+    // And it is still not claimable: a deferred issue stays exit 6.
+    let (code, err) = project.fail_json(&["--actor", "bob", "claim", &id]);
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(err["error"]["details"], json!({"status": "deferred"}));
+}
+
+/// A closed issue that still carries another actor's claim is exit 6 with the
+/// status, not exit 4: the not-claimable check comes before the holder check.
+#[test]
+fn a_closed_issue_claimed_by_another_actor_is_not_claimable_not_a_conflict() {
+    let project = Project::new("closed-claimed");
+    let id = project.create("Claimed then closed");
+    project.ok_json(&["--actor", "ada", "claim", &id]);
+    project.ok_json(&["--actor", "tester", "close", &id]);
+
+    let (code, err) = project.fail_json(&["--actor", "bob", "claim", &id]);
+    assert_eq!(code, 6, "{err}");
+    assert_eq!(err["error"]["code"], "validation");
+    assert_eq!(err["error"]["details"], json!({"status": "closed"}));
+    // The claim is untouched.
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["claimed_by"], "ada");
+}
+
 /// A `claim` in text mode prints `claimed <id>`.
 #[test]
 fn claim_in_text_mode_prints_the_id() {

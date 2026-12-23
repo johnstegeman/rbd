@@ -47,8 +47,8 @@ One transaction inside `with_store_write` (exclusive lock held). Failures carry 
 | no such issue | exit 3 |
 | Wisp | exit 6 (as for every issue command) |
 | `in_progress`, `claimed_by` = this actor | success, `changed:false`, nothing written (idempotent) |
-| `claimed_by` = another actor | exit 4; error names the owner and `claimed_at` in the message and in JSON error `details` (`claimed_by`, `claimed_at`) |
-| status `closed`, `deferred`, `blocked`, or `in_progress` with no owner | exit 6, "not claimable", error names the status in the message and in JSON `details` (`status`) |
+| `in_progress`, `claimed_by` = another actor | exit 4; error names the owner and `claimed_at` in the message and in JSON error `details` (`claimed_by`, `claimed_at`) |
+| status `closed`, `deferred`, `blocked`, or `in_progress` with no owner | exit 6, "not claimable", error names the status in the message and in JSON `details` (`status`). This comes before the holder row: a closed issue that still carries another actor's claim is exit 6, not exit 4 |
 | `open` but not ready (any reason from ADR 0006) | exit 6, the message lists the reasons (kind and id) and JSON `details` carries `reasons`, the reason ids, same shape as `blocked_by` entries |
 | `open` and ready | set `claimed_by`, `claimed_at` (now, UTC, milliseconds), `status = in_progress`, `updated_at`; success, `changed:true` |
 
@@ -60,7 +60,7 @@ One transaction inside `with_store_write` (exclusive lock held). Failures carry 
 |---|---|
 | no such issue / Wisp | exit 3 / exit 6 |
 | `claimed_by` empty | success, `changed:false` |
-| `claimed_by` = this actor, or `--force` | set `status = open`, clear `claimed_by` and `claimed_at`, set `updated_at` |
+| `claimed_by` = this actor, or `--force` | clear `claimed_by` and `claimed_at`, set `updated_at`, and set `status = open` only when the status is `in_progress`: a claim that survives an `update --status deferred` (or `blocked`) keeps its status |
 | `claimed_by` = another actor, no `--force` | exit 4, names the owner and `claimed_at` in the message, and in JSON `details` (`claimed_by`, `claimed_at`) |
 | `closed` | exit 6 (checked before the claim fields: closing leaves the claim fields; `reopen` clears them), JSON `details` (`status`) |
 
@@ -68,7 +68,7 @@ No timeout or heartbeat in v0.1. `doctor` reports `in_progress` issues whose `cl
 
 ## 5. Interaction with sync (step 6)
 
-A claim writes exactly `claimed_by`, `claimed_at`, `status` and `updated_at`; a release writes the same four. The merge rule (earlier `claimed_at` wins, loser recorded as a conflict) therefore needs only those fields. Open questions handed to rbd-lab: one side released while the other side re-claimed with a later `claimed_at`, and `updated_at` never being recorded as a conflict on its own.
+A claim writes exactly `claimed_by`, `claimed_at`, `status` and `updated_at`; a release writes `claimed_by`, `claimed_at` and `updated_at`, plus `status` only when the claim was `in_progress` (a claim on a deferred or blocked issue keeps its status). The merge rule (earlier `claimed_at` wins, loser recorded as a conflict) therefore needs only those fields. Open questions handed to rbd-lab: one side released while the other side re-claimed with a later `claimed_at`, and `updated_at` never being recorded as a conflict on its own.
 
 ## 6. Test plan (portable, no test-only product hooks except `RBD_LOCK_WAIT_MS`)
 
