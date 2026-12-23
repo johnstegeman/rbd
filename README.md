@@ -83,7 +83,7 @@ rbd prime --budget 2000                               # trim the full mode to 2,
 rbd stats                                             # issues, ready, gates, comments, memories, wisps
 ```
 
-`prime` is deterministic (no clock, no timestamps) and read-only. `--lean` ignores `--budget`; the full mode's default budget is 6,000 characters. `prime` and `stats` count issues only, never wisps.
+`prime` is deterministic (no clock, no timestamps) and read-only. `--lean` ignores `--budget`; the full mode's default budget is 6,000 characters. `prime` counts issues only, never wisps; `stats` reports issue counts that never include a wisp, plus a separate `wisps` line.
 
 ### Doctor
 

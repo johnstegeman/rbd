@@ -437,14 +437,33 @@ fn two_processes_commenting_at_once_keep_both_comments() {
     assert_eq!(listed, ids);
     let run = run_as(&f, &cwd, &["--json", "comment", "list", &issue], "ada");
     run.ok();
-    let authors: Vec<String> = run.json()["data"]
+    let listed = run.json()["data"]
         .as_array()
         .expect("comments array")
+        .clone();
+    let mut authors: Vec<String> = listed
         .iter()
         .map(|comment| comment["author"].as_str().expect("author").to_string())
         .collect();
-    assert!(authors.contains(&"ada".to_string()), "{authors:?}");
-    assert!(authors.contains(&"grace".to_string()), "{authors:?}");
+    authors.sort();
+    assert_eq!(
+        authors,
+        vec!["ada".to_string(), "grace".to_string()],
+        "both authors are kept"
+    );
+    let mut texts: Vec<String> = listed
+        .iter()
+        .map(|comment| comment["text"].as_str().expect("text").to_string())
+        .collect();
+    texts.sort();
+    assert_eq!(
+        texts,
+        vec![
+            "first from ada".to_string(),
+            "second from grace".to_string()
+        ],
+        "both comment texts are kept"
+    );
     let dir = cwd.join(".rbd").join("data").join("Comment");
     for id in &ids {
         assert!(

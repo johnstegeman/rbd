@@ -24,7 +24,7 @@ Spike 0 met all three (2026-12-22). Had any failed, the fallback was Go with the
 - `tests/`: integration tests that drive the built binary against temporary stores and temporary git repositories.
 - `AGENTS.md`: build, test and style commands for agents.
 
-Dependencies: relate from crates.io, pinned as `relate = { version = "1.7.0", default-features = false }` (ADR 0001: only the markdown codec is used, so parquet, arrow and the tree's one C dependency, `zstd-sys`, stay out), opened with `snapshot_codec: Some(SnapshotCodecKind::Markdown)` and `markdown_body_properties: Some(MarkdownBodyProperties::parse("description,design,acceptance,notes"))`; a command-line parser; serde and serde_json; a hash crate for ids; an MCP SDK crate (rmcp or equivalent, chosen in the MCP milestone); `git` and `gh` invoked as subprocesses. No async runtime unless the MCP SDK requires one, and then only inside `rbd-mcp`.
+Dependencies: relate from crates.io, pinned as `relate = { version = "1.7.0", default-features = false }` (ADR 0001: only the markdown codec is used, so parquet, arrow and the tree's one C dependency, `zstd-sys`, stay out), opened with `snapshot_codec: Some(SnapshotCodecKind::Markdown)` and `markdown_body_properties: Some(MarkdownBodyProperties::parse("description,design,acceptance,notes"))`; a command-line parser; serde and serde_json; a hash crate for ids; an MCP SDK crate (rmcp, ADR 0012); `git` and `gh` invoked as subprocesses. No async runtime unless the MCP SDK requires one, and then only inside `rbd-mcp`.
 
 **CI:** format, lint and test on macOS, Linux and Windows for every change. A weekly job runs the relate regression suite (section 9) against the latest relate release and opens an issue on failure. Releases publish one archive per platform plus a one-command installer.
 
@@ -145,7 +145,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | 0 | success |
 | 1 | unexpected failure |
 | 2 | usage error |
-| 3 | not found (issue, gate, store) |
+| 3 | not found (issue, gate, wisp, memory key, store) |
 | 4 | conflict (already claimed, status transition not allowed) |
 | 5 | busy (could not take the store lock within the wait) |
 | 6 | validation failed (bad id, dangling edge, cycle, merge conflict needing a person) |
@@ -171,7 +171,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `gate add <issue> [--reason t] [--type human]` / `gate list [<issue>] [--all]` / `gate resolve <gate-id>` | Human gates only in v0.1 (ADR 0013). Section 3 of `docs/design/remaining-commands.md`. |
 | `wisp create <title> [-t type] [-p n] [-d text] [--design t] [--acceptance t] [--notes t] [--label l]` / `wisp list [--all]` / `wisp show <id>` / `wisp close <id> [--reason t]` / `wisp promote <id>` / `wisp delete <id> --yes` / `wisp gc [--age a] [--abandoned] [--force]` | Local-only scratch issues, standalone, never in ready/list/export. Section 4 of `docs/design/remaining-commands.md`. |
 | `remember <text> [--key k]` / `recall <key>` / `memories [query]` / `forget <key>` | Memories: derived or explicit key, 2,048 bytes each. Section 5 of `docs/design/remaining-commands.md`. |
-| `prime [--lean] [--budget n]` / `stats` | Agent briefing (deterministic, no workflow rules) and counts. Sections 6 of `docs/design/remaining-commands.md`. |
+| `prime [--lean] [--budget n]` / `stats` | Agent briefing (deterministic, no workflow rules) and counts. Section 6 of `docs/design/remaining-commands.md`. |
 | `sync [--dry-run]` | Section 7. |
 | `doctor [--fix] [--stale-days n]` / `doctor conflicts` / `doctor --clear-conflicts --yes` | Offline integrity checks; `--fix` never deletes a note file. Section 7 of `docs/design/remaining-commands.md`. |
 | `export [--format jsonl] [--output p] [--include-wisps]` | One-way JSONL exit, bd field names where they exist (ADR 0013). Section 8 of `docs/design/remaining-commands.md`. |
