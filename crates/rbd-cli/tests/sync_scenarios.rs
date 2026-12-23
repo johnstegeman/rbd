@@ -3016,24 +3016,11 @@ fn three_clones_converge_after_round_robin_sync() {
     sync_ok(&f, &t.b, ACTOR_B);
     sync_ok(&f, &t.c, ACTOR_C);
 
-    let tree_a = read_tree(&t.data_a);
-    let tree_b = read_tree(&t.data_b);
-    let tree_c = read_tree(&t.data_c);
-    assert_eq!(
-        tree_a, tree_b,
-        "A's and B's data trees must be byte-identical"
-    );
-    assert_eq!(
-        tree_a, tree_c,
-        "A's and C's data trees must be byte-identical"
-    );
-    for (name, data) in [("A", &t.data_a), ("B", &t.data_b), ("C", &t.data_c)] {
-        assert_eq!(
-            f.git(data, &["status", "--porcelain"]).expect("git status"),
-            "",
-            "{name}'s data work tree must be clean"
-        );
-    }
+    // Every pair converges: byte-identical data trees, clean work trees, no
+    // conflict markers and `rbd list` agreement.
+    assert_converged(&f, &t.a, &t.b, &t.data_a, &t.data_b, "three clones A/B");
+    assert_converged(&f, &t.a, &t.c, &t.data_a, &t.data_c, "three clones A/C");
+    assert_converged(&f, &t.b, &t.c, &t.data_b, &t.data_c, "three clones B/C");
     for (name, cwd) in [("A", &t.a), ("B", &t.b), ("C", &t.c)] {
         let list = list_all(&f, cwd);
         assert_eq!(
@@ -3174,4 +3161,302 @@ fn a_remote_symlink_note_never_reads_or_writes_through_the_link() {
         victim_bytes,
         "the CRLF symlink target outside the vault is untouched"
     );
+
+    // The refused merge leaves the link in the index: a rerun refuses again,
+    // naming the path, and never reads or writes through the link.
+    let again = sync_fail(&f, &c.a, ACTOR_A);
+    again.failed(6);
+    assert!(
+        again.stderr.contains(&rel),
+        "the rerun names the note {rel}: {:?}",
+        again.stderr
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read the victim"),
+        victim_bytes,
+        "the rerun leaves the symlink target outside the vault untouched"
+    );
+}
+
+#[test]
+fn an_unfinished_merge_refuses_writes_but_not_reads() {
+    let f = Fixture::new("scn-unfinished-merge").expect("fixture");
+    let c = two_clones(&f, "unfinished-merge");
+    let id = create_issue(&f, &c.a, "Readable during a merge", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A merge in progress: a conflicting edit of a plain file (not a note)
+    // leaves MERGE_HEAD in data/.git while the notes themselves still parse.
+    let scratch = "scratch.txt";
+    std::fs::write(c.data_a.join(scratch), "base\n").expect("write the base file");
+    f.git(&c.data_a, &["add", scratch])
+        .expect("stage the base file");
+    f.git(&c.data_a, &["commit", "-q", "-m", "base file"])
+        .expect("commit the base file");
+    f.git(&c.data_a, &["checkout", "-q", "-b", "side"])
+        .expect("branch side");
+    std::fs::write(c.data_a.join(scratch), "side\n").expect("write the side file");
+    f.git(&c.data_a, &["commit", "-q", "-am", "side edit"])
+        .expect("commit the side edit");
+    f.git(&c.data_a, &["checkout", "-q", DEFAULT_BRANCH])
+        .expect("back to the data branch");
+    std::fs::write(c.data_a.join(scratch), "main\n").expect("write the main file");
+    f.git(&c.data_a, &["commit", "-q", "-am", "main edit"])
+        .expect("commit the main edit");
+    let merge = f.git(&c.data_a, &["merge", "--no-commit", "side"]);
+    assert!(merge.is_err(), "the merge must conflict: {merge:?}");
+    assert!(
+        c.data_a.join(".git").join("MERGE_HEAD").is_file(),
+        "the merge is left in progress"
+    );
+
+    // A write is refused with the documented message (exit 6).
+    let refused = run_as(
+        &f,
+        &c.a,
+        &["--json", "update", &id, "--priority", "0"],
+        ACTOR_A,
+    );
+    refused.failed(6);
+    let value = refused.json();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "validation");
+    assert_eq!(
+        value["error"]["message"],
+        "a sync merge is unfinished; run `rbd sync` or `rbd doctor`"
+    );
+
+    // A read still works: reads are not guarded.
+    assert_eq!(show(&f, &c.a, &id)["title"], "Readable during a merge");
+    let listed = list_all(&f, &c.a);
+    assert_eq!(listed.as_array().expect("rows").len(), 1);
+}
+
+#[test]
+fn a_case_only_pair_keeps_its_record_when_relate_refuses_the_open() {
+    let f = Fixture::new("scn-case-pair-bad-yaml").expect("fixture");
+    let c = two_clones(&f, "case-pair-bad-yaml");
+    let broken = create_issue(&f, &c.a, "Note relate cannot parse", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A plain git client in A's clone commits a case-only pair: the lowercase
+    // note from the work tree, the other through the index only.
+    let lower_id = "rbd-abc";
+    let lower_rel = format!("Issue/{lower_id}.md");
+    let upper_rel = "Issue/RBD-ABC.md";
+    let lower = issue_note(
+        lower_id,
+        "2026-12-23T09:00:00.000Z",
+        "plain-git",
+        "Lowercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    let upper = issue_note(
+        "RBD-ABC",
+        "2026-12-23T09:00:00.000Z",
+        "plain-git",
+        "Uppercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    std::fs::write(c.data_a.join(&lower_rel), &lower).expect("write the lowercase note");
+    f.git(&c.data_a, &["add", &lower_rel])
+        .expect("stage the lowercase note");
+    let upper_file = f.path("RBD-ABC.md");
+    std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
+    let upper_sha = f
+        .git(
+            &c.data_a,
+            &[
+                "hash-object",
+                "-w",
+                upper_file.to_str().expect("the upper note path is UTF-8"),
+            ],
+        )
+        .expect("hash the upper note");
+    f.git(
+        &c.data_a,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &upper_sha,
+            upper_rel,
+        ],
+    )
+    .expect("stage the upper path in the index");
+    f.git(
+        &c.data_a,
+        &["commit", "-q", "-m", "a case-only pair from a plain client"],
+    )
+    .expect("commit the pair");
+
+    // A note with invalid YAML frontmatter (no conflict markers) makes relate
+    // refuse the open after the case settle has run.
+    let broken_rel = format!("Issue/{broken}.md");
+    let clean = std::fs::read(c.data_a.join(&broken_rel)).expect("read the clean note");
+    let clean_text = String::from_utf8(clean.clone()).expect("the note is UTF-8");
+    let invalid = clean_text.replace("title: Note relate cannot parse", "title: [unclosed");
+    assert_ne!(invalid.as_bytes(), clean.as_slice());
+    commit_note(
+        &f,
+        &c.data_a,
+        &broken_rel,
+        invalid.as_bytes(),
+        "a note relate cannot parse in A",
+    );
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(1);
+    assert!(
+        run.stderr.contains(&broken_rel),
+        "the failure names the note {broken_rel}: {:?}",
+        run.stderr
+    );
+
+    // The settle ran before the failing open; its record is kept with an
+    // empty `sync` (no commit was made, design section 3.1).
+    let tracked = f.git(&c.data_a, &["ls-files"]).expect("A's tracked paths");
+    assert!(
+        tracked.lines().any(|path| path == lower_rel),
+        "the lowercase note survives: {tracked:?}"
+    );
+    assert!(
+        !tracked.lines().any(|path| path == upper_rel),
+        "the uppercase path is dropped: {tracked:?}"
+    );
+    let records = conflicts(&c.store_a);
+    let bad_id: Vec<&ConflictRecord> = records
+        .iter()
+        .filter(|record| record.kind == "bad_id")
+        .collect();
+    assert_eq!(
+        bad_id.len(),
+        1,
+        "the dropped note's record survived the refused open: {records:?}"
+    );
+    assert_eq!(bad_id[0].id, upper_rel);
+    assert_eq!(bad_id[0].detail["dropped"], upper_rel);
+    assert_eq!(bad_id[0].sync, "", "no commit was made");
+
+    // Fixing the note lets the next sync finish; the pair is already settled,
+    // so no second record is appended.
+    std::fs::write(c.data_a.join(&broken_rel), &clean).expect("write the fixed note");
+    sync_ok(&f, &c.a, ACTOR_A);
+    let records = conflicts(&c.store_a);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.kind == "bad_id")
+            .count(),
+        1,
+        "the next sync appends no second record: {records:?}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "a case-only pair with a refused open");
+}
+
+#[test]
+fn an_un_staged_hand_edit_survives_a_modify_delete_resolution() {
+    let f = Fixture::new("scn-modify-delete-hand-edit").expect("fixture");
+    let c = two_clones(&f, "modify-delete-hand-edit");
+    let modified = create_issue(&f, &c.a, "Modified in A", ACTOR_A);
+    let marked = create_issue(&f, &c.a, "Marked by hand in A", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let modified_rel = format!("Issue/{modified}.md");
+    let marked_rel = format!("Issue/{marked}.md");
+
+    // A edits the first issue and commits a body-marked second note; B deletes
+    // the first note and edits the second, so the merge leaves the first
+    // modify/delete and the second unmerged with markers in the work tree.
+    run_as(
+        &f,
+        &c.a,
+        &["update", &modified, "--title", "Title from A"],
+        ACTOR_A,
+    )
+    .ok();
+    let clean_marked = std::fs::read(c.data_a.join(&marked_rel)).expect("read the second note");
+    let marked_bytes = body_marked(&clean_marked);
+    commit_note(
+        &f,
+        &c.data_a,
+        &marked_rel,
+        &marked_bytes,
+        "a body-marked note in A",
+    );
+
+    f.git(&c.data_b, &["rm", "-q", &modified_rel])
+        .expect("delete the first note in B");
+    run_as(
+        &f,
+        &c.b,
+        &["update", &marked, "--notes", "notes from B"],
+        ACTOR_B,
+    )
+    .ok();
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // The merge stops naming the marked note and leaves the modify/delete
+    // unmerged for the next sync.
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&marked_rel),
+        "the failure names the note {marked_rel}: {:?}",
+        run.stderr
+    );
+    let unmerged = f
+        .git(&c.data_a, &["ls-files", "--unmerged"])
+        .expect("unmerged paths");
+    assert!(
+        unmerged.contains(&modified_rel),
+        "{modified_rel} is unmerged: {unmerged:?}"
+    );
+
+    // The person resolves both by hand: fixes the marked note and hand-edits
+    // the modify/delete file in the work tree without staging it.
+    let resolved_marked = std::fs::read(c.data_b.join(&marked_rel)).expect("read B's note");
+    std::fs::write(c.data_a.join(&marked_rel), &resolved_marked).expect("write the fixed note");
+    let kept =
+        std::fs::read_to_string(c.data_a.join(&modified_rel)).expect("read the modified note");
+    assert!(
+        kept.contains("Title from A"),
+        "git left A's modification in the tree: {kept}"
+    );
+    let hand_edit = kept.replace("Title from A", "Hand edit");
+    std::fs::write(c.data_a.join(&modified_rel), &hand_edit).expect("write the hand edit");
+
+    sync_ok(&f, &c.a, ACTOR_A);
+    let records = conflicts(&c.store_a);
+    let delete_modify: Vec<&ConflictRecord> = records
+        .iter()
+        .filter(|record| record.kind == "delete_modify")
+        .collect();
+    assert_eq!(delete_modify.len(), 1, "{records:?}");
+    assert!(
+        delete_modify[0]
+            .kept
+            .as_str()
+            .is_some_and(|text| text.contains("Hand edit")),
+        "the un-staged hand edit is kept, not the index stage: {:?}",
+        delete_modify[0].kept
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "a hand-edited modify/delete");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &modified)["title"],
+            "Hand edit",
+            "{name}: the hand edit is kept"
+        );
+        assert_eq!(
+            show(&f, cwd, &marked)["notes"],
+            "notes from B",
+            "{name}: the fixed note"
+        );
+    }
 }

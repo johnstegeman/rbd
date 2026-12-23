@@ -6,6 +6,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+use crate::error::{Error, Result};
+use crate::url::redact_urls;
+
 /// The git routing variables, taken from bd's `gitenv.ScrubRouting` (D1).
 /// `GIT_CONFIG*` is covered by prefix in [`is_routing_key`].
 const ROUTING_KEYS: &[&str] = &[
@@ -147,6 +150,34 @@ pub(crate) fn git_stdout_allow_failure<S: AsRef<OsStr>>(dir: &Path, args: &[S]) 
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The first tracked path of `dir` whose git mode is `120000` (a symbolic
+/// link), or `None` when every tracked entry is a regular file (or a
+/// gitlink). The data branch carries regular files only: rbd never reads or
+/// writes through a link (design section 10).
+pub(crate) fn first_tracked_symlink(dir: &Path) -> Result<Option<String>> {
+    let output = git_command(dir, &["ls-files", "-s", "-z"])
+        .output()
+        .map_err(|err| Error::Unexpected(format!("cannot run git in {}: {err}", dir.display())))?;
+    if !output.status.success() {
+        return Err(Error::Unexpected(format!(
+            "git ls-files -s failed in {}: {}",
+            dir.display(),
+            redact_urls(String::from_utf8_lossy(&output.stderr).trim())
+        )));
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    for entry in listed.split('\0') {
+        let Some((info, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mode = info.split_whitespace().next().unwrap_or("");
+        if mode == "120000" {
+            return Ok(Some(path.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

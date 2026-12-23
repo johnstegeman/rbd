@@ -2263,6 +2263,123 @@ fn init_remote_never_runs_a_hook_from_the_checked_out_branch() {
     );
 }
 
+#[test]
+fn init_remote_refuses_a_data_branch_that_holds_a_symbolic_link() {
+    let f = Fixture::new("init-remote-symlink").expect("fixture");
+    layout_a(&f).expect("layout");
+    let note = issue_note("abc-1", "One");
+    let remote = f
+        .bare_remote_with_branch("remotes/data.git", &[("abc-1.md", &note)])
+        .expect("remote with branch");
+    let remote_arg = canonicalize(&remote).display().to_string();
+    let plain = f.path("plain-symlink");
+    let plain_arg = plain.to_str().expect("the plain path is UTF-8").to_string();
+    f.git(
+        &f.root,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            rbd_core::DEFAULT_BRANCH,
+            &remote_arg,
+            &plain_arg,
+        ],
+    )
+    .expect("clone the remote branch");
+    // Stage a symbolic link (git mode 120000) through the index only, so the
+    // test does not depend on the platform's symlink support.
+    let link_rel = "Issue/abc-2.md";
+    let target = f.path("symlink-target.md");
+    std::fs::write(&target, "outside the vault\n").expect("write the link target");
+    let blob = f.path("symlink-blob");
+    std::fs::write(&blob, target.to_str().expect("the target path is UTF-8"))
+        .expect("write the symlink blob");
+    let sha = f
+        .git(
+            &plain,
+            &[
+                "hash-object",
+                "-w",
+                blob.to_str().expect("the blob path is UTF-8"),
+            ],
+        )
+        .expect("hash the symlink target");
+    f.git(
+        &plain,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120000",
+            &sha,
+            link_rel,
+        ],
+    )
+    .expect("stage the symlink in the index");
+    f.git(&plain, &["commit", "-q", "-m", "a symlinked note"])
+        .expect("commit the symlink");
+    f.git(&plain, &["push", "-q", "origin", rbd_core::DEFAULT_BRANCH])
+        .expect("push the symlink");
+
+    let run = run_in(&f, "A/sub", &["init", "--remote", &remote_arg]);
+    run.failed(6);
+    let message = run.error_message();
+    assert!(
+        message.contains(link_rel),
+        "the refusal names the link {link_rel}: {message:?}"
+    );
+    assert!(
+        message.contains("symbolic link"),
+        "the refusal says what is wrong: {message:?}"
+    );
+    assert!(!f.path("A/.rbd").exists(), "no store directory is left");
+    assert_no_staging_in(&canonicalize(&f.path("A")));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read the link target"),
+        "outside the vault\n",
+        "init never wrote through the link"
+    );
+}
+
+#[test]
+fn init_remote_reads_the_full_branch_ref_not_a_similarly_named_branch() {
+    let f = Fixture::new("init-remote-other-ref").expect("fixture");
+    layout_a(&f).expect("layout");
+    let seed = f.git_repo("seed-other-ref").expect("seed repo");
+    std::fs::write(seed.join("README"), "another branch\n").expect("write the seed file");
+    f.git(&seed, &["add", "-A"]).expect("stage the seed file");
+    f.git(&seed, &["commit", "-q", "-m", "seed"])
+        .expect("commit");
+    let bare = f.bare_repo("remotes/other-ref.git").expect("bare remote");
+    let bare_arg = canonicalize(&bare).display().to_string();
+    f.git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            &bare_arg,
+            &format!("HEAD:refs/heads/other/{}", rbd_core::DEFAULT_BRANCH),
+        ],
+    )
+    .expect("push the similarly named branch");
+
+    // The branch check reads refs/heads/rbd-data exactly: a branch named
+    // other/rbd-data is not the data branch, so the store keeps the orphan
+    // branch with the deterministic root commit.
+    let run = run_in(
+        &f,
+        "A/sub",
+        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+    );
+    run.ok();
+    let data = canonicalize(&f.path("A/.rbd")).join("data");
+    assert_eq!(
+        f.git(&data, &["rev-parse", "HEAD"]).expect("HEAD"),
+        ROOT_COMMIT,
+        "a like-named branch does not count as rbd-data"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Remote fixtures used only by these init tests.
 // ---------------------------------------------------------------------------

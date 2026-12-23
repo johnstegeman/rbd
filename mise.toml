@@ -44,11 +44,11 @@ docker run --rm \
 """
 
 [tasks.sync20]
-description = "Step 6 thin slice: the two-clone field conflict merged by the driver 20 consecutive times on this machine (macOS natively)."
+description = "Step 6 thin slice: the two-clone field conflict merged by the driver 20 consecutive times on this machine (macOS natively). `RBD_SYNC_RUNS=20` repeats the thin slice only, not the whole scenario suite."
 run = "RBD_SYNC_RUNS=20 cargo test -p rbd-cli --test sync_slice -- --exact thin_slice_two_clones_one_field_conflict"
 
 [tasks.sync20-linux]
-description = "Step 6 thin slice on Linux: the same 20 consecutive runs in Docker with the Rust version mise pins."
+description = "Step 6 thin slice on Linux: the same 20 consecutive runs in Docker with the Rust version mise pins (`RBD_SYNC_RUNS=20` repeats the thin slice only)."
 run = """
 set -eu
 version=$(grep '^rust = ' mise.toml | cut -d'"' -f2)

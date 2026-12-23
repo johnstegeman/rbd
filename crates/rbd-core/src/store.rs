@@ -162,6 +162,7 @@ pub fn with_store_write<T>(
     data: &Path,
     mut f: impl FnMut(&mut Connection) -> Result<T>,
 ) -> Result<T> {
+    refuse_unfinished_merge(data)?;
     let deadline = crate::lock::LockDeadline::start()?;
     let mut retries = 0;
     loop {
@@ -175,6 +176,21 @@ pub fn with_store_write<T>(
         }
     }
 }
+
+/// Refuse to write into a data work tree whose sync merge is unfinished
+/// (design section 10): a checkpoint would write notes into a half-merged
+/// tree. One cheap check, no vault walk; reads are not guarded. The message
+/// is the documented one (exit 6).
+fn refuse_unfinished_merge(data: &Path) -> Result<()> {
+    if data.join(".git").join("MERGE_HEAD").exists() {
+        return Err(Error::Validation(UNFINISHED_MERGE_MESSAGE.to_string()));
+    }
+    Ok(())
+}
+
+/// The refusal of a write into a half-merged data work tree (design
+/// section 10).
+const UNFINISHED_MERGE_MESSAGE: &str = "a sync merge is unfinished; run `rbd sync` or `rbd doctor`";
 
 /// One attempt of [`with_store_write`]: exclusive lock, open, one
 /// transaction, close, release.
@@ -256,7 +272,11 @@ fn sidecar_exists(data: &Path) -> bool {
 /// Open the store at `data`, retrying relate's `Locked` (something outside
 /// rbd has the store open) inside the command's one wait deadline. A relate
 /// lock that outlasts the deadline is `Busy` (exit 5).
-fn open_within(data: &Path, mode: OpenMode, deadline: &crate::lock::LockDeadline) -> Result<Store> {
+pub(crate) fn open_within(
+    data: &Path,
+    mode: OpenMode,
+    deadline: &crate::lock::LockDeadline,
+) -> Result<Store> {
     let mut sleep_ms = 10;
     loop {
         match open_store(data, mode) {

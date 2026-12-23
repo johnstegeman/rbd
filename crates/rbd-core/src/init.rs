@@ -17,7 +17,9 @@ use crate::config::{
     default_prefix, is_store, validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
 use crate::error::{Error, Result};
-use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
+use crate::git::{
+    first_tracked_symlink, git_command, git_remote_command, git_stdout_allow_failure,
+};
 use crate::resolve::{
     account_home_dir, canonicalize, classify_rbd, explicit_no_store_prefix, explicit_root_hint,
     find_jj_workspace, home_store_allowed, home_store_hint, is_linked_worktree, join_cwd, path_eq,
@@ -945,8 +947,9 @@ fn build_staged_store(
             let refspec =
                 format!("+refs/heads/{DEFAULT_BRANCH}:refs/remotes/origin/{DEFAULT_BRANCH}");
             run_git(&data, &["config", "remote.origin.fetch", &refspec], &[])?;
+            let branch = format!("refs/heads/{DEFAULT_BRANCH}");
             let listing =
-                run_git_remote(&data, url, &["ls-remote", "--heads", url, DEFAULT_BRANCH])?;
+                run_git_remote(&data, url, &["ls-remote", "--heads", url, branch.as_str()])?;
             if listing.trim().is_empty() {
                 false
             } else {
@@ -986,6 +989,13 @@ fn build_staged_store(
     write_file(&stage.join("conflicts.jsonl"), "")?;
     write_file(&stage.join(".gitignore"), STORE_GITIGNORE)?;
 
+    // A data branch carries regular files only (design section 10): a branch
+    // that plants a symbolic link must not make init read or write through it.
+    if let Some(path) = first_tracked_symlink(&data)? {
+        return Err(Error::Validation(format!(
+            "{path} on the data branch is a symbolic link; rbd never reads or writes through a link; remove it from the branch and run `rbd init` again"
+        )));
+    }
     open_store(&data, OpenMode::Writable)?.close()?;
     if !branch_present {
         run_git(

@@ -42,13 +42,15 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::config::DEFAULT_BRANCH;
-use crate::conflicts::{append_conflict, read_conflicts, ConflictRecord};
+use crate::conflicts::{append_conflicts, read_conflicts_since, ConflictRecord, ConflictsMark};
 use crate::driver::read_note;
 use crate::error::{Error, Result};
-use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
+use crate::git::{
+    first_tracked_symlink, git_command, git_remote_command, git_stdout_allow_failure,
+};
 use crate::init::{register_merge_driver, DATA_ONTOLOGY, ONTOLOGY_FILE, ONTOLOGY_VERSION};
 use crate::lock::{exclusive, shared, LockDeadline};
-use crate::store::{map_relate_error, open_store, OpenMode, Store};
+use crate::store::{map_relate_error, open_within, OpenMode, Store};
 use crate::time::now_rfc3339_millis;
 use crate::url::redact_urls;
 use crate::validate::validate_store;
@@ -122,6 +124,50 @@ enum PushOutcome {
     Rejected,
 }
 
+/// The record kinds the summary counts as merged (what the merge driver and
+/// the modify/delete resolution decided) and as fixes (what validation
+/// repaired), design sections 3 and 4.
+const MERGED_KINDS: &[&str] = &[
+    "field",
+    "claim",
+    "claim_over_release",
+    "id_collision",
+    "delete_modify",
+];
+const FIXED_KINDS: &[&str] = &[
+    "stub_removed",
+    "wisp_edge_removed",
+    "cycle_fixed",
+    "two_parents_fixed",
+    "claim_normalised",
+];
+
+/// What the locked phases of one sync appended to `conflicts.jsonl`: the
+/// counts the summary reports. Each phase takes a [`ConflictsMark`] under the
+/// exclusive lock and reads only the records appended after it, so the
+/// counts come from the locked window and the file is never re-read whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PhaseCounts {
+    merged: u32,
+    fixes: u32,
+}
+
+impl PhaseCounts {
+    fn add(&mut self, other: PhaseCounts) {
+        self.merged += other.merged;
+        self.fixes += other.fixes;
+    }
+}
+
+/// The records a phase appended since `mark`, counted by kind.
+fn count_appended(store: &Path, mark: &ConflictsMark) -> Result<PhaseCounts> {
+    let records = read_conflicts_since(store, mark)?;
+    Ok(PhaseCounts {
+        merged: count_kinds(&records, MERGED_KINDS),
+        fixes: count_kinds(&records, FIXED_KINDS),
+    })
+}
+
 /// Sync the store with its remote: phases A to D of design section 3.
 ///
 /// One [`LockDeadline`] bounds every lock acquisition of the command. The
@@ -133,9 +179,8 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
     let deadline = LockDeadline::start()?;
 
     let before = head_sha(&options.data)?;
-    let conflicts_before = read_conflicts(&options.store)?.len();
 
-    let mut resume_merge = phase_a(options, &deadline)?;
+    let (mut resume_merge, mut counts) = phase_a(options, &deadline)?;
     let mut rejections = 0u32;
     let pushed = loop {
         if !resume_merge {
@@ -152,7 +197,7 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
             }
         }
         resume_merge = false;
-        phase_c(options, remote, &deadline)?;
+        counts.add(phase_c(options, remote, &deadline)?);
         match push_branch(&options.data, remote)? {
             PushOutcome::Pushed(moved) => break moved,
             PushOutcome::Rejected => {
@@ -166,34 +211,12 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
 
     let after = head_sha(&options.data)?;
     let (added, changed, removed) = diff_counts(&options.data, &before, &after)?;
-    let records = read_conflicts(&options.store)?;
-    let new_records = records.get(conflicts_before..).unwrap_or(&[]);
-    let merged = count_kinds(
-        new_records,
-        &[
-            "field",
-            "claim",
-            "claim_over_release",
-            "id_collision",
-            "delete_modify",
-        ],
-    );
-    let fixes = count_kinds(
-        new_records,
-        &[
-            "stub_removed",
-            "wisp_edge_removed",
-            "cycle_fixed",
-            "two_parents_fixed",
-            "claim_normalised",
-        ],
-    );
     Ok(SyncOutcome {
         added,
         changed,
         removed,
-        merged,
-        fixes,
+        merged: counts.merged,
+        fixes: counts.fixes,
         pushed,
     })
 }
@@ -209,35 +232,39 @@ fn dry_run_would(ahead: u32, behind: u32) -> &'static str {
 }
 
 /// Report what a sync would do without writing anything in `data/` (design
-/// section 9): take the shared lock, list and fetch the remote branch (the
-/// fetch updates only the remote-tracking ref), and compare. Nothing is
-/// committed, merged or appended to `conflicts.jsonl`. A local-only store is
-/// the same [`Error::Usage`] as [`sync_store`]; an unreachable remote is
+/// section 9): list and fetch the remote branch with **no lock** (as phase B:
+/// a slow network must not make writers time out; the fetch updates only the
+/// remote-tracking ref), then take the shared lock only for the local
+/// comparison and release it before printing. Nothing is committed, merged or
+/// appended to `conflicts.jsonl`. A local-only store is the same
+/// [`Error::Usage`] as [`sync_store`]; an unreachable remote is
 /// [`Error::RemoteUnavailable`] (exit 7).
 pub fn sync_dry_run(options: &SyncOptions) -> Result<DryRunOutcome> {
     let remote = configured_remote(options)?;
     let deadline = LockDeadline::start()?;
     let data = &options.data;
-    // The store lock lives beside `data` (`<store>/lock`); holding it shared
-    // keeps writers out while the report is built.
-    let _guard = shared(data, &deadline)?;
 
+    let branch = format!("refs/heads/{DEFAULT_BRANCH}");
     let listing = run_remote(
         data,
-        &to_args(&["ls-remote", "--heads", remote, DEFAULT_BRANCH]),
+        &to_args(&["ls-remote", "--heads", remote, branch.as_str()]),
     )?;
     if !listing.success {
         return Err(remote_unavailable(remote, &listing.detail()));
     }
     let remote_branch = !listing.stdout.trim().is_empty();
-    let uncommitted = uncommitted_note_paths(data)?;
 
     if !remote_branch {
         // There is no remote tip to compare with: every local commit would be
-        // pushed and the branch created.
+        // pushed and the branch created. The local comparison runs under the
+        // shared lock, which is released before the report is built.
+        let (ahead, uncommitted) = {
+            let _guard = shared(data, &deadline)?;
+            (commit_count(data, "HEAD")?, uncommitted_note_paths(data)?)
+        };
         return Ok(DryRunOutcome {
             remote_branch: false,
-            ahead: commit_count(data, "HEAD")?,
+            ahead,
             behind: 0,
             uncommitted,
             both_sides_changed: Vec::new(),
@@ -251,8 +278,14 @@ pub fn sync_dry_run(options: &SyncOptions) -> Result<DryRunOutcome> {
         return Err(remote_unavailable(remote, &fetch.detail()));
     }
     let remote_ref = format!("refs/remotes/{remote}/{DEFAULT_BRANCH}");
-    let (ahead, behind) = ahead_behind(data, &remote_ref)?;
-    let both_sides_changed = both_sides_changed(data, &remote_ref)?;
+    // The shared lock covers only the local comparison (design section 9).
+    let (ahead, behind, uncommitted, both_sides_changed) = {
+        let _guard = shared(data, &deadline)?;
+        let (ahead, behind) = ahead_behind(data, &remote_ref)?;
+        let uncommitted = uncommitted_note_paths(data)?;
+        let both_sides_changed = both_sides_changed(data, &remote_ref)?;
+        (ahead, behind, uncommitted, both_sides_changed)
+    };
     Ok(DryRunOutcome {
         remote_branch: true,
         ahead,
@@ -300,7 +333,16 @@ fn ahead_behind(data: &Path, remote_ref: &str) -> Result<(u32, u32)> {
 fn both_sides_changed(data: &Path, remote_ref: &str) -> Result<Vec<String>> {
     let base = run_local(data, &to_args(&["merge-base", "HEAD", remote_ref]))?;
     if !base.success {
-        return Ok(Vec::new());
+        // `git merge-base` exits 1 with no output when the two commits share
+        // no ancestor (unrelated histories); any other failure is unexpected.
+        if base.code == Some(1) && base.stdout.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(Error::Unexpected(format!(
+            "git merge-base HEAD {remote_ref} failed in {}: {}",
+            data.display(),
+            redact_urls(&base.detail())
+        )));
     }
     let base = base.stdout.trim().to_string();
     if base.is_empty() {
@@ -379,27 +421,40 @@ fn remote_moved_twice() -> Error {
 ///
 /// Case-collision records are appended after the commit, carrying its sha (or
 /// an empty `sync` when nothing was committed).
-fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
+fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<(bool, PhaseCounts)> {
     let data = &options.data;
     let actor = &options.actor;
     let _guard = exclusive(data, deadline)?;
+    let mark = ConflictsMark::take(&options.store)?;
     register_merge_driver(data)?;
     if merge_in_progress(data) {
-        return Ok(true);
+        return Ok((true, PhaseCounts::default()));
     }
     refuse_tracked_symlinks(data)?;
     let at = now_rfc3339_millis();
+    // The tracked paths are read once for the collision check and the settle.
+    let tracked = tracked_paths(data)?;
     // 4.1: the collision is settled in the index before the store opens. Only
     // that settle mutates the index, and its `bad_id` records carry the commit
     // that follows, so a refusal that would stop the run after the settle (a
     // note with conflict markers, which the store would refuse) is reported
-    // first: the index and the records then still agree on the next sync.
-    if has_case_collisions(data)? {
+    // first: the index and the records then still agree on the next sync. The
+    // guard walks every note (it runs only when the index holds a case-only
+    // pair): a marker note can already be committed, so a diff is not enough.
+    if !case_groups(&tracked).is_empty() {
         check_no_conflict_markers(data)?;
     }
-    let mut records = settle_case_collisions(data, actor, &at)?;
-    normalise_note_line_endings(data)?;
-    open_store_for_sync(data, OpenMode::Writable)?.close()?;
+    let mut records = settle_case_collisions(data, &tracked, actor, &at)?;
+    // The CRLF rewrite looks only at the notes changed since HEAD.
+    let candidates = changed_note_candidates(data)?;
+    normalise_note_line_endings(data, &candidates)?;
+    if let Err(err) = open_store_for_sync(data, OpenMode::Writable, deadline).and_then(Store::close)
+    {
+        // The settle already changed the index: its records are kept with an
+        // empty `sync` (no commit is made; design section 3.1).
+        append_sync_records(&options.store, &mut records, "")?;
+        return Err(err);
+    }
     stage_all(data)?;
     let committed = if has_staged_changes(data)? {
         let message = format!("rbd: {actor} {}", now_rfc3339_millis());
@@ -413,16 +468,18 @@ fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
         &mut records,
         committed.as_deref().unwrap_or(""),
     )?;
-    Ok(false)
+    let counts = count_appended(&options.store, &mark)?;
+    Ok((false, counts))
 }
 
 /// Phase B (no lock): list the remote branch, fetch it, or push the local
 /// branch when the remote has none yet.
 fn phase_b(options: &SyncOptions, remote: &str) -> Result<PhaseB> {
     let data = &options.data;
+    let branch = format!("refs/heads/{DEFAULT_BRANCH}");
     let listing = run_remote(
         data,
-        &to_args(&["ls-remote", "--heads", remote, DEFAULT_BRANCH]),
+        &to_args(&["ls-remote", "--heads", remote, branch.as_str()]),
     )?;
     if !listing.success {
         return Err(remote_unavailable(remote, &listing.detail()));
@@ -454,10 +511,11 @@ fn phase_b(options: &SyncOptions, remote: &str) -> Result<PhaseB> {
 ///
 /// Validation and case-settle records are appended after the commit with its
 /// sha (or an empty `sync` when nothing was committed).
-fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Result<()> {
+fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Result<PhaseCounts> {
     let data = &options.data;
     let actor = &options.actor;
     let _guard = exclusive(data, deadline)?;
+    let mark = ConflictsMark::take(&options.store)?;
     let remote_ref = format!("refs/remotes/{remote}/{DEFAULT_BRANCH}");
 
     if !merge_in_progress(data) {
@@ -470,7 +528,7 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
             commit(data, actor, &message)?;
         }
         if is_ancestor(data, &remote_ref, "HEAD")? {
-            return Ok(());
+            return Ok(PhaseCounts::default());
         }
         let merge_args = isolated_args(
             data,
@@ -514,16 +572,33 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
     // a note it would refuse (design sections 3 and 3.2 to 3.3).
     let at = now_rfc3339_millis();
     let mut records = resolve_merge_result(data, &remote_ref, actor, &at)?;
-    check_no_conflict_markers(data)?;
-    normalise_note_line_endings(data)?;
+    // The candidate paths are computed once: the marker scan and the CRLF
+    // rewrite look at the notes this merge or pull changed, not at every note.
+    let candidates = changed_note_candidates(data)?;
+    scan_for_conflict_markers(data, &candidates)?;
+    normalise_note_line_endings(data, &candidates)?;
 
     // 4.1: settle case-only collisions in the index after the merge and before
     // the store opens, so relate never loads two notes as one node.
-    records.extend(settle_case_collisions(data, actor, &at)?);
+    records.extend(settle_case_collisions(
+        data,
+        &tracked_paths(data)?,
+        actor,
+        &at,
+    )?);
 
     // Validation runs in one transaction before the explicit checkpoint.
     let validation_at = now_rfc3339_millis();
-    records.extend(validate_and_checkpoint(data, actor, &validation_at)?);
+    let validation = match validate_and_checkpoint(data, actor, &validation_at, deadline) {
+        Ok(validation) => validation,
+        Err(err) => {
+            // The settle already changed the index: its records are kept with
+            // an empty `sync` (no commit is made; design section 3.1).
+            append_sync_records(&options.store, &mut records, "")?;
+            return Err(err);
+        }
+    };
+    records.extend(validation);
 
     stage_all(data)?;
     let committed = if merge_in_progress(data) {
@@ -542,7 +617,7 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
         &mut records,
         committed.as_deref().unwrap_or(""),
     )?;
-    Ok(())
+    count_appended(&options.store, &mark)
 }
 
 /// Settle `ontology.yaml` (design 3.2): the header `# rbd-ontology: <n>` of
@@ -653,7 +728,7 @@ fn resolve_merge_result(
             Resolution::Stage(path) => git_add(data, &path)?,
             Resolution::KeepModified { path, keep_ours } => {
                 let stage = if keep_ours { "2" } else { "3" };
-                let kept = index_stage_text(data, stage, &path)?;
+                let kept = modify_delete_text(data, &path, stage)?;
                 write_file(data, &path, &kept)?;
                 git_add(data, &path)?;
                 records.push(delete_modify_record(actor, at, &path, &kept, keep_ours));
@@ -662,9 +737,10 @@ fn resolve_merge_result(
     }
 
     // The ontology is settled even when git merged the file cleanly: an older
-    // header on either side is replaced by this binary's file.
-    if !ontology_staged {
-        settle_ontology(data, remote_ref)?;
+    // header on either side is replaced by this binary's file. The version
+    // pair was read and checked above, so it is not fetched again.
+    if !ontology_staged && (ours < ONTOLOGY_VERSION || theirs < ONTOLOGY_VERSION) {
+        write_ontology(data)?;
     }
     Ok(records)
 }
@@ -677,6 +753,22 @@ enum Resolution {
     KeepModified { path: String, keep_ours: bool },
     /// A note that parses now: staged as it stands in the work tree.
     Stage(String),
+}
+
+/// The text a modify/delete resolution keeps: the work-tree file when it is
+/// there and parses without conflict markers (a hand edit that was never
+/// staged must not be discarded — git leaves the modified side in the tree),
+/// otherwise the modified side's index stage.
+fn modify_delete_text(data: &Path, path: &str, stage: &str) -> Result<String> {
+    let file = data.join(path);
+    if let Ok(bytes) = std::fs::read(&file) {
+        if conflict_marker_line(&bytes).is_none() && read_note(&file, Path::new(path)).is_ok() {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Ok(text);
+            }
+        }
+    }
+    index_stage_text(data, stage, path)
 }
 
 /// An unmerged note must parse and carry no conflict markers before the merge
@@ -810,13 +902,16 @@ fn unrelated_histories_error(data: &Path, result: &GitResult) -> Error {
     ))
 }
 
-/// Open the store for a sync. Relate refuses a note it cannot read and its
-/// message is not a validation failure (design 3.3): when the open fails and a
-/// note holds git conflict markers, the documented exit 6 refusal naming the
-/// file and the marker's line is returned instead. Every other open failure is
+/// Open the store for a sync, retrying relate's `Locked` inside the command's
+/// one wait deadline (the same retry as [`crate::store::with_store_write`]).
+/// Relate refuses a note it cannot read and its message is not a validation
+/// failure (design 3.3): when the open fails and a note holds git conflict
+/// markers, the documented exit 6 refusal naming the file and the marker's
+/// line is returned instead. The full walk is used here because there is no
+/// cheap candidate list on this error path. Every other open failure is
 /// relate's own.
-fn open_store_for_sync(data: &Path, mode: OpenMode) -> Result<Store> {
-    match open_store(data, mode) {
+fn open_store_for_sync(data: &Path, mode: OpenMode, deadline: &LockDeadline) -> Result<Store> {
+    match open_within(data, mode, deadline) {
         Ok(store) => Ok(store),
         Err(err) => {
             check_no_conflict_markers(data)?;
@@ -827,10 +922,17 @@ fn open_store_for_sync(data: &Path, mode: OpenMode) -> Result<Store> {
 
 /// Refuse any note that still carries git conflict markers before relate opens
 /// the store (design 3.3): the open would refuse the note, and the refusal
-/// names the file and the marker's line.
+/// names the file and the marker's line. The full walk of every note; the
+/// phases use [`scan_for_conflict_markers`] over their candidate paths.
 fn check_no_conflict_markers(data: &Path) -> Result<()> {
-    for path in note_paths(data) {
-        let bytes = match std::fs::read(data.join(&path)) {
+    let paths = note_paths(data);
+    scan_for_conflict_markers(data, &paths)
+}
+
+/// The same refusal over an explicit list of note paths.
+fn scan_for_conflict_markers(data: &Path, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let bytes = match std::fs::read(data.join(path)) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -841,7 +943,7 @@ fn check_no_conflict_markers(data: &Path) -> Result<()> {
             }
         };
         if let Some(line) = conflict_marker_line(&bytes) {
-            return Err(conflict_markers_error(&path, line));
+            return Err(conflict_markers_error(path, line));
         }
     }
     Ok(())
@@ -867,13 +969,38 @@ fn conflict_marker_line(bytes: &[u8]) -> Option<usize> {
         .map(|index| index + 1)
 }
 
-/// Rewrite every note in the data work tree that holds CRLF line endings to LF
-/// before relate opens it (design 3.3; relate leaves `\r\n` inside a note
-/// body). Returns the vault-relative paths that were rewritten.
-fn normalise_note_line_endings(data: &Path) -> Result<Vec<String>> {
-    let mut rewritten = Vec::new();
-    for path in note_paths(data) {
-        let file = data.join(&path);
+/// The note paths a locked phase may have changed: everything `git diff
+/// --name-only -z HEAD` names (the merge or pull result, staged or not,
+/// including unmerged paths) plus every unmerged path, filtered to notes and
+/// sorted. One git call per phase replaces a walk of every note in the vault.
+fn changed_note_candidates(data: &Path) -> Result<Vec<String>> {
+    let out = run_local(data, &to_args(&["diff", "--name-only", "-z", "HEAD"]))?;
+    if !out.success {
+        return Err(Error::Unexpected(format!(
+            "git diff --name-only failed in {}: {}",
+            data.display(),
+            redact_urls(&out.detail())
+        )));
+    }
+    let mut paths: BTreeSet<String> = out
+        .stdout
+        .split('\0')
+        .filter(|path| is_note_path(path))
+        .map(str::to_string)
+        .collect();
+    for entry in unmerged_entries(data)? {
+        if is_note_path(&entry.path) {
+            paths.insert(entry.path);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Rewrite the listed notes that hold CRLF line endings to LF before relate
+/// opens them (design 3.3; relate leaves `\r\n` inside a note body).
+fn normalise_note_line_endings(data: &Path, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let file = data.join(path);
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -888,10 +1015,9 @@ fn normalise_note_line_endings(data: &Path) -> Result<Vec<String>> {
             continue;
         }
         let normalised = to_lf(&bytes);
-        write_worktree_file(data, &path, &normalised)?;
-        rewritten.push(path);
+        write_worktree_file(data, path, &normalised)?;
     }
-    Ok(rewritten)
+    Ok(())
 }
 
 /// `bytes` with every `\r\n` reduced to `\n`.
@@ -1021,8 +1147,13 @@ fn is_rejection(result: &GitResult) -> bool {
 /// Open the store writable, run validation in one transaction, checkpoint
 /// explicitly so every note is written in relate's canonical form, and close.
 /// The validation records come back with `at`/`actor` set and `sync` empty.
-fn validate_and_checkpoint(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
-    let mut store = open_store_for_sync(data, OpenMode::Writable)?;
+fn validate_and_checkpoint(
+    data: &Path,
+    actor: &str,
+    at: &str,
+    deadline: &LockDeadline,
+) -> Result<Vec<ConflictRecord>> {
+    let mut store = open_store_for_sync(data, OpenMode::Writable, deadline)?;
     let records = {
         let mut conn = store.connect()?;
         conn.begin().map_err(map_relate_error)?;
@@ -1058,9 +1189,8 @@ fn count_kinds(records: &[ConflictRecord], kinds: &[&str]) -> u32 {
 fn append_sync_records(store: &Path, records: &mut [ConflictRecord], sync_sha: &str) -> Result<()> {
     for record in records.iter_mut() {
         record.sync = sync_sha.to_string();
-        append_conflict(store, record)?;
     }
-    Ok(())
+    append_conflicts(store, records)
 }
 
 /// The tracked paths of the data repository's index, in git's order.
@@ -1084,34 +1214,16 @@ fn tracked_paths(data: &Path) -> Result<Vec<String>> {
 /// Refuse an index that holds a symbolic link (git mode `120000`) before any
 /// worktree read or write: the data branch carries regular files only, and a
 /// remote tree must not be able to make rbd follow a link out of the vault.
-/// The refusal is `Error::Validation` (exit 6) naming the first link path.
+/// The refusal is `Error::Validation` (exit 6) naming the first link path. The
+/// refusal reads the index, so the remedy names `git add <path>`: replacing
+/// the link in the work tree alone leaves mode `120000` in the index.
 fn refuse_tracked_symlinks(data: &Path) -> Result<()> {
-    let listed = run_local(data, &to_args(&["ls-files", "-s", "-z"]))?;
-    if !listed.success {
-        return Err(Error::Unexpected(format!(
-            "git ls-files -s failed in {}: {}",
-            data.display(),
-            redact_urls(&listed.detail())
+    if let Some(path) = first_tracked_symlink(data)? {
+        return Err(Error::Validation(format!(
+            "{path} in the data work tree is a symbolic link; rbd never reads or writes through a link; restore it as a regular file, stage it with `git add {path}`, and run `rbd sync` again"
         )));
     }
-    for entry in listed.stdout.split('\0') {
-        let Some((info, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let mode = info.split_whitespace().next().unwrap_or("");
-        if mode == "120000" {
-            return Err(Error::Validation(format!(
-                "{path} in the data work tree is a symbolic link; rbd never reads or writes through a link; restore it as a regular file and run `rbd sync` again"
-            )));
-        }
-    }
     Ok(())
-}
-
-/// True when the index holds two tracked paths that differ only by case, so
-/// design 4.1 has something to settle before the store opens.
-fn has_case_collisions(data: &Path) -> Result<bool> {
-    Ok(!case_groups(&tracked_paths(data)?).is_empty())
 }
 
 /// Settle case-only collisions in the data repository's index (design 4.1):
@@ -1124,12 +1236,18 @@ fn has_case_collisions(data: &Path) -> Result<bool> {
 /// (one `bad_id` record per path, `detail` carrying the group and that path's
 /// text) and left alone, so the losing text is never lost.
 ///
-/// The returned records carry `at` and `actor` and an empty `sync`; the caller
-/// commits and fills `sync` with the commit's sha.
-pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
-    let paths = tracked_paths(data)?;
+/// `paths` are the tracked paths from `git ls-files -z`: the caller reads them
+/// once (the collision check and this settle share the list). The returned
+/// records carry `at` and `actor` and an empty `sync`; the caller commits and
+/// fills `sync` with the commit's sha.
+pub fn settle_case_collisions(
+    data: &Path,
+    paths: &[String],
+    actor: &str,
+    at: &str,
+) -> Result<Vec<ConflictRecord>> {
     let mut records = Vec::new();
-    for group in case_groups(&paths) {
+    for group in case_groups(paths) {
         let Some(kept) = lowercase_member(&group) else {
             // No path is all-lowercase: report the group and leave every path
             // alone, so both clones agree and nothing is lost.
@@ -1298,7 +1416,7 @@ fn write_worktree_file(data: &Path, path: &str, bytes: &[u8]) -> Result<()> {
             }
             if let Ok(meta) = std::fs::symlink_metadata(&current) {
                 if meta.file_type().is_symlink() {
-                    return Err(Error::Unexpected(format!(
+                    return Err(Error::Validation(format!(
                         "refusing to write {} through the symbolic link {}",
                         target.display(),
                         current.display()
@@ -1342,7 +1460,10 @@ fn diff_counts(data: &Path, before: &str, after: &str) -> Result<(u32, u32, u32)
     if before == after {
         return Ok((0, 0, 0));
     }
-    let out = must_run_local(data, &to_args(&["diff", "--name-status", before, after]))?;
+    let out = must_run_local(
+        data,
+        &to_args(&["diff", "--name-status", "--no-renames", before, after]),
+    )?;
     let mut added = 0u32;
     let mut changed = 0u32;
     let mut removed = 0u32;

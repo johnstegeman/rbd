@@ -77,14 +77,20 @@ fn dry_run_writes_nothing_and_reports_would_merge() {
     let f = Fixture::new("dry-merge").expect("fixture");
     let p = two_clones(&f, "merge");
     let id = create_issue(&f, &p.a, "Shared issue", ACTOR_A);
+    let only_a = create_issue(&f, &p.a, "Touched only on the remote", ACTOR_A);
+    let only_b = create_issue(&f, &p.a, "Touched only locally", ACTOR_A);
     run_as(&f, &p.a, &["sync"], ACTOR_A).ok();
     run_as(&f, &p.b, &["sync"], ACTOR_B).ok();
 
-    // A edits the shared issue and publishes it; B edits the same note and
-    // commits locally, so B is one commit ahead and one behind the remote tip.
+    // A edits the shared issue and one issue only A touches, and publishes
+    // both. B edits the shared issue and one issue only B touches, and commits
+    // locally, so B is one commit ahead and one behind the remote tip and only
+    // the shared note changed on both sides.
     run_as(&f, &p.a, &["update", &id, "--title", "from A"], ACTOR_A).ok();
+    run_as(&f, &p.a, &["update", &only_a, "--title", "only A"], ACTOR_A).ok();
     run_as(&f, &p.a, &["sync"], ACTOR_A).ok();
     run_as(&f, &p.b, &["update", &id, "--title", "from B"], ACTOR_B).ok();
+    run_as(&f, &p.b, &["update", &only_b, "--title", "only B"], ACTOR_B).ok();
     f.git(&p.data_b, &["add", "-A"]).expect("stage B's edit");
     f.git(&p.data_b, &["commit", "-q", "-m", "local edit"])
         .expect("commit B's edit");
@@ -109,7 +115,8 @@ fn dry_run_writes_nothing_and_reports_would_merge() {
     assert_eq!(
         data["both_sides_changed"],
         serde_json::json!([format!("Issue/{id}.md")]),
-        "the note both sides changed"
+        "only the note both sides changed: one-sided changes (Issue/{only_a}.md and \
+         Issue/{only_b}.md) are excluded"
     );
 
     // Nothing was written: HEAD, the work tree, conflicts.jsonl and the
@@ -276,5 +283,33 @@ fn dry_run_on_a_local_store_is_a_usage_error() {
             .contains("sync is unavailable (no remote configured)"),
         "stderr: {:?}",
         run.stderr
+    );
+}
+
+#[test]
+fn dry_run_reports_fast_forward_when_only_the_remote_moved() {
+    let f = Fixture::new("dry-fast-forward").expect("fixture");
+    let p = two_clones(&f, "fast-forward");
+    let _id = create_issue(&f, &p.a, "Shared issue", ACTOR_A);
+    run_as(&f, &p.a, &["sync"], ACTOR_A).ok();
+
+    // B is one commit behind the remote and has nothing of its own.
+    let run = run_as(&f, &p.b, &["--json", "sync", "--dry-run"], ACTOR_B);
+    run.ok();
+    let value = run.json();
+    assert_eq!(value["ok"], true, "a success envelope: {:?}", run.stdout);
+    let d = &value["data"];
+    assert_eq!(d["remote_branch"], true);
+    assert_eq!(d["ahead"], 0);
+    assert_eq!(d["behind"], 1);
+    assert_eq!(d["would"], "fast_forward");
+    assert_eq!(d["uncommitted"], serde_json::json!([]));
+    assert_eq!(d["both_sides_changed"], serde_json::json!([]));
+
+    let text = run_as(&f, &p.b, &["sync", "--dry-run"], ACTOR_B);
+    text.ok();
+    assert_eq!(
+        text.stdout,
+        "would: fast_forward; ahead 0, behind 1, uncommitted 0, both sides changed 0\n"
     );
 }

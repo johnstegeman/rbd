@@ -430,3 +430,67 @@ fn the_push_race_is_resolved_by_one_retry_and_a_second_race_exits_4() {
         run.stderr
     );
 }
+
+#[test]
+fn a_dry_run_blocked_in_fetch_holds_no_lock() {
+    let f = Fixture::new("sync-race-dry-run").expect("fixture");
+    layout_a_at(&f, "A").expect("layout A");
+    let bare = bare_remote(&f, "remotes/data.git").expect("bare remote");
+    let bare_arg = bare.display().to_string();
+    let a = f.path("A/sub");
+
+    run_as(
+        &f,
+        &a,
+        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        "ada",
+    )
+    .ok();
+    let id = create_issue(&f, &a, "Shared issue", "ada");
+    // Publish the branch.
+    run_as(&f, &a, &["sync"], "ada").ok();
+
+    // A dry run is gated on every upload-pack call: its ls-remote and its
+    // fetch each block in the helper until released. Both happen with no lock
+    // held (design section 9), so a writer from another process gets the lock
+    // and succeeds at each step.
+    let signal = f.path("dry-run-upload.signal");
+    let ready = ready_of(&signal);
+    let mut dry_env = service_env("uploadpack", &signal);
+    dry_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "1000")]));
+    let mut dry = Job::spawn(&f, &a, &["--json", "sync", "--dry-run"], &dry_env);
+    let ls_remote = dry.wait_for_gate(&ready, None, "the blocked ls-remote");
+
+    let write_during_ls_remote = Job::run(
+        &f,
+        &a,
+        &["update", &id, "--priority", "0"],
+        &env(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
+    );
+    write_during_ls_remote.ok();
+
+    touch(&signal);
+    let _fetch = dry.wait_for_gate(&ready, Some(&ls_remote), "the blocked fetch");
+
+    let write_during_fetch = Job::run(
+        &f,
+        &a,
+        &["update", &id, "--priority", "1"],
+        &env(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
+    );
+    write_during_fetch.ok();
+
+    touch(&signal);
+    let run = dry.finish();
+    run.ok();
+    let value = run.json();
+    assert_eq!(value["ok"], true, "a dry-run report: {:?}", run.stdout);
+    assert_eq!(value["data"]["remote_branch"], true);
+    assert_eq!(value["data"]["ahead"], 0);
+    assert_eq!(value["data"]["behind"], 0);
+    assert_eq!(
+        value["data"]["uncommitted"],
+        serde_json::json!([format!("Issue/{id}.md")]),
+        "the writes that ran while the dry run was blocked are listed"
+    );
+}

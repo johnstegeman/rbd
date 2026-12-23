@@ -1150,3 +1150,56 @@ fn a_malformed_conflicts_line_is_an_unexpected_error() {
     );
     let _ = std::fs::remove_dir_all(&store);
 }
+
+#[test]
+fn a_batch_append_writes_every_line_and_a_mark_reads_only_what_follows() {
+    use rbd_core::conflicts::{append_conflicts, read_conflicts_since, ConflictsMark};
+
+    let store = temp_dir("batch-conflicts");
+    std::fs::create_dir_all(&store).expect("create the temp store");
+
+    // An empty batch writes nothing and creates no file.
+    append_conflicts(&store, &[]).expect("append nothing");
+    assert!(
+        !conflicts_path(&store).exists(),
+        "an empty batch creates no file"
+    );
+
+    let first = field_record("field");
+    let second = ConflictRecord {
+        kind: "delete_modify".to_string(),
+        field: None,
+        kept: json!({"path": "Issue/rbd-x.md"}),
+        lost: json!(null),
+        detail: json!({"edge": "BLOCKS->Issue/rbd-x"}),
+        ..first.clone()
+    };
+    let third = ConflictRecord {
+        kind: "bad_id".to_string(),
+        field: None,
+        kept: json!(null),
+        lost: json!(null),
+        detail: json!({"dropped": "Issue/RBD-X.md", "text": "note"}),
+        ..first.clone()
+    };
+    append_conflicts(&store, &[first.clone(), second.clone()]).expect("append the first batch");
+    let mark = ConflictsMark::take(&store).expect("take a mark");
+    append_conflicts(&store, std::slice::from_ref(&third)).expect("append the second batch");
+
+    // The mark sees only the record appended after it; the full read sees all.
+    assert_eq!(
+        read_conflicts_since(&store, &mark).expect("read the records since the mark"),
+        vec![third.clone()]
+    );
+    assert_eq!(
+        read_conflicts(&store).expect("read all records"),
+        vec![first, second, third]
+    );
+
+    // One JSON object per line, each ending in a newline, LF on every platform.
+    let raw = std::fs::read_to_string(conflicts_path(&store)).expect("read the file");
+    assert!(raw.ends_with('\n'), "{raw:?}");
+    assert_eq!(raw.lines().count(), 3, "{raw:?}");
+    assert!(!raw.contains('\r'), "the file is LF only: {raw:?}");
+    let _ = std::fs::remove_dir_all(&store);
+}

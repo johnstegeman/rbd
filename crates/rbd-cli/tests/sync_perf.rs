@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rbd_core::with_store_write;
@@ -26,7 +26,7 @@ struct TwoClones {
 }
 
 /// Run `rbd sync` in `cwd` as `actor`, expecting exit 0.
-fn sync_ok(f: &Fixture, cwd: &std::path::Path, actor: &str) -> Run {
+fn sync_ok(f: &Fixture, cwd: &Path, actor: &str) -> Run {
     let run = run_as(f, cwd, &["sync"], actor);
     run.ok();
     run
@@ -73,7 +73,7 @@ fn two_clones(f: &Fixture) -> TwoClones {
 fn perf_sync_2000() {
     let f = Fixture::new("perf-sync").expect("fixture");
     let c = two_clones(&f);
-    let now = "2026-12-22T17:52:01.123Z";
+    let now = "2020-01-01T00:00:00.000Z";
 
     // Seed 2,000 issues and 2,500 edges in one transaction; closing the store
     // writes the 2,000 notes into A's data work tree.
