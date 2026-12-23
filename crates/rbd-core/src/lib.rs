@@ -20,6 +20,7 @@ pub mod store;
 pub mod sync;
 pub mod time;
 pub mod url;
+pub mod validate;
 pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
@@ -64,3 +65,4 @@ pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, 
 pub use sync::{sync_store, SyncOptions, SyncOutcome};
 pub use time::{format_rfc3339_millis, now_rfc3339_millis};
 pub use url::{redact_url, redact_urls};
+pub use validate::validate_store;

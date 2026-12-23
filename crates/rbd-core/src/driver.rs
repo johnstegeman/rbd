@@ -593,7 +593,7 @@ fn prop_to_value(prop: &Prop) -> Value {
 /// True for a relation type that can be written into a Cypher pattern: a
 /// letter or underscore, then letters, digits or underscores. A note cannot
 /// then inject Cypher through its relationship type.
-fn is_relationship_type(name: &str) -> bool {
+pub(crate) fn is_relationship_type(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
