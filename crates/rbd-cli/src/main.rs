@@ -8,13 +8,14 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list,
-    dep_remove, forget, git_user_name, init_store, list_comments, list_issues, list_memories,
-    now_rfc3339_millis, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
-    resolve_store, run_merge_driver, show_issue, sync_dry_run, sync_store, update_issue,
-    with_store_read, with_store_write, Comment, Config, Digest, DryRunOutcome, EdgeRef, Edges,
-    Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
-    ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
+    add_comment, add_gate, blocked_issues, claim_issue, close_issue, create_issue, dep_add,
+    dep_list, dep_remove, forget, git_user_name, init_store, list_comments, list_gates,
+    list_issues, list_memories, now_rfc3339_millis, ready_issues, recall, release_issue, remember,
+    reopen_issue, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
+    sync_dry_run, sync_store, update_issue, with_store_read, with_store_write, Comment, Config,
+    Digest, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, InitOptions,
+    InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest, SyncOptions, SyncOutcome,
+    WhereOutput, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -190,6 +191,11 @@ enum Command {
         #[command(subcommand)]
         command: CommentCommand,
     },
+    /// Add a human gate to an issue, list gates or pass a gate.
+    Gate {
+        #[command(subcommand)]
+        command: GateCommand,
+    },
     /// List the open issues that are ready to pick up.
     Ready {
         /// Stop after this many issues.
@@ -276,6 +282,34 @@ enum CommentCommand {
     List {
         /// The issue id.
         issue: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum GateCommand {
+    /// Add a pending human gate to an issue; the text form prints the gate's id.
+    Add {
+        /// The issue id.
+        issue: String,
+        /// Why the gate holds the issue; `-` reads it from stdin.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// The gate type; only `human` is available in v0.1.
+        #[arg(long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+    },
+    /// List pending gates, oldest `created_at` first.
+    List {
+        /// Only gates holding this issue.
+        issue: Option<String>,
+        /// Include passed gates and pending gates on closed issues.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Mark a gate passed; the text form says whether the issue is ready.
+    Resolve {
+        /// The gate id.
+        gate_id: String,
     },
 }
 
@@ -387,6 +421,15 @@ fn run() -> Result<(), Error> {
         Some(Command::Comment { command }) => match command {
             CommentCommand::Add { issue, text } => cmd_comment_add(&cli, issue, text),
             CommentCommand::List { issue } => cmd_comment_list(&cli, issue),
+        },
+        Some(Command::Gate { command }) => match command {
+            GateCommand::Add {
+                issue,
+                reason,
+                type_,
+            } => cmd_gate_add(&cli, issue, reason.as_deref(), type_.as_deref()),
+            GateCommand::List { issue, all } => cmd_gate_list(&cli, issue.as_deref(), *all),
+            GateCommand::Resolve { gate_id } => cmd_gate_resolve(&cli, gate_id),
         },
         Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
         Some(Command::Blocked) => cmd_blocked(&cli),
@@ -524,6 +567,76 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<(), Error> {
         for comment in &comments {
             print_comment(comment);
         }
+    }
+    Ok(())
+}
+
+/// `rbd gate add`: one transaction under the exclusive lock; the text form
+/// prints the gate id, `--json` the full gate object.
+fn cmd_gate_add(
+    cli: &Cli,
+    issue: &str,
+    reason: Option<&str>,
+    type_: Option<&str>,
+) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let reason = match reason {
+        Some(text) => Some(read_text(text)?),
+        None => None,
+    };
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let type_ = type_.unwrap_or(GATE_TYPES[0]);
+    let gate = with_store_write(&where_out.data, |conn| {
+        add_gate(conn, issue, reason.as_deref(), type_, &actor, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&gate).to_json());
+    } else {
+        println!("{}", gate.id);
+    }
+    Ok(())
+}
+
+/// `rbd gate list`: pending gates (or every gate with `--all`), oldest
+/// `created_at` first.
+fn cmd_gate_list(cli: &Cli, issue: Option<&str>, all: bool) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let gates = with_store_read(&where_out.data, |conn| list_gates(conn, issue, all))?;
+    if cli.json {
+        println!("{}", Envelope::success(&gates).to_json());
+    } else {
+        for gate in &gates {
+            print_gate(gate);
+        }
+    }
+    Ok(())
+}
+
+/// `rbd gate resolve`: one transaction under the exclusive lock. `--json` data
+/// is the gate plus `changed` and `issue_ready`; the text form says whether
+/// the gate was already passed and whether the issue is ready.
+fn cmd_gate_resolve(cli: &Cli, gate_id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let resolution = with_store_write(&where_out.data, |conn| resolve_gate(conn, gate_id, &now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&resolution).to_json());
+    } else {
+        let verb = if resolution.changed {
+            "resolved"
+        } else {
+            "already passed"
+        };
+        let ready = if resolution.issue_ready {
+            "is ready"
+        } else {
+            "is not ready"
+        };
+        println!(
+            "{verb} {}; issue {} {ready}",
+            resolution.gate.id, resolution.gate.issue
+        );
     }
     Ok(())
 }
@@ -978,6 +1091,16 @@ fn print_full(issue: &FullIssue) {
             print_comment(comment);
         }
     }
+}
+
+/// The text form of one gate: `<id> <state> <type> <issue>`, then `: <first
+/// line of the reason>` when the gate carries one (section 3).
+fn print_gate(gate: &Gate) {
+    let mut line = format!("{} {} {} {}", gate.id, gate.state, gate.type_, gate.issue);
+    if let Some(reason) = &gate.reason {
+        line.push_str(&format!(": {}", first_line(reason, 80)));
+    }
+    println!("{line}");
 }
 
 /// The text form of one comment: `<created_at> <author>: <first line>`, then

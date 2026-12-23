@@ -56,11 +56,11 @@ Properties: `name`, `type` (`human`), `state` (`pending`, `passed`), `reason` (o
 
 | Command | Behavior |
 |---|---|
-| `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. Text output: the gate id. `--json` data: `{id, issue, type, state, reason, created_at}`. |
-| `gate list [<issue>] [--all]` | Pending gates, ordered by `created_at` then id; `--all` includes passed ones; `<issue>` filters. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at`). |
-| `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`). Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue now has no remaining reason). |
+| `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. `--reason` is free text (`-` reads stdin) and lands on the gate as its `reason` property; the issue itself is not touched (`updated_at` unchanged). Text output: the gate id. `--json` data: the full gate object `{id, issue, type, state, reason, checked_at, created_at, created_by}` (step 7a task 6). |
+| `gate list [<issue>] [--all]` | Pending gates whose issue is not closed, ordered by `created_at` then id; `--all` lists every gate (passed ones, and pending gates on closed issues); `<issue>` filters (read rules; a Wisp id is exit 6). Text output: `<id> <state> <type> <issue>`, then `: <first line of the reason>` when the gate has one. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at`). |
+| `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`), nothing written. Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue now has no remaining reason). Text output: `resolved <gate-id>; issue <issue> is ready` (or `is not ready`), and `already passed <gate-id>; ...` for a no-op. |
 
-Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A gate id is resolved exactly (no abbreviation). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
+Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A pending gate on a closed issue is excluded from `gate list` without `--all` and from the `prime` and `stats` gate counts (section 6); `gate list --all` always lists it. A gate id is resolved exactly (no abbreviation). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
 
 ## 4. Wisps
 
@@ -102,7 +102,7 @@ The spec's old `recall [<key>]` form is replaced by `memories`.
 Full mode, in order, as plain text; `--budget` (default 6,000 characters) trims later sections first by dropping rows and appending `(N more: rbd <command>)`:
 
 1. `# rbd active` then one line `workspace: <prefix> in <kind> (store <path>)` (`kind` from `where`: `primary` or `linked worktree`).
-2. `counts: <open> open (<ready> ready, <blocked> blocked), <in_progress> in progress, <gates> pending gates`.
+2. `counts: <open> open (<ready> ready, <blocked> blocked), <in_progress> in progress, <gates> pending gates` (`<gates>` counts only pending gates whose issue is not closed: the `gate list` rule).
 3. `## Your claims`: in_progress issues whose `claimed_by` is the actor, one digest line each (`<id> P<n> <type> <title>`), ordered as `list`. Omitted when none.
 4. `## Ready`: up to 10 ready digests in `ready` order, then `(N more: rbd ready)`.
 5. `## Memories`: newest first by `updated_at` then key, `key: text` (newlines collapsed to spaces), up to 4,000 characters in total, then `(N memories not shown: rbd memories)`. Omitted when none.
@@ -112,7 +112,7 @@ Lean mode (`--lean`, target 150 tokens, hard cap 700 characters): the workspace 
 
 `--json` data: `{mode, workspace: {store, prefix, kind}, counts: {open, ready, blocked, in_progress, gates_pending}, claimed: [digest], ready: [digest], memories: {shown: [{key, text}], omitted}, omitted: {ready}, text}`. `text` is the exact text output.
 
-`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. All counts come from one read transaction.
+`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. `gates_pending` counts only pending gates whose issue is not closed (the `gate list` rule). All counts come from one read transaction.
 
 ## 7. `doctor`
 
