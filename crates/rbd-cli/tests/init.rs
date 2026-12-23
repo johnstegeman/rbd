@@ -220,7 +220,17 @@ fn assert_created_store_with_remote(
     assert_eq!(
         f.git(&data, &["config", "merge.rbd.driver"])
             .expect("merge driver"),
-        "rbd merge-driver %O %A %B %P"
+        format!(
+            "{} merge-driver %O %A %B %P",
+            rbd_core::quote_shell_word(env!("CARGO_BIN_EXE_rbd"))
+        ),
+        "the driver command is the quoted forward-slash binary"
+    );
+    assert_eq!(
+        f.git(&data, &["config", "core.autocrlf"])
+            .expect("autocrlf config"),
+        "false",
+        "the data repository keeps core.autocrlf=false"
     );
     let head = f.git(&data, &["rev-parse", "HEAD"]).expect("HEAD");
     assert_eq!(head.len(), 40, "HEAD must be a 40-hex commit: {head}");

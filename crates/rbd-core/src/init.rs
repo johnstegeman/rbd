@@ -163,9 +163,48 @@ relationships:
 /// The deterministic root commit's message (ADR 0004, decision 5).
 pub const COMMIT_MESSAGE: &str = "rbd: initialize data store";
 
-/// The merge driver command registered in the data repository's git config.
+/// Quote one shell word for git's merge driver config: `\` becomes `/` and
+/// `"`, `$` and `` ` `` are escaped, then the result is wrapped in double
+/// quotes (design section 5). git runs the driver through its bundled `sh` on
+/// Windows, so forward slashes and the quotes survive there too.
+pub fn quote_shell_word(word: &str) -> String {
+    let mut quoted = String::with_capacity(word.len() + 2);
+    quoted.push('"');
+    for ch in word.chars() {
+        match ch {
+            '\\' => quoted.push('/'),
+            '"' => quoted.push_str("\\\""),
+            '$' => quoted.push_str("\\$"),
+            '`' => quoted.push_str("\\`"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The merge driver command registered in the data repository's git config:
+/// the running executable (forward-slash, quoted) with the driver arguments.
+/// Falls back to `rbd` when the current executable cannot be read.
 pub fn merge_driver_command() -> String {
-    "rbd merge-driver %O %A %B %P".to_string()
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_string))
+        .unwrap_or_else(|| "rbd".to_string());
+    format!("{} merge-driver %O %A %B %P", quote_shell_word(&exe))
+}
+
+/// Register the rbd merge driver and `core.autocrlf=false` in the data
+/// repository at `data` (design section 5). `init` writes this; `sync` and
+/// `doctor` re-assert it every run so a moved or upgraded binary heals itself.
+pub fn register_merge_driver(data: &Path) -> Result<()> {
+    run_git(
+        data,
+        &["config", "merge.rbd.driver", &merge_driver_command()],
+        &[],
+    )?;
+    run_git(data, &["config", "core.autocrlf", "false"], &[])?;
+    Ok(())
 }
 
 /// Fixed identity and date for the deterministic root commit (ADR 0004,
@@ -895,11 +934,7 @@ fn build_staged_store(
         "-c",
         hooks_arg,
     ];
-    run_git(
-        &data,
-        &["config", "merge.rbd.driver", &merge_driver_command()],
-        &[],
-    )?;
+    register_merge_driver(&data)?;
 
     let branch_present = match remote {
         Some(url) => {
@@ -1181,8 +1216,8 @@ mod tests {
     use super::{
         adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, init_placement,
         is_local_path_url, is_scp_like, lock_path_for_stage, normalize_remote_url,
-        remote_change_message, remote_unavailable, rerun_outcome, resolve_remote_url, run_git,
-        InitOptions, PrefixSource, DATA_ONTOLOGY, ONTOLOGY_VERSION,
+        quote_shell_word, remote_change_message, remote_unavailable, rerun_outcome,
+        resolve_remote_url, run_git, InitOptions, PrefixSource, DATA_ONTOLOGY, ONTOLOGY_VERSION,
     };
     use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
     use crate::error::Error;
@@ -1212,6 +1247,17 @@ mod tests {
             DATA_ONTOLOGY.lines().next(),
             Some(format!("# rbd-ontology: {ONTOLOGY_VERSION}").as_str()),
             "the ontology's first line must carry the version constant"
+        );
+    }
+    #[test]
+    fn quote_shell_word_normalizes_and_escapes_the_executable() {
+        assert_eq!(
+            quote_shell_word(r"C:\Program Files\rbd\rbd.exe"),
+            r#""C:/Program Files/rbd/rbd.exe""#
+        );
+        assert_eq!(
+            quote_shell_word(r#"/opt/a"b/$x/`y`/rbd"#),
+            r#""/opt/a\"b/\$x/\`y\`/rbd""#
         );
     }
     #[test]

@@ -106,6 +106,21 @@ impl Store {
         self.closed = true;
         Ok(())
     }
+
+    /// Relate's explicit checkpoint: writes every note in its canonical form,
+    /// even when nothing is pending (design section 1). Unlike [`Store::close`],
+    /// which only writes pending changes, this rewrites a hand-edited
+    /// non-canonical note. A read-only store cannot be checkpointed.
+    pub fn checkpoint_explicit(&mut self) -> Result<()> {
+        if self.mode == OpenMode::ReadOnly {
+            return Err(Error::Unexpected(
+                "cannot checkpoint a read-only store".to_string(),
+            ));
+        }
+        self.db
+            .checkpoint()
+            .map_err(|e| Error::Unexpected(e.to_string()))
+    }
 }
 
 impl Drop for Store {
