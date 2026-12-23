@@ -48,6 +48,8 @@ rbd is a greenfield tool that keeps the good ideas and drops the rest. It is not
   - Being a drop-in replacement for bd, hooks, commands that create or manage worktrees (resolving the right store from any worktree is in scope), backup and compaction commands, raw query surface in v0.
   - Workflow orchestration policy such as routing, scheduling or model choice.
 
+  - Cut from v0.1 (ADR 0013): gh:pr, gh:run, timer and bead gates and `gate check`; formulas, molecules, `stale` and `lint`; `import`; Homebrew tap, crates.io publish and signing.
+
 ## **Decisions taken**
 
 |  |  |  |

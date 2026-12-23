@@ -167,14 +167,14 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `claim <id>` / `release <id> [--force]` | Atomic, inside one transaction, under the exclusive lock. `claim` succeeds only for an `open`, ready issue; same actor again is an idempotent success (`changed:false`); another holder is exit 4 naming the owner; any other status or a not-ready issue is exit 6 with the status or reasons. `release` clears the claim, sets `open` only when the issue was `in_progress` (a deferred or blocked issue keeps its status), and needs `--force` for another actor's claim; a closed issue is exit 6, and an `in_progress` issue held by another actor is the only exit-4 case of `claim` (a closed or deferred issue that still carries a claim is exit 6). `--json` data is the issue's digest plus `changed`; text lines are `claimed <id>` / `already claimed <id>` and `released <id>` / `not claimed <id>`. The failures carry `details` (`claimed_by`, `claimed_at`; `status`; `reasons`), and the message itself names the owner and `claimed_at`. Details: `docs/design/lock-and-claim.md`, ADR 0009, ADR 0010. |
 | `dep add <from> <type> <to>` / `dep rm <from> <type> <to>` / `dep list <id>` | Edges; `type` is `blocks`, `waits_for`, `parent_of`, `related` or `discovered_from`, stored from `from` to `to`. `dep add`: a missing issue is exit 3; a Wisp endpoint, a self edge on `related`/`discovered_from`, a second parent, a `parent_of` onto a dotted-id issue from anything but its immediate dotted parent, and any cycle across BLOCKS, WAITS_FOR and PARENT_OF are exit 6 (cycle message `dependency cycle: a -> b -> a`, shortest cycle, nothing written); re-adding an existing edge is a no-op success. `dep rm`: a missing edge is exit 3; removing `parent_of` from a dotted-id issue is exit 6 only when `from` is the dotted parent the id depends on (removing any other `parent_of` edge onto a dotted-id issue is allowed, so a merge's wrong second parent can be repaired). `--json` data for `dep add` and `dep rm` is `{"from": "<full id>", "type": "blocks", "to": "<full id>", "changed": true}` (`changed` is false only for `dep add` of an edge that already exists; always true for `dep rm`); text lines are `added`/`exists`/`removed <from> <type> <to>`; `dep list` returns the issue `edges` object as `show` does; `dep list` on a Wisp id is exit 6 (`dependency commands apply to issues only`), a bare hash matching both an Issue and a Wisp is exit 6 ambiguous, a node that is neither an Issue nor a Wisp is exit 3, and an unknown type is exit 2; `dep add` and `dep rm` set `updated_at` on the `from` issue only and are allowed on closed issues; `dep add` has no metadata flag in v0. Details: `readiness.md` section 5. |
 | `ready [--limit n]` / `blocked` | Digests in `list` order (priority, `created_at`, id); `--limit` applies after ordering. `blocked` adds `"reasons": [{"kind": "blocker", "id": "..."}]` to each digest, sorted by (kind, id), kinds `blocker`, `awaiting`, `gate`, `ancestor`, `deferred_ancestor`. |
-| `comment add <id> <text>` / `comment list <id>` | Comments. |
-| `gate add <issue> --type human|gh:pr|gh:run [--repo r] [--target t]` / `gate check [<id>]` / `gate resolve <id>` | `check` runs the `gh` CLI for gh gates and updates state; human gates are resolved by `resolve`. |
-| `wisp create ...` / `wisp promote <id>` | Local-only issues; promote relabels to Issue. |
-| `remember <key> <text>` / `recall [<key>]` / `forget <key>` | Memories. |
-| `prime` | Compact briefing for agents: resolved workspace, ready digests, claimed issues, rules. |
+| `comment add <issue> <text>` / `comment list <issue>` | Comments as separate `Comment` notes with an `ON` edge; immutable. Section 2 of `docs/design/remaining-commands.md`. |
+| `gate add <issue> [--reason t]` / `gate list [<issue>] [--all]` / `gate resolve <gate-id>` | Human gates only in v0.1 (ADR 0013); no `gate check`. Section 3 of `docs/design/remaining-commands.md`. |
+| `wisp create|list|show|close|promote|delete|gc` | Local-only scratch issues, standalone, never in ready/list/export. Section 4 of `docs/design/remaining-commands.md`. |
+| `remember <text> [--key k]` / `recall <key>` / `memories [query]` / `forget <key>` | Memories: derived or explicit key, 2,048 bytes each. Section 5 of `docs/design/remaining-commands.md`. |
+| `prime [--lean] [--budget n]` / `stats` | Agent briefing (deterministic, no workflow rules) and counts. Sections 6 of `docs/design/remaining-commands.md`. |
 | `sync [--dry-run]` | Section 7. |
-| `doctor [--fix]` | Validation (section 7), rebuilds `.relate/`, reports conflicts. |
-| `export [--format jsonl]` | Plain-file export of all durable data, so data is never stuck. |
+| `doctor [--fix] [--stale-days n]` / `doctor conflicts` / `doctor --clear-conflicts --yes` | Offline integrity checks; `--fix` never deletes a note file. Section 7 of `docs/design/remaining-commands.md`. |
+| `export [--format jsonl] [--output p] [--include-wisps]` | One-way JSONL exit, bd field names where they exist; there is no `import` (ADR 0013). Section 8 of `docs/design/remaining-commands.md`. |
 | `merge-driver %O %A %B %P` | Called by git; not for people. |
 | `mcp` | MCP server over stdio. |
 
@@ -182,7 +182,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 **Issue-id arguments** resolve as section 4 describes: `show` accepts the full id, a bare hash or a unique abbreviation; `update`, `close`, `reopen` and `create --parent` accept only the full id or an exact bare hash and refuse abbreviations with exit 3.
 
 **Output contract for `where` and `init` (ADR 0004).** Warnings go to stderr and the result line or JSON to stdout. The text form of a created store prints `initialized rbd store at <store> (prefix <p>)`, then `sync is available via <redacted URL>` when a remote is configured or `sync is unavailable (no remote configured)`. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same applies to error messages and git stderr embedded in `remote_unavailable`, while real URLs are compared internally. Credentials never appear in the JSON envelope. `prefix` is validated as `^[a-z0-9]+$` (exit 2 otherwise).
-Formulas, molecules, stale and lint come in the workflow milestone and are not specified here.
+Formulas, molecules, `stale` and `lint` are out of v0.1 (ADR 0013).
 
 ## 6. Merge rules
 
@@ -231,13 +231,7 @@ If `data/` has unmerged changes that git cannot resolve, `sync` leaves git's sta
 
 ## 9. MCP server
 
-`rbd mcp` runs over stdio, resolves its workspace from the directory it starts in (section 2) and calls `rbd-core` directly.
-
-**Always loaded (12):** `ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep` (add, remove, list), `comment`, `context` (the same content as `prime`), `stats`.
-
-**Behind `discover_tools` and `get_tool_info`:** `reopen`, gate tools, wisp tools, memory tools, `sync`, `doctor`, `export`, and (later) formula and molecule tools.
-
-Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP resource and prompt, there is no raw Cypher tool, destructive tools require a `confirm` argument, and every error carries the same code and `retryable` flag as the CLI.
+Contract in `docs/design/remaining-commands.md` section 10 (always-loaded set of 14 tools including `discover_tools` and `get_tool_info`, `confirm` for destructive tools, paging, error mapping) and ADR 0012 (`rmcp`, stdio only). No raw Cypher tool.
 
 ## 10. Test plan and acceptance gates
 
@@ -279,4 +273,4 @@ Rules (unchanged from the PRD): reads return digests, `prime` is also an MCP res
 
 - Whether relate promises a stable markdown layout (question sent to the relate team).
 - Whether relate can offer a lock wait with timeout, and refuse case-only collisions at write time.
-- Whether the MCP SDK crate for Rust is mature enough; checked at the start of the MCP milestone.
+- Settled in step 7: MCP SDK is `rmcp` (ADR 0012); the verified version is recorded there at build.

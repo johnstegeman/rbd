@@ -1,0 +1,201 @@
+# Step 7 design: the remaining commands, MCP server and release
+
+Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memories, `prime`, `stats`, `doctor`, `export`, the MCP server and release packaging. Decisions that change the PRD are in ADR 0012 (MCP SDK) and ADR 0013 (v0.1 scope). Everything here follows the conventions already fixed: JSON envelope and exit codes (spec section 5, ADR 0010), the lock (ADR 0009), merge and validation (ADR 0011).
+
+## 0. Scope decisions (owner rulings)
+
+| Topic | Ruling |
+|---|---|
+| MCP SDK | `rmcp`, official, stdio only (ADR 0012). |
+| Wisp cleanup | Explicit `wisp gc` only; never automatic. |
+| Memories | Derived key (or `--key`), 2,048 bytes each, prime cap; no corpus budget. |
+| Gates | Human gates only in v0.1. `gh:pr`, `gh:run`, timer and bead gates, and `gate check`, are not built (ADR 0013). No `gh` dependency, no fake-`gh` seam. |
+| Release | Archives, checksums and install scripts built by a mise task; no Homebrew tap, no crates.io publish (ADR 0013). |
+| Formulas, molecules, `stale`, `lint` | Out of v0.1 (ADR 0013). |
+| `import` | Not built. There is no bd migration (owner ruling); `export` exists so data is never stuck. |
+| GitHub exchange | Already built: it is `sync` (git on the `rbd-data` branch). Nothing else talks to GitHub in v0.1. |
+
+## 1. Common rules
+
+- Every command in this document follows spec section 5: `--json` envelope, exit codes 0, 2, 3, 4, 5, 6, 7, global flags, actor resolution. Reads take the shared lock and writes the exclusive lock (ADR 0009). Every write refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists.
+- Ids and shapes by label (the validation `bad_id` check becomes per label):
+
+| Label | Id shape | Notes |
+|---|---|---|
+| Issue | `<prefix>-<hash>` and dotted children | unchanged |
+| Wisp | `<prefix>-w-<hash>` | exactly two dashes, so it can never be an issue id (prefix has no dash). Hash length rule of ADR 0005, counted over `Wisp` nodes. |
+| Gate | `gate-<8>` | 8 lowercase base-36 characters, the last 8 of the SHA-256 digest of (issue id, actor, created_at, nonce). A collision with an existing gate retries with a new nonce, inside the transaction. |
+| Comment | `cmt-<8>` | same derivation over (issue id, actor, created_at, nonce). |
+| Memory | slug key | section 5. |
+
+- Text arguments that take free text accept `-` for "read stdin" (UTF-8, trailing newline kept as given).
+- Comments, gates, wisps and memories reuse the sync rules unchanged (ADR 0011): comments and gates have `created_at`, so a same-path add/add with differing `created_at` or `created_by` is an `id_collision`; Memory has no `created_at` and takes the scalar rule (section 2.4 of `sync.md`).
+
+## 2. Comments
+
+Storage: a `Comment` note `Comment/cmt-<8>.md`, properties `name`, `author`, `created_at`, body = text, and an `ON` edge from the comment to the issue (no edge properties). Two people commenting never touch the same file.
+
+| Command | Behavior |
+|---|---|
+| `comment add <issue> <text>` | Issue id resolves with the write rules (full id or exact bare hash). Text is `-` for stdin. Empty or whitespace-only text is exit 6; text over 65,536 bytes is exit 6. A closed issue accepts comments. A Wisp id is exit 6 (`comments are for issues`). Sets nothing on the issue (`updated_at` unchanged, so a comment never causes an issue merge). `author` = actor (`unknown` is allowed). Text output: the comment id. |
+| `comment list <issue>` | Read rules (abbreviations allowed). Ordered by `created_at`, then id. Text output: `<created_at> <author>: <first line>` blocks, then the full text indented by two spaces. |
+
+`--json` data: add returns `{id, issue, author, created_at}`. List returns `[{id, issue, author, created_at, text}]`.
+
+`show <id> --comments` embeds the same objects under `comments` (the field is absent without the flag); `comment_count` is always filled now (it was 0 until comments existed). `rbd show` counts with one query over `ON` edges.
+
+Comments are immutable in v0.1: no edit, no delete. Validation already deletes stubs and the validator additionally reports a Comment with no `ON` edge (`orphan_comment`, warning in `doctor`, not fixed).
+
+## 3. Gates (human only)
+
+A gate holds an issue until a person says it may proceed (review, a decision, a deploy window). It is a `Gate` note with a `GATES` edge to the issue; readiness already treats a gate whose state is not `passed` as a `gate` reason (readiness.md, ADR 0006), so nothing in readiness changes.
+
+Properties: `name`, `type` (`human`), `state` (`pending`, `passed`), `reason` (optional text), `checked_at` (set when the gate passes, otherwise absent), `created_at`, `updated_at`, `created_by`. `failed`, `repo` and `target` are reserved for later gate types and never written in v0.1. The sync group for gates stays (`state`, `checked_at`) taken together (sync.md section 2), so the resolver needs no change.
+
+| Command | Behavior |
+|---|---|
+| `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. Text output: the gate id. `--json` data: `{id, issue, type, state, reason, created_at}`. |
+| `gate list [<issue>] [--all]` | Pending gates, ordered by `created_at` then id; `--all` includes passed ones; `<issue>` filters. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at`). |
+| `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`). Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue now has no remaining reason). |
+
+Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A gate id is resolved exactly (no abbreviation). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
+
+## 4. Wisps
+
+A wisp is a scratch issue that never leaves this machine. Notes live in `Wisp/<id>.md`, which the data vault's `.gitignore` already excludes; validation already rejects durable-to-wisp edges. Wisps are never in `ready`, `blocked`, `list`, `stats` counts of issues, `prime` or `export` (unless `--include-wisps`).
+
+v0.1 wisps are standalone: they carry no dependency edges, no comments and no gates (`dep add` and `comment add` already refuse a Wisp endpoint with exit 6). They have the Issue properties with the Wisp id shape (section 1).
+
+| Command | Behavior |
+|---|---|
+| `wisp create <title> [-t type] [-p n] [-d text] [--design ...] [--acceptance ...] [--notes ...] [--label l]` | Same flags and validation as `create` minus `--parent` and `--external-ref`. Status `open`. `--json` data is the digest. |
+| `wisp list [--all]` | Wisps not closed; `--all` includes closed. Same digest and order as `list`. |
+| `wisp show <id>` | Full wisp (every property, no `edges`). Wisp ids resolve like issue ids (full id, bare hash is not valid here: a wisp needs the full id or an unambiguous suffix of at least 4 characters after `-w-`; ambiguity exit 6). |
+| `wisp close <id> [--reason text]` | Sets `closed`, `closed_at`, `close_reason`. Closing a closed wisp is a no-op. |
+| `wisp promote <id>` | Mints a new Issue id (ADR 0005 rules), copies every property and body section (keeping `created_at` and `created_by`, setting `updated_at`), deletes the wisp, all in one transaction. Output `{wisp, issue}` ids. A closed wisp promotes as a closed issue. A promoted issue becomes visible to sync at the next commit. |
+| `wisp delete <id> --yes` | Deletes the note. Without `--yes`: exit 2. |
+| `wisp gc [--age 24h] [--abandoned] [--force]` | Dry-run unless `--force`. Candidates: closed wisps whose `closed_at` is older than `--age`; with `--abandoned` also `open` wisps whose `updated_at` is older than `--age`. `in_progress` and `deferred` wisps are never candidates. `--age` is `<n>m`, `<n>h` or `<n>d` (other forms exit 2). `--json` data: `{dry_run, age, candidates: [ids], deleted: [ids]}` (`deleted` empty on a dry run). |
+
+`wisp` commands never need the remote and never trigger sync. Deleting `.relate/` and reopening keeps wisps because their notes are on disk; deleting the `Wisp/` folder deletes them (nothing else can restore them).
+
+## 5. Memories
+
+Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, `created_by`, body (`description`) = text. They sync like any note.
+
+| Command | Behavior |
+|---|---|
+| `remember <text> [--key k]` | Text is `-` for stdin. Empty text or over 2,048 bytes is exit 6. With `--key`: the key is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, else exit 6) and an existing memory with that key is overwritten (`updated_at` set). Without `--key`: a single token that already looks like a key (matches the key pattern, no spaces) is exit 2 with `give an explicit --key to store a single word`. Otherwise the key is derived (below); if that key exists with different text the key gets `-2`, `-3`, ... up to `-9` (then exit 6). Identical text under the derived key is a no-op success (`changed:false`). Text output: the key. |
+| `recall <key>` | Prints the text. A missing key is exit 3. Exact key only. |
+| `memories [query]` | Lists `key: first line (truncated to 80 characters)`, newest `updated_at` first, then key. With `query`: case-insensitive substring match over key and text. `--json` data: `[{key, text, updated_at}]` (full text). |
+| `forget <key>` | Deletes the note. Missing key is exit 3. |
+
+Derived key: lowercase the text, replace each run of characters outside `[a-z0-9]` with one `-`, take the first 8 words, trim leading and trailing `-`, truncate to 60 characters (cut at a `-` boundary when one exists after character 20), reject an empty result (exit 6).
+
+The spec's old `recall [<key>]` form is replaced by `memories`.
+
+## 6. `prime`
+
+`rbd prime [--lean] [--json] [--budget n]` prints the context an agent loads once per session. It is read-only, deterministic (no timestamps, no clock-dependent text), and states the checkout kind.
+
+Full mode, in order, as plain text; `--budget` (default 6,000 characters) trims later sections first by dropping rows and appending `(N more: rbd <command>)`:
+
+1. `# rbd active` then one line `workspace: <prefix> in <kind> (store <path>)` (`kind` from `where`: `primary` or `linked worktree`).
+2. `counts: <open> open (<ready> ready, <blocked> blocked), <in_progress> in progress, <gates> pending gates`.
+3. `## Your claims`: in_progress issues whose `claimed_by` is the actor, one digest line each (`<id> P<n> <type> <title>`), ordered as `list`. Omitted when none.
+4. `## Ready`: up to 10 ready digests in `ready` order, then `(N more: rbd ready)`.
+5. `## Memories`: newest first by `updated_at` then key, `key: text` (newlines collapsed to spaces), up to 4,000 characters in total, then `(N memories not shown: rbd memories)`. Omitted when none.
+6. `## Rules`, fixed text: track work in rbd; claim an issue before starting it (`rbd claim <id>`); close it with a reason (`rbd close <id> --reason ...`); record durable facts with `rbd remember`; do not edit files under `.rbd/`. It never mentions git, commits, pushing or any workflow that belongs to the owner.
+
+Lean mode (`--lean`, target 150 tokens, hard cap 700 characters): the workspace line, the counts line, claimed ids (ids only), the top 3 ready digests, one fixed rules line. No memories.
+
+`--json` data: `{mode, workspace: {store, prefix, kind}, counts: {open, ready, blocked, in_progress, gates_pending}, claimed: [digest], ready: [digest], memories: {shown: [{key, text}], omitted}, omitted: {ready}, text}`. `text` is the exact text output.
+
+`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. All counts come from one read transaction.
+
+## 7. `doctor`
+
+`rbd doctor [--fix] [--stale-days n] [--json]`, plus `doctor conflicts` and `doctor --clear-conflicts --yes`. Without `--fix` it is read-only and takes the shared lock; with `--fix`, the exclusive lock. `--fix` never deletes a note file; it deletes only `.relate/`, relationship entries and stub nodes, exactly what the sync validation rules already do.
+
+Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this order:
+
+| Check | What | `--fix` |
+|---|---|---|
+| `layout` | `.rbd/config.yaml`, `lock` path, `data/` is a git work tree on the configured branch | none (error, exit 6) |
+| `ontology` | `ontology.yaml` present, header version equal to the binary's; older or missing is an error | writes the current file (never when the file is newer: error "upgrade rbd") |
+| `git_config` | driver registered with this executable, `.gitattributes` and `.gitignore` canonical, `core.autocrlf=false` | re-asserts them |
+| `merge_state` | `MERGE_HEAD` present | none (error: run `rbd sync`) |
+| `symlinks` | tracked non-regular note paths | none (error) |
+| `sidecar` | store opens read-only; `.relate/` readable | deletes `.relate/` and rebuilds by a writable open |
+| `notes` | every note parses; every id matches its label shape (`bad_id`); case-only collisions in the work tree | none (reports) |
+| `links` | stubs, dangling targets, durable-to-wisp edges | the validation fixes |
+| `graph` | cycles over BLOCKS/WAITS_FOR/PARENT_OF, issues with two parents | the validation fixes |
+| `claims` | claim fields inconsistent with status (the normalisation rule) | the validation fix |
+| `stale_claims` | `in_progress` claimed more than `--stale-days` ago (default 14), warning only | none (the owner decides; `rbd release <id> --force`) |
+| `orphans` | Comments with no `ON` edge, Gates with no `GATES` edge | none |
+| `locks` | leftover `.relate.writer` / `.relate.lock` files | none; info only, they are harmless (lock-and-claim.md) |
+| `conflicts` | unreviewed entries in `conflicts.jsonl` (count by kind) | none |
+
+`doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
+
+`doctor conflicts [--json]` prints the entries (`ts, kind, id, fields...`, oldest first). `doctor --clear-conflicts --yes` truncates the file after printing how many entries were removed; without `--yes` it is exit 2.
+
+## 8. `export`
+
+`rbd export [--format jsonl] [--output <path>|-] [--include-wisps]`; default output is stdout. One JSON object per line, ordered by kind (`issue`, `gate`, `comment`, `memory`, `wisp`) then id; timestamps as stored. Reads take a shared lock; the output is a single consistent snapshot (one read transaction). Nothing is written when `--output` cannot be created (exit 1).
+
+Issue lines use bd's field names where they exist so existing tooling can read them: `id, title, description, design, acceptance_criteria, notes, status, priority, issue_type, assignee, created_at, created_by, updated_at, closed_at, close_reason, labels, external_ref, claimed_by, claimed_at, dependencies, comment_count`, plus `"kind":"issue"`. `dependencies` is bd-shaped (the dependent is `issue_id`): `[{issue_id, depends_on_id, type, created_at, created_by}]` with these mappings: `BLOCKS a→b` is `{issue_id: b, depends_on_id: a, type: "blocks"}`; `WAITS_FOR w→x` is `{issue_id: w, depends_on_id: x, type: "waits-for"}`; `PARENT_OF p→c` is `{issue_id: c, depends_on_id: p, type: "parent-child"}`; `RELATED` and `DISCOVERED_FROM` keep `issue_id` = from, type `related` / `discovered-from`. Gate lines: `{kind:"gate", id, issue, type, state, reason, checked_at, created_at, created_by}`. Comment lines: `{kind:"comment", id, issue, author, created_at, text}`. Memory lines: `{kind:"memory", key, text, updated_at}`. Wisp lines follow the issue shape with `kind:"wisp"` and `dependencies: []`.
+
+The JSONL is a one-way exit: there is no `import` (ADR 0013). `--format` other than `jsonl` is exit 2. The `--json` envelope is not used by `export` (the output is the data); errors still use it when `--json` is given.
+
+## 9. GitHub exchange
+
+The exchange is `sync` (sync.md): a dedicated `rbd-data` branch of the project's own remote. v0.1 does not read or write GitHub issues, pull requests or runs, and has no `gh` integration. The README documents the setup (`rbd init` with a remote; `rbd sync`) and that the branch is ordinary git.
+
+## 10. MCP server
+
+Decision and rationale: ADR 0012. This section is the contract.
+
+**Runtime.** `crates/rbd-mcp` depends on `rmcp` with default features off and `server`, `macros`, `transport-io` (and `schemars`) enabled; `tokio` with the `rt`, `macros` and `io-std` features only. Pin the exact `rmcp` version in `Cargo.toml` and record it in ADR 0012's Evidence. The server runs one current-thread runtime; every tool handler calls `rbd-core` inside `tokio::task::spawn_blocking`, so the synchronous lock wait never stalls the protocol loop. Nothing but protocol frames goes to stdout; diagnostics go to stderr. The workspace is resolved once at startup from the current directory (spec section 2); a missing store makes `rbd mcp` exit 3 with the message on stderr before the handshake. The actor comes from the same resolution as the CLI (`--actor`, `RBD_ACTOR`, git name, `unknown`); `claim` refuses `unknown`, so hosts should set `RBD_ACTOR` per agent.
+
+**Tool results.** Success: `structuredContent` = the CLI's `data`; `content` = one text item with the same JSON, compact. Failure: `isError: true`, `structuredContent` = the envelope's `error` object (`{code, message, retryable, details?}`) and the same JSON as text. No tool returns a bare string. Tool names are snake_case; arguments mirror CLI flags with `--` removed and `-` replaced by `_`.
+
+**Always loaded (14 tools):** `ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep` (`action`: add, rm, list), `comment` (`action`: add, list), `context` (`mode`: lean or full; the `prime` text and data), `stats`, `discover_tools`, `get_tool_info`. Read tools are annotated `readOnlyHint: true`; `close` and `update` are not destructive (nothing is lost); no tool is `openWorldHint` except `sync`.
+
+**Behind `discover_tools` / `get_tool_info`:** `reopen`, `release`, `gate_add`, `gate_list`, `gate_resolve`, `wisp_create`, `wisp_list`, `wisp_show`, `wisp_close`, `wisp_promote`, `wisp_delete`, `wisp_gc`, `remember`, `recall`, `memories`, `forget`, `sync`, `doctor`, `export` (returns the JSONL text, capped at 1 MiB with `truncated: true`). `discover_tools` returns `[{name, summary}]` (optional `query` substring filter); `get_tool_info(name)` returns the tool's input JSON Schema and a one-line description. Hidden tools are still callable by name (they are registered, only left out of the initial `tools/list`; `tools/list` has an `include_hidden` meta argument for hosts that want everything).
+
+**Destructive tools** require `confirm: true` (otherwise a `usage` error, nothing done): `forget`, `wisp_delete`, `wisp_gc` when `force` is true, `doctor` with `fix` or `clear_conflicts`. They are annotated `destructiveHint: true`.
+
+**Paging.** `list`, `ready` and `blocked` take `limit` (default 50, max 200) and `cursor`; the result is `{items, next_cursor}`. A cursor is the opaque base64 of the next offset, valid because the order is deterministic; a malformed cursor is a `usage` error. The CLI keeps `--limit` only.
+
+**Resources and prompt.** Resource `rbd://prime` (text, the lean prime) and prompt `prime` (the full prime text as one user message). Server `instructions`: two sentences naming `context` and `discover_tools`. No raw Cypher tool, and `rbd mcp` never starts relate's own server (PRD).
+
+**Unknown write outcome.** The core never replays a write. If the handler task is cancelled or panics after a write began, the call returns `unexpected` with `retryable: false` and the message `outcome unknown: read the issue before retrying`; this is the v0.1 form of the PRD's `indeterminate` state and is documented in the README.
+
+**Tests.** The test client is `rmcp`'s own client over `transport-child-process` (a dev-dependency) driving the built `rbd mcp`: handshake; the 14-tool initial list; each always-loaded tool against a real store; one hidden tool through `get_tool_info` then a call; a destructive tool without `confirm`; error mapping for `busy` (a held lock, `RBD_LOCK_WAIT_MS=100`), `not_found`, `conflict`; paging across 120 issues; stdout carries only frames (a deliberately failing startup leaves stdout empty).
+
+## 11. Release packaging
+
+Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`). Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`.
+
+- `mise run dist [--target t]` builds `cargo build --release --locked --target t`, then creates `dist/rbd-<version>-<target>.tar.gz` (`.zip` on Windows) holding the `rbd` binary, `LICENSE` if present, `README.md` and `CHANGELOG.md`, and writes `dist/SHA256SUMS` (one line per archive, sorted). Locally only the host target and, through Docker, the Linux targets are built; the other targets are built by the release workflow.
+- `.github/workflows/release.yml` triggers on a `v*` tag, builds the five targets natively on a matrix, uploads the archives and `SHA256SUMS` as a GitHub release. The file is created in the repository like `ci.yml`; nothing runs, and no tag or release is created, until the owner pushes a tag (approval required).
+- `install.sh` (POSIX sh) and `install.ps1`: detect OS and architecture, download the matching archive and `SHA256SUMS` from `https://github.com/<owner>/<repo>/releases/download/v<version>/`, verify the checksum (`sha256sum` or `shasum -a 256`; `Get-FileHash` on Windows), install into `$HOME/.local/bin` (Windows: `%LOCALAPPDATA%\rbd\bin`) or `--dir`, and print the PATH hint. `<owner>/<repo>` is a single constant at the top of each script, left as `OWNER/REPO` with a comment; the bead asks the owner for the value and does not guess it. The scripts take `RBD_VERSION` (default: the version baked in at packaging) and refuse any checksum mismatch. Tests run the scripts against a local `file://`-style fixture directory (no network) using a `RBD_RELEASE_BASE` override.
+- `CHANGELOG.md` (Keep a Changelog format, one `0.1.0` entry listing the command set and the cuts in ADR 0013). `README.md` quickstart: install, `rbd init`, create, ready, claim, close, sync, `rbd mcp` host configuration snippet, and the limits (network file systems, Windows leg status, no import).
+- No Homebrew tap, no crates.io publish, no signing/notarization in v0.1 (ADR 0013); the macOS archive carries the quarantine note in the README.
+
+## 12. Spec changes that follow
+
+`implementation-spec.md` section 5 is updated: the `comment`, `gate`, `wisp`, memory, `prime`, `stats`, `doctor`, `export` rows point here and are corrected (no `gate check`, `memories` replaces `recall` without arguments); section 9 points here; section 12 drops the MCP SDK item. The three implementation beads and their order are in section 13.
+
+## 13. Implementation beads
+
+1. **rbd-f8i, step 7a: comments, gates, wisps, memories, prime, stats, doctor, export.** Sections 1 to 9 (the id shapes and per-label `bad_id` check, `show --comments`).
+2. **rbd-1gc, step 7b: MCP server.** Section 10 and ADR 0012. Depends on 7a for the hidden tools; the always-loaded tools can start earlier.
+3. **rbd-kt5, step 7c: release packaging, docs and CI.** Section 11 and ADR 0013 (the bead's Homebrew tap and winget/scoop drafts are cut for v0.1).
+
+## 14. Test plan (summary)
+
+- 7a (comments to memories): each command's exit codes and JSON shapes; gate lifecycle against readiness (`blocked` shows `gate` and `ready` releases the issue after `gate resolve`); wisp never in `ready`/`list`/`export`; wisp promote preserves fields; `wisp gc` candidate rules table; memory key derivation table (unicode, long text, collisions up to `-9`); concurrent `comment add` from two processes; sync of a comment, a gate and a memory across two clones.
+- 7a (prime to export): `prime` golden files (full, lean, over budget) with a fixed store; `prime` byte-identical on repeated runs; `doctor` clean store is all `ok`; one corrupted-store case per check and its `--fix`; `export` golden with every kind and a bd-shape check of the dependency mapping.
+- 7b: section 10 tests.
+- 7c:  `dist` produces the host archive and a verifying `SHA256SUMS`; `install.sh` against a local fixture; `install.ps1` verified on the Windows CI leg when it exists.

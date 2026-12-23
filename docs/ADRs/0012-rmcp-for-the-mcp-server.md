@@ -1,0 +1,25 @@
+# 0012. The MCP server uses rmcp, stdio only
+
+Status: accepted (step 7 design).
+
+## Context
+
+`rbd mcp` is a second front end over `rbd-core` (PRD, spec section 9). The protocol layer is either the official Rust SDK (`rmcp`, modelcontextprotocol/rust-sdk) or hand-written JSON-RPC. `rbd-core` is synchronous; `rmcp` is async on tokio.
+
+## Decision
+
+- Use `rmcp` with default features off and `server`, `macros`, `transport-io` (plus `schemars`) on. No HTTP, auth or TLS features, so no extra C or TLS dependency enters the tree (`no_c_dependency.rs` keeps guarding this).
+- Pin the exact version in `Cargo.toml`; the build bead records the version it verified in Evidence below.
+- Run one current-thread tokio runtime in `rbd mcp`; every tool handler calls `rbd-core` in `spawn_blocking`.
+- Dev-dependency: `rmcp` client with `transport-child-process` for the integration tests.
+- Fallback: if `rmcp` fails to build on any of the five release targets or adds a C dependency, hand-roll JSON-RPC over stdio and supersede this ADR.
+
+## Evidence
+
+docs.rs shows `rmcp` as the official SDK, at 3.x, with `server`, `macros`, `transport-io` and `schemars` features and HTTP/auth behind separate features. Owner chose it over a hand-rolled server. To fill in at build: verified version, binary size delta, Windows build result.
+
+## Consequences
+
+- Protocol drift (spec revisions, resources, prompts) is the SDK's job.
+- The binary gains tokio and rmcp; startup and size are measured once and recorded here.
+- Tool schemas derive from Rust types via `schemars`, so `get_tool_info` cannot drift from the handlers.
