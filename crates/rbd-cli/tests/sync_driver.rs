@@ -214,6 +214,14 @@ fn an_empty_base_is_an_add_add_and_merges() {
     let out = store.merge_driver(&[&empty, &ours, &theirs, &rel], &[("RBD_ACTOR", "bob")]);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "the driver prints nothing on success"
+    );
+    assert!(
+        stderr.is_empty(),
+        "the driver prints nothing on success: {stderr}"
+    );
     assert_eq!(
         std::fs::read(&ours).expect("read the merged note"),
         issue_note("T2", THEIRS_CLOCK),
@@ -224,4 +232,27 @@ fn an_empty_base_is_an_add_add_and_merges() {
     assert_eq!(records[0].field.as_deref(), Some("title"));
     assert_eq!(records[0].kept, serde_json::json!("T2"));
     assert_eq!(records[0].lost, serde_json::json!("T1"));
+}
+
+#[test]
+fn a_record_that_cannot_be_appended_exits_6_and_leaves_ours_untouched() {
+    let store = Store::new("append");
+    let (base, ours, theirs, rel) = driver_files(&store.files, "T1", "T2");
+    let before = std::fs::read(&ours).expect("read our snapshot");
+    // A directory at the record file's path makes the append fail.
+    std::fs::create_dir_all(conflicts_path(&store.store_dir()))
+        .expect("create a directory at the record file's path");
+
+    let out = store.merge_driver(&[&base, &ours, &theirs, &rel], &[("RBD_ACTOR", "bob")]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(6), "stderr: {stderr}");
+    assert!(
+        stderr.contains(REL),
+        "the failure names the note {REL}: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&ours).expect("read our snapshot"),
+        before,
+        "%A is byte-identical to before the failed merge: records go in first"
+    );
 }

@@ -311,19 +311,19 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
 /// `%A`, the worktree file the merged note is written to, `theirs` is `%B` and
 /// `path` is `%P`, the note's path in the vault. The three snapshots are read
 /// through relate, merged by [`crate::merge::merge_notes`], and the result
-/// rendered back into relate's canonical form; only then is `%A` written, in
-/// one write and never with conflict markers. Each conflict record the merge
+/// rendered back into relate's canonical form. Each conflict record the merge
 /// produced is appended to `<store>/conflicts.jsonl`, where the store is the
 /// parent of the working directory: git runs the driver from the worktree
 /// root (design section 5). The driver takes no lock — sync already holds it
-/// and a one-line append is atomic enough.
+/// and a one-line append is atomic enough. Only when every record is in is
+/// `%A` written, in one write and never with conflict markers.
 ///
 /// Any failure — a snapshot relate will not read (a parse failure, conflict
 /// markers, an unknown label directory), a render failure, a write or an
 /// append — is `Error::Validation` naming `path`, so the driver exits 6 and
-/// git leaves the path unmerged for a person (design 2.6 step 4). `%A` is not
-/// written until the merged note has rendered, so on failure it is
-/// byte-identical to what git handed over.
+/// git leaves the path unmerged for a person (design 2.6 step 4). `%A` is
+/// written last — after the render and after every record is appended — so on
+/// any failure it is byte-identical to what git handed over.
 pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<()> {
     // git passes an empty `%O` for a path added on both sides (design 2.4).
     let base_note = if base.as_os_str().is_empty() {
@@ -338,18 +338,11 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
     let bytes = render_note(&merged).map_err(|err| driver_failure(path, &err))?;
 
     // The store directory is the parent of the working directory, resolved
-    // before `%A` is written so that a failure here leaves it untouched.
+    // before anything is written so that a failure here leaves `%A` untouched.
     let store = store_directory(path)?;
 
-    // One write, and only now that the merged note has rendered: git gets
-    // relate's canonical bytes or its file back exactly as it was handed over.
-    std::fs::write(ours, &bytes).map_err(|err| {
-        driver_failure(
-            path,
-            &Error::Unexpected(format!("cannot write {}: {err}", ours.display())),
-        )
-    })?;
-
+    // The records go in first: the driver exits 6 on any failure and leaves
+    // `%A` byte-identical to what git handed it, so `%A` is written last.
     let at = now_rfc3339_millis();
     let actor = std::env::var("RBD_ACTOR").unwrap_or_default();
     for record in &records {
@@ -359,6 +352,15 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
         filled.sync = String::new();
         append_conflict(&store, &filled).map_err(|err| driver_failure(path, &err))?;
     }
+
+    // Last, in one write, relate's canonical bytes: git gets the merged note or
+    // its file back exactly as it was handed over.
+    std::fs::write(ours, &bytes).map_err(|err| {
+        driver_failure(
+            path,
+            &Error::Unexpected(format!("cannot write {}: {err}", ours.display())),
+        )
+    })?;
     Ok(())
 }
 
