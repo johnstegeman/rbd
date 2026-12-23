@@ -27,6 +27,9 @@ ADR if a decision changes; do not code around it.
   (validation module), stage 3 (full state machine and failure table), stage 5 (`Wisp/` never
   leaves the machine). Each stage lands with its scenarios from design section 7.
 - Per-file driver cost measured and reported in a bead comment on `rbd-oi4`.
+- `rbd sync --dry-run` in scope, per `sync.md` section 9: shared lock, `git fetch`,
+  report only, nothing written in `data/` (no commit, no merge, no `conflicts.jsonl`);
+  exit 0 when the remote answers, 7 when it does not. No simulated merge.
 - Bead acceptance at the end: the 22 scenarios of design section 7, first push of an orphan
   `rbd-data` branch, unrelated histories refused (exit 6), a three-clone convergence test; CI
   green on the three platforms; scenarios deterministic over 20 repeated runs; a store that has
@@ -155,6 +158,20 @@ guess. The first three are recorded in `docs/design/sync.md` section 3 phase A a
   parse stops with exit 6 again (scenarios 14, 17).
 - **No remote (`init --local`).** `rbd sync` fails before phase A with the existing "sync is
   unavailable (no remote configured)" error (exit 2); nothing is committed.
+
+## Owner answers at the builder check
+
+Both were written into the contract by the owner and amend ADR 0011.
+
+- **Case-only id collisions** (`sync.md` 4.1, validation item 6 amended). Settled in git's index
+  before the store opens: group tracked paths by lowercase, keep the all-lowercase path,
+  `git rm --cached` the others (deleting the file where the file system kept it), and record
+  `bad_id` with the dropped note's full text from the git object. A group with no lowercase
+  member is reported only. Runs in phase A and after the merge in phase C. Scenario 13 expects
+  exit 0 and the lowercase note surviving on all three platforms.
+- **`rbd sync --dry-run`** (`sync.md` section 9): fetch-and-report only — shared lock,
+  `remote_branch`, `ahead`, `behind`, `uncommitted`, `both_sides_changed`, `would`; nothing
+  written in `data/`; exit 0 or 7.
 
 ## What's left to the builder
 

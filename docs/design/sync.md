@@ -124,7 +124,11 @@ Run in one write transaction **before** the explicit checkpoint. Every fix appen
 3. **Cycles** over BLOCKS, WAITS_FOR and PARENT_OF in precedence orientation (`find_cycles`): in each cycle drop the edge with the latest `created_at` (tie: larger edge key `from|type|to`), never a PARENT_OF edge onto a dotted-id child from its dotted parent; repeat until acyclic. Record `cycle_fixed`.
 4. **Two parents** (`find_two_parents`): keep the dotted-id parent if the child's id says so, otherwise the edge with the earliest `created_at` (tie: smaller parent id); drop the rest. Record `two_parents_fixed`.
 5. **Claim consistency:** the normalisation of 2.2 (`claimed_by` with status `open`, `in_progress` with no claim).
-6. **Ids:** names that break the id rule are reported (`bad_id`), not changed.
+6. **Ids:** a note whose name breaks the id rule is reported (`bad_id`) and left alone, **except** the case-only collision handled in 4.1.
+
+### 4.1 Case-only collisions (decided in the step 6 build check)
+
+Measured on relate 1.7.0 (Linux, both `Issue/aa.md` and `Issue/AA.md` on disk): relate does not refuse; it loads them as one node and an explicit checkpoint writes `AA.md` and deletes `aa.md`, silently losing one of the two notes. On macOS and Windows the checkout has already collapsed the pair into one file. So the collision must be settled before the store is opened, in git's index, which behaves the same on all three platforms: after the merge (and in phase A) list the tracked paths of the commit, group by lowercase, and for every group with more than one path keep the all-lowercase path (the valid id), `git rm --cached` the others (and delete the file where the file system kept it), and append a `bad_id` record whose `detail` holds the dropped note's full text read from the git object. A group with no lowercase member is reported and left alone. Every clone applies the same rule to the same tree, so they converge on the lowercase note.
 
 Owner decision: 3 and 4 fix deterministically. Both clones compute the same result from the same merged graph, so concurrent fixes converge: both drop the same edge, and removal by either side wins (2.3).
 
@@ -136,7 +140,7 @@ Owner decision: 3 and 4 fix deterministically. Both clones compute the same resu
 - **Command line:** `merge.rbd.driver = "<exe> merge-driver %O %A %B %P"` where `<exe>` is `std::env::current_exe()` with `\` turned into `/`, wrapped in double quotes with `"`, `$`, `` ` `` and `\` escaped. git runs it through its bundled `sh` on Windows; forward slashes survive that and spaces are covered by the quotes. The same string is used on macOS and Linux.
 - **`%P` and the working directory:** the driver is run from the worktree root (measured), so the store directory is the parent of the current directory, exactly as `lock_path`; `conflicts.jsonl` is `<store>/conflicts.jsonl`. The driver does not take `.rbd/lock` (sync already holds it; a plain `git pull` is not covered by it, and a one-line append is atomic enough).
 - **Line endings:** vault `.gitattributes` is `*.md merge=rbd -text eol=lf`; `core.autocrlf=false` in the data repository. To verify on Windows CI: a note written by rbd round-trips byte for byte through commit, clone and checkout.
-- **Case-insensitive file systems:** ids are lowercase (spec 4), so rbd never creates two paths differing only by case. A pair arriving from a non-rbd client is reported by `bad_id`; the checkout on macOS or Windows may already have collapsed it, which `doctor` notes.
+- **Case-insensitive file systems:** ids are lowercase (spec 4), so rbd never creates two paths differing only by case. A pair arriving from a non-rbd client is settled in the index before the store opens (4.1): lowercase wins, the other note is kept in `conflicts.jsonl`.
 
 ## 6. `conflicts.jsonl`
 
@@ -162,7 +166,7 @@ Harness: Rust integration tests in `crates/rbd-cli/tests/`, a local bare reposit
 | 10 | Same id created twice with different content | merged note, `id_collision` with both originals |
 | 11 | Durable issue linking to a wisp | edge removed, wisp never reaches the remote |
 | 12 | Link to an issue that the other side deleted (arrives through a one-sided merge) | stub removed, edge gone, note rewritten |
-| 13 | Case-only key collision pushed by a plain git client | `bad_id` reported, sync finishes |
+| 13 | Case-only key collision (`Issue/AA.md` next to `Issue/aa.md`) pushed by a plain git client | the lowercase note stays on all three platforms, the other is dropped with its full text in a `bad_id` record, sync finishes exit 0 |
 | 14 | Note with conflict markers from a non-rbd client | sync exit 6 naming file and line, git state untouched, rerun after fix resumes |
 | 15 | CRLF note from a Windows client | normalised to LF, canonical after sync |
 | 16 | Both edit `ontology.yaml`; one has a higher header | exit 6 ("upgrade rbd") on the older binary, older file replaced by the newer binary |
@@ -176,3 +180,7 @@ Harness: Rust integration tests in `crates/rbd-cli/tests/`, a local bare reposit
 ## 8. Thin slice (first thing inside rbd-oi4)
 
 Smallest end-to-end proof: two clones, one local bare remote. A runs `init` and `create`, `sync` (publishes the branch). B `init` (fetches) and `sync`. Both edit the title of the same issue five milliseconds apart and `sync`. Expected: the later title in both clones after the second sync, one `field` record, byte-identical trees, driver registered, `git status` clean, notes canonical. This exercises the driver round trip, explicit-checkpoint ordering, the phased lock and the push retry; everything else is added on it.
+
+## 9. `sync --dry-run`
+
+A report, not a simulation. It writes nothing in `data/` (no phase A commit, no merge, no `conflicts.jsonl`): it takes the shared lock, runs `git fetch` (this updates only the remote-tracking ref) and compares. Output (`--json` data): `remote_branch` (present or not), `ahead` and `behind` (commits), `uncommitted` (changed note files in `data/`), `both_sides_changed` (paths changed locally and on the remote since the merge base, the ones that would reach the driver), and `would`: `nothing`, `push`, `fast_forward` or `merge`. Exit 0 when the remote answers, 7 when it does not. A full simulated merge is not offered: `git merge-tree` would run the driver and write conflict records.

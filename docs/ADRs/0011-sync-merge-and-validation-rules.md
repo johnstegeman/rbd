@@ -24,3 +24,8 @@ Step 6 designed the merge driver, the sync state machine and validation against 
 - The root commit hash changes once more (ADR 0004, ADR 0007 literals in tests).
 - Two clones fix the same cycle the same way, so concurrent fixes converge.
 - A relate upgrade that changes the note rendering changes the driver output with it; the canonical-form test must also run on a driver-produced vault.
+
+## Amendment (2026-12-23, step 6 build check)
+
+- Case-only id collisions are settled in git's index before the store opens: the lowercase path wins, the other is dropped and kept in full in a `bad_id` record (`sync.md` 4.1). Measured: relate collapses the pair into one node and its checkpoint deletes one note, so "report only" would lose data silently.
+- `rbd sync --dry-run` is a fetch-and-report path that writes nothing in `data/` (`sync.md` section 9).
