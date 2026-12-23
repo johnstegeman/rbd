@@ -9,14 +9,15 @@ use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, close_issue, close_wisp, create_issue,
-    create_wisp, delete_wisp, dep_add, dep_list, dep_remove, forget, git_user_name, init_store,
-    list_comments, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config, Digest,
-    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
+    create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor, forget, git_user_name,
+    init_store, list_comments, list_gates, list_issues, list_memories, list_wisps,
+    now_rfc3339_millis, prime, promote_wisp, ready_issues, recall, release_issue, remember,
+    reopen_issue, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
+    show_wisp, stats, sync_dry_run, sync_store, update_issue, wisp_gc, with_store_read,
+    with_store_write, Comment, Config, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef,
+    Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate,
+    ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
+    SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
     GATE_TYPES,
 };
 
@@ -245,6 +246,15 @@ enum Command {
     },
     /// Print the store's counts: issues, ready and blocked work, gates, comments, memories and wisps.
     Stats,
+    /// Check the store offline: layout, notes, links, graph, claims and leftovers.
+    Doctor {
+        /// Repair what section 7 allows (takes the exclusive lock).
+        #[arg(long)]
+        fix: bool,
+        /// How many days an in-progress claim may stand before it is stale.
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_STALE_DAYS)]
+        stale_days: i64,
+    },
     /// Sync the store with its remote.
     Sync {
         /// Report what a sync would do without writing anything.
@@ -404,14 +414,14 @@ enum WispCommand {
     },
 }
 
-fn run() -> Result<(), Error> {
+fn run() -> Result<u8, Error> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) if err.use_stderr() => return Err(Error::Usage(clap_message(&err))),
         Err(err) => {
             // --help and --version: clap's own output, exit 0.
             let _ = err.print();
-            return Ok(());
+            return Ok(0);
         }
     };
     match &cli.command {
@@ -566,6 +576,7 @@ fn run() -> Result<(), Error> {
         Some(Command::Forget { key }) => cmd_forget(&cli, key),
         Some(Command::Prime { lean, budget }) => cmd_prime(&cli, *lean, *budget),
         Some(Command::Stats) => cmd_stats(&cli),
+        Some(Command::Doctor { fix, stale_days }) => cmd_doctor(&cli, *fix, *stale_days),
         Some(Command::MergeDriver {
             base,
             ours,
@@ -600,14 +611,14 @@ fn actor(cli: &Cli) -> String {
 }
 
 /// `rbd where`: resolve the store for the current directory and print it.
-fn cmd_where(cli: &Cli) -> Result<(), Error> {
+fn cmd_where(cli: &Cli) -> Result<u8, Error> {
     let output = resolved(cli)?;
     if cli.json {
         println!("{}", Envelope::success(&output).to_json());
     } else {
         print_where(&output);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd init`: resolve first (a found store is a rerun that writes nothing);
@@ -617,7 +628,7 @@ fn cmd_init(
     prefix: Option<String>,
     remote: Option<String>,
     local: bool,
-) -> Result<(), Error> {
+) -> Result<u8, Error> {
     let cwd = std::env::current_dir()
         .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
     let env_dir = std::env::var_os("RBD_DIR").filter(|value| !value.is_empty());
@@ -636,12 +647,12 @@ fn cmd_init(
     } else {
         print_init(&outcome, explicit);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd create`: one transaction; the text form prints the id, `--json` the
 /// digest.
-fn cmd_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
+fn cmd_create(cli: &Cli, new: NewIssue) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
@@ -653,11 +664,11 @@ fn cmd_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
     } else {
         println!("{}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd show`: the full issue; `--comments` embeds its comments.
-fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<(), Error> {
+fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id, comments))?;
     if cli.json {
@@ -665,12 +676,12 @@ fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<(), Error> {
     } else {
         print_full(&issue);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd comment add`: one transaction under the exclusive lock; the text form
 /// prints the comment id, `--json` the comment object.
-fn cmd_comment_add(cli: &Cli, issue: &str, text: &str) -> Result<(), Error> {
+fn cmd_comment_add(cli: &Cli, issue: &str, text: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let text = read_text(text)?;
     let actor = actor(cli);
@@ -683,11 +694,11 @@ fn cmd_comment_add(cli: &Cli, issue: &str, text: &str) -> Result<(), Error> {
     } else {
         println!("{}", comment.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd comment list`: one issue's comments, oldest `created_at` first.
-fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<(), Error> {
+fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let comments = with_store_read(&where_out.data, |conn| list_comments(conn, issue))?;
     if cli.json {
@@ -697,7 +708,7 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<(), Error> {
             print_comment(comment);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd gate add`: one transaction under the exclusive lock; the text form
@@ -707,7 +718,7 @@ fn cmd_gate_add(
     issue: &str,
     reason: Option<&str>,
     type_: Option<&str>,
-) -> Result<(), Error> {
+) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let reason = match reason {
         Some(text) => Some(read_text(text)?),
@@ -724,12 +735,12 @@ fn cmd_gate_add(
     } else {
         println!("{}", gate.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd gate list`: pending gates (or every gate with `--all`), oldest
 /// `created_at` first.
-fn cmd_gate_list(cli: &Cli, issue: Option<&str>, all: bool) -> Result<(), Error> {
+fn cmd_gate_list(cli: &Cli, issue: Option<&str>, all: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let gates = with_store_read(&where_out.data, |conn| list_gates(conn, issue, all))?;
     if cli.json {
@@ -739,13 +750,13 @@ fn cmd_gate_list(cli: &Cli, issue: Option<&str>, all: bool) -> Result<(), Error>
             print_gate(gate);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd gate resolve`: one transaction under the exclusive lock. `--json` data
 /// is the gate plus `changed` and `issue_ready`; the text form says whether
 /// the gate was already passed and whether the issue is ready.
-fn cmd_gate_resolve(cli: &Cli, gate_id: &str) -> Result<(), Error> {
+fn cmd_gate_resolve(cli: &Cli, gate_id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let resolution = with_store_write(&where_out.data, |conn| resolve_gate(conn, gate_id, &now))?;
@@ -767,11 +778,11 @@ fn cmd_gate_resolve(cli: &Cli, gate_id: &str) -> Result<(), Error> {
             resolution.gate.id, resolution.gate.issue
         );
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd list`: digest rows.
-fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<(), Error> {
+fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let digests = with_store_read(&where_out.data, |conn| list_issues(conn, &filter))?;
     if cli.json {
@@ -781,11 +792,11 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<(), Error> {
             print_digest_line(digest);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd update`: one transaction.
-fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<(), Error> {
+fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| update_issue(conn, &update, &now))?;
@@ -794,11 +805,11 @@ fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<(), Error> {
     } else {
         println!("updated {}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd close`: one transaction; closing a closed issue writes nothing.
-fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Error> {
+fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| {
@@ -809,11 +820,11 @@ fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Error> {
     } else {
         println!("closed {}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd reopen`: one transaction.
-fn cmd_reopen(cli: &Cli, id: &str) -> Result<(), Error> {
+fn cmd_reopen(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| reopen_issue(conn, id, &now))?;
@@ -822,13 +833,13 @@ fn cmd_reopen(cli: &Cli, id: &str) -> Result<(), Error> {
     } else {
         println!("reopened {}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd claim`: one transaction under the exclusive lock. `--json` data is the
 /// digest plus `changed`; text says whether the claim was new. The failure
 /// message names the holder; the JSON error carries `details` (ADR 0010).
-fn cmd_claim(cli: &Cli, id: &str) -> Result<(), Error> {
+fn cmd_claim(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
@@ -840,11 +851,11 @@ fn cmd_claim(cli: &Cli, id: &str) -> Result<(), Error> {
     } else {
         println!("already claimed {}", result.digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd release`: one transaction under the exclusive lock.
-fn cmd_release(cli: &Cli, id: &str, force: bool) -> Result<(), Error> {
+fn cmd_release(cli: &Cli, id: &str, force: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
@@ -858,11 +869,11 @@ fn cmd_release(cli: &Cli, id: &str, force: bool) -> Result<(), Error> {
     } else {
         println!("not claimed {}", result.digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd dep add`: one transaction; the text form says whether the edge is new.
-fn cmd_dep_add(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error> {
+fn cmd_dep_add(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let actor = actor(cli);
     let now = now_rfc3339_millis();
@@ -876,11 +887,11 @@ fn cmd_dep_add(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error
     } else {
         println!("exists {} {} {}", edge.from, edge.type_, edge.to);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd dep rm`: one transaction.
-fn cmd_dep_rm(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error> {
+fn cmd_dep_rm(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let edge = with_store_write(&where_out.data, |conn| {
@@ -891,11 +902,11 @@ fn cmd_dep_rm(cli: &Cli, from: &str, type_: &str, to: &str) -> Result<(), Error>
     } else {
         println!("removed {} {} {}", edge.from, edge.type_, edge.to);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd dep list`: one issue's edges.
-fn cmd_dep_list(cli: &Cli, id: &str) -> Result<(), Error> {
+fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let edges = with_store_read(&where_out.data, |conn| dep_list(conn, id))?;
     if cli.json {
@@ -903,11 +914,11 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<(), Error> {
     } else {
         print_edges(&edges);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.
-fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<(), Error> {
+fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, limit))?;
     if cli.json {
@@ -917,11 +928,11 @@ fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<(), Error> {
             print_digest_line(digest);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd blocked`: open digests with their reasons, in `list` order.
-fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
+fn cmd_blocked(cli: &Cli) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let blocked = with_store_read(&where_out.data, blocked_issues)?;
     if cli.json {
@@ -937,12 +948,12 @@ fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
             println!("{} ({})", digest_line(&issue.digest), reasons.join(", "));
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd remember`: one transaction under the exclusive lock; the text form
 /// prints the key, `--json` the outcome (`key`, `changed`).
-fn cmd_remember(cli: &Cli, text: &str, key: Option<&str>) -> Result<(), Error> {
+fn cmd_remember(cli: &Cli, text: &str, key: Option<&str>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let text = read_text(text)?;
     let now = now_rfc3339_millis();
@@ -954,11 +965,11 @@ fn cmd_remember(cli: &Cli, text: &str, key: Option<&str>) -> Result<(), Error> {
     } else {
         println!("{}", outcome.key);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd recall`: one memory's text, by exact key.
-fn cmd_recall(cli: &Cli, key: &str) -> Result<(), Error> {
+fn cmd_recall(cli: &Cli, key: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let memory = with_store_read(&where_out.data, |conn| recall(conn, key))?;
     if cli.json {
@@ -966,11 +977,11 @@ fn cmd_recall(cli: &Cli, key: &str) -> Result<(), Error> {
     } else {
         println!("{}", memory.text);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd memories`: `key: <first line, 80 characters>` lines, newest first.
-fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<(), Error> {
+fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let memories = with_store_read(&where_out.data, |conn| list_memories(conn, query))?;
     if cli.json {
@@ -980,11 +991,11 @@ fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<(), Error> {
             println!("{}: {}", memory.key, first_line(&memory.text, 80));
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd forget`: one transaction under the exclusive lock.
-fn cmd_forget(cli: &Cli, key: &str) -> Result<(), Error> {
+fn cmd_forget(cli: &Cli, key: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     with_store_write(&where_out.data, |conn| forget(conn, &where_out.data, key))?;
     if cli.json {
@@ -992,13 +1003,13 @@ fn cmd_forget(cli: &Cli, key: &str) -> Result<(), Error> {
     } else {
         println!("forgot {key}");
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd prime`: the session context, read-only under the shared lock. The
 /// workspace line carries `where`'s `kind` string; `--json` data is the whole
 /// `PrimeOutput` and its `text` is the exact text output.
-fn cmd_prime(cli: &Cli, lean: bool, budget: Option<usize>) -> Result<(), Error> {
+fn cmd_prime(cli: &Cli, lean: bool, budget: Option<usize>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let workspace = PrimeWorkspace {
         store: where_out.store.display().to_string(),
@@ -1018,12 +1029,12 @@ fn cmd_prime(cli: &Cli, lean: bool, budget: Option<usize>) -> Result<(), Error> 
     } else {
         print!("{}", output.text);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd stats`: the store's counts, read-only under the shared lock in one
 /// read transaction. `--json` data is the whole `Stats`.
-fn cmd_stats(cli: &Cli) -> Result<(), Error> {
+fn cmd_stats(cli: &Cli) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let output = with_store_read(&where_out.data, stats)?;
     if cli.json {
@@ -1031,13 +1042,31 @@ fn cmd_stats(cli: &Cli) -> Result<(), Error> {
     } else {
         print_stats(&output);
     }
-    Ok(())
+    Ok(0)
+}
+
+/// `rbd doctor`: the offline checks of section 7. Without `--fix` it is
+/// read-only under the shared lock; the report is printed either way and the
+/// exit code is 6 when any check is an `error`, 0 otherwise. `--json` data is
+/// the whole `DoctorReport`.
+fn cmd_doctor(cli: &Cli, fix: bool, stale_days: i64) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let options = DoctorOptions { fix, stale_days };
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let report = doctor(&where_out.store, &options, &actor, &now)?;
+    if cli.json {
+        println!("{}", Envelope::success(&report).to_json());
+    } else {
+        print_doctor(&report);
+    }
+    Ok(if report.summary.error == 0 { 0 } else { 6 })
 }
 
 /// `rbd wisp create`: one transaction under the exclusive lock; the text form
 /// prints the id, `--json` the digest. The free-text flags accept `-` for
 /// stdin.
-fn cmd_wisp_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
+fn cmd_wisp_create(cli: &Cli, new: NewIssue) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let description = opt_read_text(new.description)?;
     let design = opt_read_text(new.design)?;
@@ -1065,11 +1094,11 @@ fn cmd_wisp_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
     } else {
         println!("{}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp list`: digest rows, closed wisps only with `--all`.
-fn cmd_wisp_list(cli: &Cli, all: bool) -> Result<(), Error> {
+fn cmd_wisp_list(cli: &Cli, all: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let wisps = with_store_read(&where_out.data, |conn| list_wisps(conn, all))?;
     if cli.json {
@@ -1079,11 +1108,11 @@ fn cmd_wisp_list(cli: &Cli, all: bool) -> Result<(), Error> {
             print_digest_line(digest);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp show`: the full wisp.
-fn cmd_wisp_show(cli: &Cli, id: &str) -> Result<(), Error> {
+fn cmd_wisp_show(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let wisp = with_store_read(&where_out.data, |conn| show_wisp(conn, id))?;
     if cli.json {
@@ -1091,11 +1120,11 @@ fn cmd_wisp_show(cli: &Cli, id: &str) -> Result<(), Error> {
     } else {
         print_wisp(&wisp);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp close`: one transaction; closing a closed wisp writes nothing.
-fn cmd_wisp_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Error> {
+fn cmd_wisp_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let reason = opt_read_text(reason)?;
     let now = now_rfc3339_millis();
@@ -1107,11 +1136,11 @@ fn cmd_wisp_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Err
     } else {
         println!("closed {}", digest.id);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp promote`: one transaction; the text form is `<wisp> -> <issue>`.
-fn cmd_wisp_promote(cli: &Cli, id: &str) -> Result<(), Error> {
+fn cmd_wisp_promote(cli: &Cli, id: &str) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let outcome: PromoteOutcome = with_store_write(&where_out.data, |conn| {
@@ -1122,12 +1151,12 @@ fn cmd_wisp_promote(cli: &Cli, id: &str) -> Result<(), Error> {
     } else {
         println!("{} -> {}", outcome.wisp, outcome.issue);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp delete`: without `--yes` it is a usage error (exit 2) and
 /// nothing is touched.
-fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<(), Error> {
+fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<u8, Error> {
     if !yes {
         return Err(Error::Usage(
             "wisp delete removes a wisp and its note; pass --yes to confirm".to_string(),
@@ -1142,12 +1171,12 @@ fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<(), Error> {
     } else {
         println!("deleted {id}");
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rbd wisp gc`: a dry run under the shared lock unless `--force` takes the
 /// exclusive lock and deletes the candidates.
-fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Result<(), Error> {
+fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Result<u8, Error> {
     let age = parse_age(age_text)?;
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
@@ -1167,7 +1196,7 @@ fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Resul
     } else {
         print_gc(&outcome);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Parse a `wisp gc --age` value: `<n>m`, `<n>h` or `<n>d`; anything else is
@@ -1227,15 +1256,16 @@ fn first_line(text: &str, limit: usize) -> String {
 /// `rbd merge-driver`: git calls it as `rbd merge-driver %O %A %B %P`. It
 /// prints nothing on success; any failure exits 6 naming the note and leaves
 /// `%A` untouched (design 2.6), so git leaves the path unmerged.
-fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<(), Error> {
-    run_merge_driver(base, ours, theirs, path)
+fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<u8, Error> {
+    run_merge_driver(base, ours, theirs, path)?;
+    Ok(0)
 }
 
 /// `rbd sync`: sync the store with its remote (design section 3). The text
 /// form prints the counts of the one sync; `--json` carries the same counts.
 /// `--dry-run` (design section 9) reports what a sync would do and writes
 /// nothing in `data/`.
-fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
+fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let config = Config::load(&where_out.store)?;
     let options = SyncOptions {
@@ -1255,7 +1285,7 @@ fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
         } else {
             print_dry_run(&outcome);
         }
-        return Ok(());
+        return Ok(0);
     }
     let outcome = sync_store(&options)?;
     if cli.json {
@@ -1263,7 +1293,7 @@ fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
     } else {
         print_sync(&outcome);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
@@ -1537,6 +1567,25 @@ fn print_stats(stats: &Stats) {
     );
 }
 
+/// The text form of `doctor`: one `<status> <check>: <message>` line per
+/// check, in report order, then a summary line.
+fn print_doctor(report: &DoctorReport) {
+    for check in &report.checks {
+        let fixed = if check.fixed { " (fixed)" } else { "" };
+        println!(
+            "{} {}: {}{fixed}",
+            check.status.as_str(),
+            check.check,
+            check.message
+        );
+    }
+    let summary = &report.summary;
+    println!(
+        "summary: {} ok, {} warn, {} error, {} fixed",
+        summary.ok, summary.warn, summary.error, summary.fixed
+    );
+}
+
 /// Clap's rendered error without its own `error: ` prefix, which `report`
 /// adds back (JSON and text errors carry the same message).
 fn clap_message(err: &clap::Error) -> String {
@@ -1559,7 +1608,7 @@ fn report(err: &Error, json: bool) {
 fn main() -> ExitCode {
     let json = std::env::args().any(|arg| arg == "--json");
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
             report(&err, json);
             ExitCode::from(err.exit_code())

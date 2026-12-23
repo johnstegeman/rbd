@@ -134,10 +134,14 @@ Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this o
 | `claims` | claim fields inconsistent with status (the normalisation rule) | the validation fix |
 | `stale_claims` | `in_progress` claimed more than `--stale-days` ago (default 14), warning only | none (the owner decides; `rbd release <id> --force`) |
 | `orphans` | Comments with no `ON` edge, Gates with no `GATES` edge | none |
-| `locks` | leftover `.relate.writer` / `.relate.lock` files | none; info only, they are harmless (lock-and-claim.md) |
+| `locks` | leftover `.relate.writer` / `.relate.lock` files beside a missing `.relate/` sidecar; beside a healthy sidecar they are relate's normal state | none; info only, they are harmless (lock-and-claim.md) |
 | `conflicts` | unreviewed entries in `conflicts.jsonl` (count by kind) | none |
 
+
+Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `locks` and `conflicts`.
 `doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
+
+Corrected in the step 7a build: relate leaves `.relate.lock` and `.relate.writer` beside every healthy sidecar (it never unlinks the writer lease on close, and the read-only open requires `.relate.lock`), so `locks` is `ok` in a healthy store and warns only when one of those files is present beside a missing `.relate/` sidecar, where the `sidecar` check reports the `error`. A directory without `config.yaml` is not a store to resolution, so `rbd doctor` exits 3 there before the `layout` check runs; from the CLI the check reports `data/` that is not a git work tree or not on the configured branch, and its `config.yaml` arm is reached by a direct `rbd-core` call.
 
 `doctor conflicts [--json]` prints the entries (`ts, kind, id, fields...`, oldest first). `doctor --clear-conflicts --yes` truncates the file after printing how many entries were removed; without `--yes` it is exit 2.
 

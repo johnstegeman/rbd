@@ -6,6 +6,7 @@ pub mod comments;
 pub mod config;
 pub mod conflicts;
 pub mod deps;
+pub mod doctor;
 pub mod driver;
 pub mod envelope;
 pub mod error;
@@ -38,6 +39,9 @@ pub use conflicts::{
 pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
     find_two_parents, parent_edges, precedence_edge, precedence_edges, DepEdge, DEP_TYPES,
+};
+pub use doctor::{
+    doctor, Check, CheckStatus, DoctorOptions, DoctorReport, DoctorSummary, DEFAULT_STALE_DAYS,
 };
 pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
@@ -83,7 +87,7 @@ pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, 
 pub use sync::{
     settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,
 };
-pub use time::{format_rfc3339_millis, now_rfc3339_millis};
+pub use time::{format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_millis};
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
 pub use wisps::{

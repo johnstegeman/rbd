@@ -43,14 +43,14 @@ use crate::ids::label_shape_reason;
 use crate::issues::{opt_str, params, run, text};
 
 /// The vault's note directories, in the order the rules walk them.
-const NOTE_LABELS: [&str; 5] = ["Issue", "Wisp", "Gate", "Comment", "Memory"];
+pub(crate) const NOTE_LABELS: [&str; 5] = ["Issue", "Wisp", "Gate", "Comment", "Memory"];
 
 /// The labels a Wisp edge must not come from (rule 2): everything but Wisp.
-const DURABLE_LABELS: [&str; 4] = ["Issue", "Gate", "Comment", "Memory"];
+pub(crate) const DURABLE_LABELS: [&str; 4] = ["Issue", "Gate", "Comment", "Memory"];
 
 /// The labels whose `status` and claim fields rule 5 normalises: the two
 /// labels that carry the Issue property model.
-const CLAIM_LABELS: [&str; 2] = ["Issue", "Wisp"];
+pub(crate) const CLAIM_LABELS: [&str; 2] = ["Issue", "Wisp"];
 
 /// Rule 3's scheduling edge types as `(relationship label, dep type)`. The
 /// dep type is the name [`precedence_edge`] takes.
@@ -62,7 +62,7 @@ const SCHEDULING: [(&str, &str); 3] = [
 
 /// Files relate writes into a label directory that are generated views, not
 /// notes: they have no node and are no id at all.
-const GENERATED_VIEWS: [&str; 2] = ["index.md", "log.md"];
+pub(crate) const GENERATED_VIEWS: [&str; 2] = ["index.md", "log.md"];
 
 /// Run the design section 4 validation in the caller's open write transaction.
 ///

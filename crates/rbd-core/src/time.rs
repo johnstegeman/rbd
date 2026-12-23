@@ -40,6 +40,61 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// Parse a fixed-width RFC 3339 UTC timestamp with millisecond precision —
+/// the exact shape [`format_rfc3339_millis`] writes — back to milliseconds
+/// since the Unix epoch. `None` for anything else.
+pub fn parse_rfc3339_millis(text: &str) -> Option<u128> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 24 {
+        return None;
+    }
+    let separators = [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'.'),
+        (23, b'Z'),
+    ];
+    if separators.iter().any(|&(index, byte)| bytes[index] != byte) {
+        return None;
+    }
+    let year: i64 = text[0..4].parse().ok()?;
+    let month: u32 = text[5..7].parse().ok()?;
+    let day: u32 = text[8..10].parse().ok()?;
+    let hour: u64 = text[11..13].parse().ok()?;
+    let minute: u64 = text[14..16].parse().ok()?;
+    let second: u64 = text[17..19].parse().ok()?;
+    let milli: u64 = text[20..23].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let millis_of_day = ((hour * 60 + minute) * 60 + second) * 1_000 + milli;
+    Some(days as u128 * 86_400_000 + millis_of_day as u128)
+}
+
+/// Days since 1970-01-01 from a proleptic Gregorian (year, month, day), the
+/// inverse of [`civil_from_days`] (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = (year - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +141,39 @@ mod tests {
         let now = now_rfc3339_millis();
         assert_eq!(now.len(), 24, "{now}");
         assert!(now.contains('T') && now.ends_with('Z'));
+    }
+
+    #[test]
+    fn parses_every_formatted_timestamp_back_to_its_millis() {
+        for millis in [
+            0u128,
+            1,
+            999,
+            1_000,
+            1_762_432_321_123,
+            1_709_164_800_000,
+            4_102_448_800_000,
+        ] {
+            let text = format_rfc3339_millis(millis);
+            assert_eq!(parse_rfc3339_millis(&text), Some(millis), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_anything_but_the_fixed_width_shape() {
+        for bad in [
+            "",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00.000+00:00",
+            "2026-01-01 00:00:00.000Z",
+            "2026-13-01T00:00:00.000Z",
+            "2026-01-00T00:00:00.000Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-01T00:60:00.000Z",
+            "2026-01-01T00:00:60.000Z",
+            "not-a-timestamp-at-allZ",
+        ] {
+            assert_eq!(parse_rfc3339_millis(bad), None, "{bad:?}");
+        }
     }
 }
