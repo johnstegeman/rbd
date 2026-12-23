@@ -349,3 +349,57 @@ fn an_add_add_merge_puts_both_original_notes_in_the_id_collision_detail() {
         vec!["conflicts.jsonl".to_string(), "data".to_string()]
     );
 }
+
+#[test]
+fn a_zero_byte_base_file_is_an_add_add_too() {
+    // git passes `%O` as a relative path to a zero-byte temp file for a path
+    // added on both sides (measured in the two-clone add/add scenario), so the
+    // driver must read an empty file as the empty base, not as an empty note.
+    let store = Store::new("add-add-empty-file");
+    let rel = PathBuf::from("Issue/rbd-abc.md");
+    let ours = store.files.join("ours.md");
+    let theirs = store.files.join("theirs.md");
+    let ours_original = issue_note_with("rbd-abc", CREATED_AT, "ada", "T1", OURS_CLOCK);
+    let theirs_original = issue_note_with(
+        "rbd-abc",
+        "2026-12-23T09:00:00.500Z",
+        "grace",
+        "T2",
+        THEIRS_CLOCK,
+    );
+    std::fs::write(&ours, &ours_original).expect("write our snapshot");
+    std::fs::write(&theirs, &theirs_original).expect("write their snapshot");
+    // git writes the empty base in the worktree root and passes it relative.
+    let empty_base = PathBuf::from(".merge_file_empty");
+    std::fs::write(store.data.join(&empty_base), b"").expect("write the empty base");
+
+    let out = store.merge_driver(
+        &[&empty_base, &ours, &theirs, &rel],
+        &[("RBD_ACTOR", "bob")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.is_empty(),
+        "the driver prints nothing on success: {stderr}"
+    );
+
+    assert_eq!(
+        std::fs::read(&ours).expect("read the merged note"),
+        issue_note_with("rbd-abc", CREATED_AT, "ada", "T2", THEIRS_CLOCK),
+        "the merged note keeps the earlier identity and the later title"
+    );
+    let records = read_conflicts(&store.store_dir()).expect("read the conflict records");
+    let kinds: Vec<&str> = records.iter().map(|record| record.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["field", "id_collision"], "{records:?}");
+    let collided = &records[1];
+    assert_eq!(collided.id, "rbd-abc");
+    assert_eq!(
+        collided.detail,
+        serde_json::json!({
+            "ours": String::from_utf8_lossy(&ours_original).to_string(),
+            "theirs": String::from_utf8_lossy(&theirs_original).to_string(),
+        }),
+        "the detail holds both original notes in full"
+    );
+}

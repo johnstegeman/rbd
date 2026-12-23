@@ -143,6 +143,27 @@ impl Fixture {
         Ok(())
     }
 
+    /// Build a command for `binary` in `cwd` with the scrubbed environment; a
+    /// test that wants to run it without waiting (the concurrent init
+    /// scenario) spawns it itself.
+    pub fn rbd_binary_command(
+        &self,
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        home: &Path,
+        env: &[(String, String)],
+    ) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.current_dir(cwd).args(args);
+        scrub_child_env(&mut cmd);
+        cmd.env("HOME", home).env("USERPROFILE", home);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd
+    }
+
     /// Build the `rbd` command for `cwd` with the scrubbed environment; a test
     /// that wants to run it without waiting (the concurrent init scenario)
     /// spawns it itself.
@@ -153,14 +174,22 @@ impl Fixture {
         home: &Path,
         env: &[(String, String)],
     ) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rbd"));
-        cmd.current_dir(cwd).args(args);
-        scrub_child_env(&mut cmd);
-        cmd.env("HOME", home).env("USERPROFILE", home);
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
-        cmd
+        self.rbd_binary_command(Path::new(env!("CARGO_BIN_EXE_rbd")), args, cwd, home, env)
+    }
+
+    /// Run the `rbd` binary at `binary` in `cwd` with the scrubbed
+    /// environment.
+    pub fn run_rbd_binary(
+        &self,
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        home: &Path,
+        env: &[(String, String)],
+    ) -> Result<Output, String> {
+        self.rbd_binary_command(binary, args, cwd, home, env)
+            .output()
+            .map_err(|err| format!("cannot run rbd in {}: {err}", cwd.display()))
     }
 
     /// Run the built `rbd` binary in `cwd` with the scrubbed environment.
@@ -171,9 +200,7 @@ impl Fixture {
         home: &Path,
         env: &[(String, String)],
     ) -> Result<Output, String> {
-        self.rbd_command(args, cwd, home, env)
-            .output()
-            .map_err(|err| format!("cannot run rbd in {}: {err}", cwd.display()))
+        self.run_rbd_binary(Path::new(env!("CARGO_BIN_EXE_rbd")), args, cwd, home, env)
     }
 }
 
@@ -193,6 +220,87 @@ fn scrub_child_env(cmd: &mut Command) {
             cmd.env_remove(&key);
         }
     }
+}
+
+/// The result of one finished `rbd` child: exit code and both streams.
+pub struct Run {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Run {
+    pub fn from_output(output: Output) -> Run {
+        Run {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        }
+    }
+
+    pub fn ok(&self) -> &Run {
+        assert_eq!(
+            self.code, 0,
+            "expected exit 0, got {}\nstdout: {:?}\nstderr: {:?}",
+            self.code, self.stdout, self.stderr
+        );
+        self
+    }
+
+    pub fn failed(&self, code: i32) -> &Run {
+        assert_eq!(
+            self.code, code,
+            "expected exit {code}, got {}\nstdout: {:?}\nstderr: {:?}",
+            self.code, self.stdout, self.stderr
+        );
+        self
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|err| {
+            panic!(
+                "stdout is not JSON ({err}): {:?}; stderr {:?}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+}
+
+/// Run `rbd` in `cwd` as `actor`.
+pub fn run_as(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> Run {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
+    let output = f.rbd(&args, cwd, &f.home, &env).expect("run rbd");
+    Run::from_output(output)
+}
+
+/// Run the `rbd` binary at `binary` in `cwd` as `actor`.
+pub fn run_as_binary(f: &Fixture, binary: &Path, cwd: &Path, args: &[&str], actor: &str) -> Run {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
+    let output = f
+        .run_rbd_binary(binary, &args, cwd, &f.home, &env)
+        .expect("run rbd");
+    Run::from_output(output)
+}
+
+/// Create an issue in `cwd` and return its id.
+pub fn create_issue(f: &Fixture, cwd: &Path, title: &str, actor: &str) -> String {
+    let run = run_as(f, cwd, &["--json", "create", title], actor);
+    run.ok();
+    run.json()["data"]["id"]
+        .as_str()
+        .expect("the created issue id")
+        .to_string()
+}
+
+/// `rbd show <id> --json` in `cwd`: the issue's data object.
+pub fn show(f: &Fixture, cwd: &Path, id: &str) -> serde_json::Value {
+    let args = vec!["--json".to_string(), "show".to_string(), id.to_string()];
+    let output = f.rbd(&args, cwd, &f.home, &[]).expect("run rbd show");
+    let run = Run::from_output(output);
+    run.ok();
+    run.json()["data"].clone()
 }
 
 /// Layout **A** (ordinary): `T/A` with `.git/` and `sub/deep/`, plus the

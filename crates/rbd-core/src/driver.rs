@@ -328,8 +328,10 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
 /// written last — after the render and after every record is appended — so on
 /// any failure it is byte-identical to what git handed over.
 pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<()> {
-    // git passes an empty `%O` for a path added on both sides (design 2.4).
-    let base_note = if base.as_os_str().is_empty() {
+    // git passes an empty `%O` for a path added on both sides (design 2.4):
+    // either an empty argument or, as git 2.43+ does, the path of a zero-byte
+    // temp file (measured in the two-clone add/add scenario).
+    let base_note = if is_empty_base(base) {
         None
     } else {
         Some(read_snapshot(base, path)?)
@@ -378,6 +380,19 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
         )
     })?;
     Ok(())
+}
+
+/// True when git's `%O` carries no base: an empty argument, or the zero-byte
+/// file git writes for a path added on both sides (design 2.4). A note is
+/// never zero bytes, so an empty file is the empty base.
+fn is_empty_base(base: &Path) -> bool {
+    if base.as_os_str().is_empty() {
+        return true;
+    }
+    matches!(
+        std::fs::metadata(base),
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0
+    )
 }
 
 /// Read one driver snapshot (`%O`, `%A` or `%B`) through relate, mapping every

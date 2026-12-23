@@ -15,7 +15,6 @@ mod common;
 use common::*;
 
 use std::path::Path;
-use std::process::Output;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -26,41 +25,6 @@ use serde_json::Value;
 /// later clock, and so the later title, wins the field conflict.
 const TITLE_A: &str = "Slice issue from A";
 const TITLE_B: &str = "Slice issue from B";
-
-/// The result of one finished `rbd` child.
-struct Run {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Run {
-    fn from_output(output: Output) -> Run {
-        Run {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        }
-    }
-
-    fn ok(&self) -> &Run {
-        assert_eq!(
-            self.code, 0,
-            "expected exit 0, got {}\nstdout: {:?}\nstderr: {:?}",
-            self.code, self.stdout, self.stderr
-        );
-        self
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|err| {
-            panic!(
-                "stdout is not JSON ({err}): {:?}; stderr {:?}",
-                self.stdout, self.stderr
-            )
-        })
-    }
-}
 
 /// How many times the slice repeats: `RBD_SYNC_RUNS` when set (the 20x check is
 /// `mise run sync20`), else once.
@@ -74,33 +38,6 @@ fn sync_runs() -> u32 {
             .unwrap_or_else(|| panic!("RBD_SYNC_RUNS must be a positive number, got {value:?}")),
         Err(_) => 1,
     }
-}
-
-/// Run `rbd` in `cwd` as `actor`.
-fn run_as(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> Run {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
-    let output = f.rbd(&args, cwd, &f.home, &env).expect("run rbd");
-    Run::from_output(output)
-}
-
-/// Create an issue in `cwd` and return its id.
-fn create_issue(f: &Fixture, cwd: &Path, title: &str, actor: &str) -> String {
-    let run = run_as(f, cwd, &["--json", "create", title], actor);
-    run.ok();
-    run.json()["data"]["id"]
-        .as_str()
-        .expect("the created issue id")
-        .to_string()
-}
-
-/// `rbd show <id> --json` in `cwd`: the issue's data object.
-fn show(f: &Fixture, cwd: &Path, id: &str) -> Value {
-    let args = vec!["--json".to_string(), "show".to_string(), id.to_string()];
-    let output = f.rbd(&args, cwd, &f.home, &[]).expect("run rbd show");
-    let run = Run::from_output(output);
-    run.ok();
-    run.json()["data"].clone()
 }
 
 /// True for a note file path under one of rbd's label directories. relate's
