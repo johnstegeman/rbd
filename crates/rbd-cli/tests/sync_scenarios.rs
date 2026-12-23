@@ -1,5 +1,5 @@
 //! Step 6 two-clone scenarios for the merge driver rules (`docs/design/sync.md`
-//! section 7): scenarios 1, 2, 5, 6, 7, 10, 17 and 22.
+//! section 7): scenarios 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17 and 22.
 //!
 //! Every scenario runs two clones against one local bare remote, drives the
 //! real `rbd` and `git` binaries, and ends with byte-identical data trees,
@@ -19,7 +19,11 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
-use rbd_core::{canonicalize, read_conflicts, render_note, ConflictRecord, Note, Prop};
+use rbd_core::{
+    canonicalize, read_conflicts, render_note, with_store_write, ConflictRecord, Note, Prop,
+    DEFAULT_BRANCH,
+};
+use relate::Value as RelateValue;
 
 use serde_json::Value;
 
@@ -893,4 +897,494 @@ fn moved_binary_path_with_spaces() {
     assert_eq!(records[0].kind, "field");
     assert_eq!(records[0].field.as_deref(), Some("title"));
     assert_eq!(records[0].actor, ACTOR_A);
+}
+
+/// Run `rbd --json sync` in `cwd` as `actor`, expecting exit 0, and return
+/// the envelope's data object (the summary counts).
+fn sync_json_ok(f: &Fixture, cwd: &Path, actor: &str) -> Value {
+    let run = run_as(f, cwd, &["--json", "sync"], actor);
+    run.ok();
+    run.json()["data"].clone()
+}
+
+/// A data work tree's HEAD sha after a sync.
+fn head_of(f: &Fixture, data: &Path) -> String {
+    f.git(data, &["rev-parse", "HEAD"]).expect("the data HEAD")
+}
+
+/// Seed a durable issue's BLOCKS edge to a local-only Wisp through the store
+/// (there is no wisp command yet): relate writes the issue's note with the
+/// link and `Wisp/<name>.md` locally, which the vault's `.gitignore` keeps
+/// out of git.
+fn seed_wisp_edge(data: &Path, issue: &str, wisp: &str, actor: &str, at: &str) {
+    let mut params = BTreeMap::new();
+    params.insert("issue".to_string(), RelateValue::String(issue.into()));
+    params.insert("wisp".to_string(), RelateValue::String(wisp.into()));
+    params.insert("actor".to_string(), RelateValue::String(actor.into()));
+    params.insert("at".to_string(), RelateValue::String(at.into()));
+    with_store_write(data, |conn| {
+        conn.query_with_params(
+            "MATCH (i:Issue {name: $issue}) \
+             CREATE (w:Wisp {name: $wisp, title: $wisp, status: 'open', priority: 2, \
+             created_at: $at, updated_at: $at, created_by: $actor}) \
+             CREATE (i)-[:BLOCKS {created_at: $at, created_by: $actor}]->(w)",
+            params.clone(),
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("seed the wisp edge");
+}
+
+#[test]
+fn concurrent_dep_add_closing_a_cycle() {
+    let f = Fixture::new("scn-concurrent-cycle").expect("fixture");
+    let c = two_clones(&f, "cycle");
+    let first = create_issue(&f, &c.a, "First issue", ACTOR_A);
+    let second = create_issue(&f, &c.a, "Second issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // Each clone adds one edge of a two-edge cycle: neither closes a cycle on
+    // its own base; B's edge is five milliseconds later.
+    run_as(
+        &f,
+        &c.a,
+        &["dep", "add", &first, "blocks", &second],
+        ACTOR_A,
+    )
+    .ok();
+    sleep(STEP);
+    run_as(
+        &f,
+        &c.b,
+        &["dep", "add", &second, "blocks", &first],
+        ACTOR_B,
+    )
+    .ok();
+
+    // B publishes its edge; A merges both and validation drops the later one.
+    sync_ok(&f, &c.b, ACTOR_B);
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    assert_eq!(summary["fixes"], 1, "one validation fix: {summary:?}");
+    let merge_sha = head_of(&f, &c.data_a);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 8");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let survives = show(&f, cwd, &first);
+        let out = survives["edges"]["BLOCKS"]["out"]
+            .as_array()
+            .expect("the BLOCKS out array");
+        assert_eq!(out.len(), 1, "{name}: one edge survives: {survives}");
+        assert_eq!(out[0]["id"], second.as_str(), "{name}: A's earlier edge");
+        let dropped = show(&f, cwd, &second);
+        assert_eq!(
+            dropped["edges"]["BLOCKS"]["out"],
+            serde_json::json!([]),
+            "{name}: the later edge is dropped"
+        );
+    }
+
+    let records = conflicts(&c.store_a);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "cycle_fixed");
+    assert_eq!(record.id, second, "the dropped edge is stored on its from");
+    assert_eq!(
+        record.lost,
+        serde_json::json!(format!("BLOCKS->Issue/{first}"))
+    );
+    assert_eq!(record.detail["type"], "BLOCKS");
+    assert_eq!(record.detail["from"], second.as_str());
+    assert_eq!(record.detail["to"], first.as_str());
+    assert_eq!(record.actor, ACTOR_A);
+    assert_eq!(
+        record.sync, merge_sha,
+        "the record names the commit that carries the fix"
+    );
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
+}
+
+#[test]
+fn concurrent_parent_of_two_parents() {
+    let f = Fixture::new("scn-two-parents").expect("fixture");
+    let c = two_clones(&f, "two-parents");
+    let first_parent = create_issue(&f, &c.a, "First parent", ACTOR_A);
+    let second_parent = create_issue(&f, &c.a, "Second parent", ACTOR_A);
+    let child = create_issue(&f, &c.a, "The child", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // Both clones give the child a parent concurrently; A's edge is the
+    // earlier one.
+    run_as(
+        &f,
+        &c.a,
+        &["dep", "add", &first_parent, "parent_of", &child],
+        ACTOR_A,
+    )
+    .ok();
+    sleep(STEP);
+    run_as(
+        &f,
+        &c.b,
+        &["dep", "add", &second_parent, "parent_of", &child],
+        ACTOR_B,
+    )
+    .ok();
+
+    sync_ok(&f, &c.b, ACTOR_B);
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    assert_eq!(summary["fixes"], 1, "one validation fix: {summary:?}");
+    let merge_sha = head_of(&f, &c.data_a);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 9");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let issue = show(&f, cwd, &child);
+        assert_eq!(
+            issue["parent"],
+            first_parent.as_str(),
+            "{name}: the earliest edge's parent is kept"
+        );
+        let parents = issue["edges"]["PARENT_OF"]["in"]
+            .as_array()
+            .expect("the PARENT_OF in array");
+        assert_eq!(
+            parents.len(),
+            1,
+            "{name}: one parent edge survives: {parents:?}"
+        );
+        assert_eq!(parents[0]["id"], first_parent.as_str());
+    }
+
+    let records = conflicts(&c.store_a);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "two_parents_fixed");
+    assert_eq!(record.id, child);
+    assert_eq!(record.kept, serde_json::json!(first_parent));
+    assert_eq!(record.lost, serde_json::json!(second_parent));
+    let mut parents = vec![first_parent.clone(), second_parent.clone()];
+    parents.sort();
+    assert_eq!(record.detail["parents"], serde_json::json!(parents));
+    assert_eq!(record.actor, ACTOR_A);
+    assert_eq!(record.sync, merge_sha);
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
+}
+
+#[test]
+fn a_wisp_edge_is_removed() {
+    let f = Fixture::new("scn-wisp-edge").expect("fixture");
+    let c = two_clones(&f, "wisp-edge");
+    let id = create_issue(&f, &c.a, "Durable issue", ACTOR_A);
+    let other = create_issue(&f, &c.a, "Other issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // The durable issue links to a local-only wisp in A's store; the wisp note
+    // stays in the gitignored `Wisp/` directory.
+    seed_wisp_edge(
+        &c.data_a,
+        &id,
+        "rbd-w1",
+        ACTOR_A,
+        "2026-12-23T11:00:00.000Z",
+    );
+    assert!(
+        c.data_a.join("Wisp/rbd-w1.md").is_file(),
+        "the wisp note is written locally"
+    );
+
+    // B publishes an unrelated change so A's sync merges and validation runs.
+    run_as(
+        &f,
+        &c.b,
+        &["update", &other, "--title", "Title from B"],
+        ACTOR_B,
+    )
+    .ok();
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    assert_eq!(summary["fixes"], 1, "one validation fix: {summary:?}");
+    let merge_sha = head_of(&f, &c.data_a);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 11");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let issue = show(&f, cwd, &id);
+        assert_eq!(
+            issue["edges"]["BLOCKS"]["out"],
+            serde_json::json!([]),
+            "{name}: the durable-to-wisp edge is gone"
+        );
+    }
+    // The wisp never reached the remote: no Wisp path is tracked or pushed.
+    let remote_files = f
+        .git(&c.bare, &["ls-tree", "-r", "--name-only", DEFAULT_BRANCH])
+        .expect("the remote tree");
+    assert!(
+        !remote_files.lines().any(|path| path.starts_with("Wisp/")),
+        "the remote holds no wisp: {remote_files:?}"
+    );
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        let tracked = f.git(data, &["ls-files"]).expect("tracked paths");
+        assert!(
+            !tracked.lines().any(|path| path.starts_with("Wisp/")),
+            "{name}: the index holds no wisp: {tracked:?}"
+        );
+    }
+
+    let records = conflicts(&c.store_a);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "wisp_edge_removed");
+    assert_eq!(record.id, id);
+    assert_eq!(record.lost, serde_json::json!("BLOCKS->Wisp/rbd-w1"));
+    assert_eq!(record.detail["type"], "BLOCKS");
+    assert_eq!(record.detail["from"], id.as_str());
+    assert_eq!(record.detail["to"], "rbd-w1");
+    assert_eq!(record.actor, ACTOR_A);
+    assert_eq!(record.sync, merge_sha);
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
+}
+
+#[test]
+fn a_dangling_link_is_removed() {
+    let f = Fixture::new("scn-dangling-link").expect("fixture");
+    let c = two_clones(&f, "dangling-link");
+    let target = create_issue(&f, &c.a, "Deleted target", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A links a new issue to the target; B deletes the target's note with a
+    // plain git client and publishes the deletion. The merge leaves A's link
+    // dangling (a one-sided change git never hands to the driver).
+    let linker = create_issue(&f, &c.a, "Linking issue", ACTOR_A);
+    run_as(
+        &f,
+        &c.a,
+        &["dep", "add", &linker, "blocks", &target],
+        ACTOR_A,
+    )
+    .ok();
+    let target_rel = format!("Issue/{target}.md");
+    f.git(&c.data_b, &["rm", "-q", &target_rel])
+        .expect("delete the target note in B");
+    f.git(
+        &c.data_b,
+        &["commit", "-q", "-m", "delete the target note in B"],
+    )
+    .expect("commit the deletion in B");
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    assert_eq!(summary["fixes"], 1, "one validation fix: {summary:?}");
+    let merge_sha = head_of(&f, &c.data_a);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 12");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let issue = show(&f, cwd, &linker);
+        assert_eq!(
+            issue["edges"]["BLOCKS"]["out"],
+            serde_json::json!([]),
+            "{name}: the dangling edge is gone"
+        );
+    }
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        let tree = read_tree(data);
+        assert!(
+            !tree.contains_key(&target_rel),
+            "{name}: the deleted note is gone"
+        );
+        let linker_rel = format!("Issue/{linker}.md");
+        let note = String::from_utf8(tree[&linker_rel].clone()).expect("the linker note is UTF-8");
+        assert!(
+            !note.contains(&target),
+            "{name}: the note no longer links to the deleted issue: {note}"
+        );
+    }
+
+    let records = conflicts(&c.store_a);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "stub_removed");
+    assert_eq!(record.id, target);
+    assert_eq!(record.detail["label"], "Issue");
+    assert_eq!(record.detail["note"], serde_json::json!(target_rel));
+    assert_eq!(record.actor, ACTOR_A);
+    assert_eq!(record.sync, merge_sha);
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
+}
+
+#[test]
+fn case_only_pair_keeps_the_lowercase_note() {
+    let f = Fixture::new("scn-case-only").expect("fixture");
+    let c = two_clones(&f, "case-only");
+    let lower_id = "rbd-abc";
+    let lower_rel = format!("Issue/{lower_id}.md");
+    let upper_rel = "Issue/RBD-ABC.md";
+    let lower = issue_note(
+        lower_id,
+        "2026-12-23T09:00:00.000Z",
+        ACTOR_A,
+        "Lowercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    let upper = issue_note(
+        "RBD-ABC",
+        "2026-12-23T09:00:00.000Z",
+        "plain-git",
+        "Uppercase note",
+        "2026-12-23T10:00:00.000Z",
+    );
+    let upper_text = String::from_utf8(upper.clone()).expect("the upper note is UTF-8");
+
+    // A plain git client pushes both case variants in one commit: the
+    // lowercase note from its work tree, the other through the index, so the
+    // collision does not depend on a case-sensitive file system.
+    let plain = f.path("plain-client");
+    let plain_arg = plain.to_str().expect("the plain clone path is UTF-8");
+    let bare_arg = c.bare.to_str().expect("the bare remote path is UTF-8");
+    f.git(
+        &f.root,
+        &["clone", "-q", "-b", DEFAULT_BRANCH, bare_arg, plain_arg],
+    )
+    .expect("clone the bare remote");
+    let lower_path = plain.join(&lower_rel);
+    std::fs::create_dir_all(lower_path.parent().expect("the note's directory"))
+        .expect("create the note's directory");
+    std::fs::write(&lower_path, &lower).expect("write the lowercase note");
+    f.git(&plain, &["add", &lower_rel])
+        .expect("stage the lowercase note");
+    let upper_file = f.path("RBD-ABC.md");
+    std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
+    let upper_file_arg = upper_file.to_str().expect("the upper note path is UTF-8");
+    let upper_sha = f
+        .git(&plain, &["hash-object", "-w", upper_file_arg])
+        .expect("hash the upper note");
+    f.git(
+        &plain,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &upper_sha,
+            upper_rel,
+        ],
+    )
+    .expect("stage the upper path in the index");
+    f.git(
+        &plain,
+        &["commit", "-q", "-m", "add the case-only colliding notes"],
+    )
+    .expect("commit the collision");
+    f.git(&plain, &["push", "-q", "origin", DEFAULT_BRANCH])
+        .expect("push the collision from the plain client");
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    let fix_sha = head_of(&f, &c.data_a);
+    let tracked = f.git(&c.data_a, &["ls-files"]).expect("A's tracked paths");
+    assert!(
+        tracked.lines().any(|path| path == lower_rel),
+        "A keeps the lowercase path: {tracked:?}"
+    );
+    assert!(
+        !tracked.lines().any(|path| path == upper_rel),
+        "A drops the uppercase path: {tracked:?}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 13");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let issue = show(&f, cwd, lower_id);
+        assert_eq!(
+            issue["title"], "Lowercase note",
+            "{name}: the lowercase note is the survivor"
+        );
+    }
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        let tree = read_tree(data);
+        assert_eq!(
+            tree.get(&lower_rel),
+            Some(&lower),
+            "{name}: the lowercase note survives in full"
+        );
+        assert!(
+            !tree.contains_key(upper_rel),
+            "{name}: the uppercase note is dropped"
+        );
+        let tracked = f.git(data, &["ls-files"]).expect("tracked paths");
+        assert!(
+            tracked.lines().any(|path| path == lower_rel),
+            "{name}: ls-files lists the lowercase path: {tracked:?}"
+        );
+        assert_eq!(
+            tracked
+                .lines()
+                .filter(|path| path.eq_ignore_ascii_case(&lower_rel))
+                .count(),
+            1,
+            "{name}: ls-files lists only the lowercase path: {tracked:?}"
+        );
+    }
+    let remote_files = f
+        .git(&c.bare, &["ls-tree", "-r", "--name-only", DEFAULT_BRANCH])
+        .expect("the remote tree");
+    assert!(
+        remote_files.lines().any(|path| path == lower_rel),
+        "the remote carries the lowercase note: {remote_files:?}"
+    );
+    assert!(
+        !remote_files.lines().any(|path| path == upper_rel),
+        "the remote carries no uppercase path: {remote_files:?}"
+    );
+
+    let records = conflicts(&c.store_a);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "bad_id");
+    assert_eq!(
+        record.id, upper_rel,
+        "the bad id names the dropped note path"
+    );
+    assert_eq!(record.field, None);
+    assert_eq!(record.kept, Value::Null);
+    assert_eq!(record.lost, Value::Null);
+    assert_eq!(record.detail["dropped"], upper_rel);
+    assert_eq!(
+        record.detail["text"],
+        upper_text.as_str(),
+        "the record keeps the dropped note's full text"
+    );
+    assert_eq!(record.actor, ACTOR_A);
+    assert_eq!(
+        record.sync, fix_sha,
+        "the record names the commit that carries the settle"
+    );
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
 }

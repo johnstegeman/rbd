@@ -4,17 +4,20 @@
 //! `rbd-data`). The exclusive `.rbd/lock` is held in phases so a slow network
 //! never makes readers time out:
 //!
-//! - **A** (exclusive): re-assert the merge driver and config, checkpoint the
-//!   store, commit any change in `data/` as `rbd: <actor> <timestamp>`. A
-//!   merge in progress (`MERGE_HEAD`) jumps to C before the store is opened.
+//! - **A** (exclusive): re-assert the merge driver and config, settle
+//!   case-only collisions in the index, open and close the store (checkpointing
+//!   pending writes), commit any change in `data/` as `rbd: <actor>
+//!   <timestamp>`. A merge in progress (`MERGE_HEAD`) jumps to C before the
+//!   store is opened.
 //! - **B** (no lock): list and fetch the remote branch; a missing remote
 //!   branch pushes the local branch and finishes.
 //! - **C** (exclusive): commit what changed while the lock was free, merge the
 //!   remote tip with `--no-commit -X rename-threshold=100%` unless it is
-//!   already an ancestor of HEAD, stop naming any unmerged path, then open the
-//!   store writable, run validation in one transaction (a no-op until
-//!   Task 14), checkpoint explicitly, and complete the merge commit (or a
-//!   plain commit when only the checkpoint changed something).
+//!   already an ancestor of HEAD, stop naming any unmerged path, settle
+//!   case-only collisions in the index, then open the store writable, run
+//!   validation in one transaction, checkpoint explicitly, and complete the
+//!   merge commit (or a plain commit when only fixes changed something).
+//!   Records validation and the case settle append carry the commit's sha.
 //! - **D** (no lock): push. A rejection repeats B to D once; a second
 //!   rejection is `Conflict` (`remote moved twice; run sync again`).
 //!
@@ -23,11 +26,12 @@
 //! with an isolated identity and hook path, so no user config can change what
 //! lands on the branch.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::config::DEFAULT_BRANCH;
-use crate::conflicts::read_conflicts;
+use crate::conflicts::{append_conflict, read_conflicts, ConflictRecord};
 use crate::error::{Error, Result};
 use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
 use crate::init::register_merge_driver;
@@ -35,6 +39,7 @@ use crate::lock::{exclusive, LockDeadline};
 use crate::store::{map_relate_error, open_store, OpenMode};
 use crate::time::now_rfc3339_millis;
 use crate::url::redact_urls;
+use crate::validate::validate_store;
 
 /// The inputs of one `rbd sync`.
 #[derive(Debug, Clone)]
@@ -128,14 +133,28 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
 
     let after = head_sha(&options.data)?;
     let (added, changed, removed) = diff_counts(&options.data, &before, &after)?;
-    let conflicts_after = read_conflicts(&options.store)?.len();
-    let merged = conflicts_after.saturating_sub(conflicts_before) as u32;
+    let records = read_conflicts(&options.store)?;
+    let new_records = records.get(conflicts_before..).unwrap_or(&[]);
+    let merged = count_kinds(
+        new_records,
+        &["field", "claim", "claim_over_release", "id_collision"],
+    );
+    let fixes = count_kinds(
+        new_records,
+        &[
+            "stub_removed",
+            "wisp_edge_removed",
+            "cycle_fixed",
+            "two_parents_fixed",
+            "claim_normalised",
+        ],
+    );
     Ok(SyncOutcome {
         added,
         changed,
         removed,
         merged,
-        fixes: 0,
+        fixes,
         pushed,
     })
 }
@@ -152,23 +171,38 @@ fn remote_moved_twice() -> Error {
     Error::Conflict("remote moved twice; run sync again".to_string())
 }
 
-/// Phase A: re-assert the merge driver and config, checkpoint the store and
+/// Phase A: re-assert the merge driver and config, settle case-only collisions
+/// in the index, open and close the store (checkpointing pending writes), and
 /// commit any change in `data/`. Returns true when a merge is already in
 /// progress (`MERGE_HEAD` exists): the caller then jumps to C without opening
 /// the store, which an unmerged note with conflict markers would refuse.
+///
+/// Case-collision records are appended after the commit, carrying its sha (or
+/// an empty `sync` when nothing was committed).
 fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
     let data = &options.data;
+    let actor = &options.actor;
     let _guard = exclusive(data, deadline)?;
     register_merge_driver(data)?;
     if merge_in_progress(data) {
         return Ok(true);
     }
+    let at = now_rfc3339_millis();
+    let mut records = settle_case_collisions(data, actor, &at)?;
     open_store(data, OpenMode::Writable)?.close()?;
     stage_all(data)?;
-    if has_staged_changes(data)? {
-        let message = format!("rbd: {} {}", options.actor, now_rfc3339_millis());
-        commit(data, &options.actor, &message)?;
-    }
+    let committed = if has_staged_changes(data)? {
+        let message = format!("rbd: {actor} {}", now_rfc3339_millis());
+        commit(data, actor, &message)?;
+        Some(head_sha(data)?)
+    } else {
+        None
+    };
+    append_sync_records(
+        &options.store,
+        &mut records,
+        committed.as_deref().unwrap_or(""),
+    )?;
     Ok(false)
 }
 
@@ -201,10 +235,14 @@ fn phase_b(options: &SyncOptions, remote: &str) -> Result<PhaseB> {
     Ok(PhaseB::Fetched)
 }
 
-/// Phase C (exclusive): commit what changed while the lock was free, merge
-/// the remote tip with `--no-commit` unless it is already an ancestor of
-/// HEAD, stop on any unmerged path, then validate, checkpoint explicitly and
-/// complete the commit.
+/// Phase C (exclusive): commit what changed while the lock was free, merge the
+/// remote tip with `--no-commit` unless it is already an ancestor of HEAD,
+/// stop on any unmerged path, settle case-only collisions in the index, then
+/// validate in one transaction before the explicit checkpoint and complete the
+/// commit.
+///
+/// Validation and case-settle records are appended after the commit with its
+/// sha (or an empty `sync` when nothing was committed).
 fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Result<()> {
     let data = &options.data;
     let actor = &options.actor;
@@ -259,15 +297,32 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
         )));
     }
 
-    checkpoint_store(data)?;
+    // 4.1: settle case-only collisions in the index after the merge and before
+    // the store opens, so relate never loads two notes as one node.
+    let at = now_rfc3339_millis();
+    let mut records = settle_case_collisions(data, actor, &at)?;
+
+    // Validation runs in one transaction before the explicit checkpoint.
+    let validation_at = now_rfc3339_millis();
+    records.extend(validate_and_checkpoint(data, actor, &validation_at)?);
+
     stage_all(data)?;
-    if merge_in_progress(data) {
+    let committed = if merge_in_progress(data) {
         let message = format!("rbd: merge {actor} {}", now_rfc3339_millis());
         commit(data, actor, &message)?;
+        Some(head_sha(data)?)
     } else if has_staged_changes(data)? {
         let message = format!("rbd: {actor} {}", now_rfc3339_millis());
         commit(data, actor, &message)?;
-    }
+        Some(head_sha(data)?)
+    } else {
+        None
+    };
+    append_sync_records(
+        &options.store,
+        &mut records,
+        committed.as_deref().unwrap_or(""),
+    )?;
     Ok(())
 }
 
@@ -300,21 +355,242 @@ fn is_rejection(result: &GitResult) -> bool {
     text.contains("rejected") || text.contains("non-fast-forward")
 }
 
-/// Open the store writable, run validation in one transaction (a no-op until
-/// Task 14), checkpoint explicitly so every note is written in relate's
-/// canonical form, and close.
-fn checkpoint_store(data: &Path) -> Result<()> {
+/// Open the store writable, run validation in one transaction, checkpoint
+/// explicitly so every note is written in relate's canonical form, and close.
+/// The validation records come back with `at`/`actor` set and `sync` empty.
+fn validate_and_checkpoint(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
     let mut store = open_store(data, OpenMode::Writable)?;
-    {
+    let records = {
         let mut conn = store.connect()?;
         conn.begin().map_err(map_relate_error)?;
-        if let Err(err) = conn.commit() {
-            let _ = conn.rollback();
-            return Err(map_relate_error(err));
+        match validate_store(&mut conn, data, actor, at) {
+            Ok(records) => {
+                if let Err(err) = conn.commit() {
+                    let _ = conn.rollback();
+                    return Err(map_relate_error(err));
+                }
+                records
+            }
+            Err(err) => {
+                let _ = conn.rollback();
+                return Err(err);
+            }
+        }
+    };
+    store.checkpoint_explicit()?;
+    store.close()?;
+    Ok(records)
+}
+
+/// Count records of the listed kinds among `records`.
+fn count_kinds(records: &[ConflictRecord], kinds: &[&str]) -> u32 {
+    records
+        .iter()
+        .filter(|record| kinds.contains(&record.kind.as_str()))
+        .count() as u32
+}
+
+/// Append sync's own records to `<store>/conflicts.jsonl`, filling `sync` with
+/// the sha of the commit that carries the change (`""` when there is none).
+fn append_sync_records(store: &Path, records: &mut [ConflictRecord], sync_sha: &str) -> Result<()> {
+    for record in records.iter_mut() {
+        record.sync = sync_sha.to_string();
+        append_conflict(store, record)?;
+    }
+    Ok(())
+}
+
+/// Settle case-only collisions in the data repository's index (design 4.1):
+/// group the tracked paths by lowercase and, for a group with more than one
+/// path, keep the all-lowercase note path (the valid id), drop the others from
+/// the index with `git rm --cached` and delete the file where the file system
+/// kept it. Each dropped note's text is read from the index (`git show :<path>`)
+/// and returned in a `bad_id` record's `detail` as `{"dropped": <path>,
+/// "text": <note>}`. A group with no all-lowercase member is reported (one
+/// `bad_id` record per path, `detail` carrying the group) and left alone.
+///
+/// The returned records carry `at` and `actor` and an empty `sync`; the caller
+/// commits and fills `sync` with the commit's sha.
+pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
+    let tracked = run_local(data, &to_args(&["ls-files", "-z"]))?;
+    if !tracked.success {
+        return Err(Error::Unexpected(format!(
+            "git ls-files failed in {}: {}",
+            data.display(),
+            redact_urls(&tracked.detail())
+        )));
+    }
+    let paths: Vec<String> = tracked
+        .stdout
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut records = Vec::new();
+    for group in case_groups(&paths) {
+        let Some(kept) = lowercase_member(&group) else {
+            // No path is all-lowercase: report the group and leave every path
+            // alone, so both clones agree and nothing is lost.
+            for path in &group {
+                records.push(conflict_record(
+                    actor,
+                    at,
+                    "bad_id",
+                    path,
+                    serde_json::json!({
+                        "reason": "case-only collision with no all-lowercase path",
+                        "group": group,
+                    }),
+                ));
+            }
+            continue;
+        };
+        for dropped in group.iter().filter(|path| path.as_str() != kept.as_str()) {
+            let text = index_text(data, dropped)?;
+            remove_from_index(data, dropped)?;
+            remove_dropped_file(data, dropped)?;
+            if !data.join(kept).is_file() {
+                let kept_text = index_text(data, kept)?;
+                write_file(data, kept, &kept_text)?;
+            }
+            records.push(conflict_record(
+                actor,
+                at,
+                "bad_id",
+                dropped,
+                serde_json::json!({ "dropped": dropped, "text": text }),
+            ));
         }
     }
-    store.checkpoint_explicit()?;
-    store.close()
+    Ok(records)
+}
+
+/// One validation-style record with `at` and `actor` filled and `sync` empty.
+fn conflict_record(
+    actor: &str,
+    at: &str,
+    kind: &str,
+    id: &str,
+    detail: serde_json::Value,
+) -> ConflictRecord {
+    ConflictRecord {
+        at: at.to_string(),
+        sync: String::new(),
+        actor: actor.to_string(),
+        kind: kind.to_string(),
+        id: id.to_string(),
+        field: None,
+        kept: serde_json::Value::Null,
+        lost: serde_json::Value::Null,
+        detail,
+    }
+}
+
+/// The tracked paths that collide case-insensitively: each group is sorted and
+/// holds more than one path, groups in lowercase-key order.
+fn case_groups(paths: &[String]) -> Vec<Vec<String>> {
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in paths {
+        groups
+            .entry(path.to_lowercase())
+            .or_default()
+            .push(path.clone());
+    }
+    groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort();
+            group
+        })
+        .collect()
+}
+
+/// The member of a case-only group whose file name (the note's id and
+/// extension) is all lowercase — the valid id that survives — if the group has
+/// one.
+fn lowercase_member(group: &[String]) -> Option<&String> {
+    group.iter().find(|path| {
+        Path::new(path.as_str())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == name.to_lowercase())
+    })
+}
+
+/// The exact bytes of an index entry (`git show :<path>`), without trimming.
+fn index_text(data: &Path, path: &str) -> Result<String> {
+    let spec = format!(":{path}");
+    let result = run_local(data, &to_args(&["show", spec.as_str()]))?;
+    if !result.success {
+        return Err(Error::Unexpected(format!(
+            "git show {spec} failed in {}: {}",
+            data.display(),
+            redact_urls(&result.detail())
+        )));
+    }
+    Ok(result.stdout)
+}
+
+/// Remove one path from the index only (`git rm --cached -- <path>`).
+fn remove_from_index(data: &Path, path: &str) -> Result<()> {
+    let result = run_local(data, &to_args(&["rm", "--cached", "--", path]))?;
+    if !result.success {
+        return Err(Error::Unexpected(format!(
+            "git rm --cached {path} failed in {}: {}",
+            data.display(),
+            redact_urls(&result.detail())
+        )));
+    }
+    Ok(())
+}
+
+/// Delete the dropped path's file only when the file system kept it as its own
+/// directory entry. On a case-insensitive file system the dropped name resolves
+/// to the surviving lowercase file, which must not be deleted.
+fn remove_dropped_file(data: &Path, dropped: &str) -> Result<()> {
+    let path = data.join(dropped);
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(Error::Unexpected(format!(
+                "cannot read {}: {err}",
+                parent.display()
+            )))
+        }
+    };
+    let mut kept_by_entry = false;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| Error::Unexpected(format!("cannot read {}: {err}", parent.display())))?;
+        if entry.file_name().to_str() == Some(name) {
+            kept_by_entry = true;
+        }
+    }
+    if kept_by_entry {
+        std::fs::remove_file(&path)
+            .map_err(|err| Error::Unexpected(format!("cannot remove {}: {err}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Write `text` to `data/<path>`, creating its directory when missing.
+fn write_file(data: &Path, path: &str, text: &str) -> Result<()> {
+    let target = data.join(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            Error::Unexpected(format!("cannot create {}: {err}", parent.display()))
+        })?;
+    }
+    std::fs::write(&target, text)
+        .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", target.display())))
 }
 
 /// Count the notes the sync added, changed and removed (`A`, `M`, `D` in
@@ -521,7 +797,7 @@ fn is_ancestor(data: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::NO_REMOTE_MESSAGE;
+    use super::{case_groups, lowercase_member, NO_REMOTE_MESSAGE};
     use crate::error::Error;
 
     #[test]
@@ -529,5 +805,48 @@ mod tests {
         let err = Error::Usage(NO_REMOTE_MESSAGE.to_string());
         assert_eq!(err.message(), "sync is unavailable (no remote configured)");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn case_groups_finds_only_the_case_only_collisions() {
+        let paths: Vec<String> = [
+            "Issue/rbd-abc.md",
+            "Issue/RBD-ABC.md",
+            "Issue/rbd-xyz.md",
+            "ontology.yaml",
+        ]
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect();
+        let groups = case_groups(&paths);
+        assert_eq!(
+            groups,
+            vec![vec![
+                "Issue/RBD-ABC.md".to_string(),
+                "Issue/rbd-abc.md".to_string()
+            ]],
+            "one group, sorted, with the unique paths left out"
+        );
+    }
+
+    #[test]
+    fn lowercase_member_picks_the_valid_id_and_none_without_one() {
+        let mixed: Vec<String> = ["Issue/AA.md", "Issue/aa.md"]
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect();
+        assert_eq!(
+            lowercase_member(&mixed).map(String::as_str),
+            Some("Issue/aa.md")
+        );
+        let none: Vec<String> = ["Issue/AA.md", "Issue/Aa.md"]
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect();
+        assert_eq!(
+            lowercase_member(&none),
+            None,
+            "a group with no all-lowercase id is left alone"
+        );
     }
 }
