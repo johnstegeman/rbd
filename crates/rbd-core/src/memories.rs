@@ -37,8 +37,8 @@ pub struct Memory {
 }
 
 /// What `remember` did: the key it stored under and whether anything changed
-/// (a second `remember` of the same text under the same derived key is a
-/// no-op with `changed: false`).
+/// (a second `remember` of the same text under the same key is a no-op with
+/// `changed: false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RememberOutcome {
     pub key: String,
@@ -145,9 +145,10 @@ fn truncate_key(key: &str, max: usize) -> String {
 /// Store `text` as a memory and return its key and whether anything changed.
 ///
 /// An explicit `key` is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most
-/// [`MAX_KEY_LEN`] characters) and stored under that key, overwriting an
-/// existing memory (`updated_at` set, `changed: true`). Without a key, a
-/// single word that already matches the key pattern is a usage error (exit
+/// [`MAX_KEY_LEN`] characters) and stored under that key: identical text under
+/// that key is a no-op with `changed: false` (`updated_at` untouched), and
+/// differing text overwrites it (`updated_at` set, `changed: true`). Without a
+/// key, a single word that already matches the key pattern is a usage error (exit
 /// 2); otherwise the key is derived from the text. Identical text under the
 /// derived key (or under a suffixed collision key) is a no-op success with
 /// `changed: false`; different text under the derived key takes `-2`..`-9`
@@ -170,7 +171,13 @@ pub fn remember(
                     "invalid memory key {key:?}: {why}"
                 )));
             }
-            if read_memory(conn, key)?.is_some() {
+            if let Some(memory) = read_memory(conn, key)? {
+                if memory.text == text {
+                    return Ok(RememberOutcome {
+                        key: key.to_string(),
+                        changed: false,
+                    });
+                }
                 update_memory(conn, key, text, now)?;
             } else {
                 create_memory(conn, key, text, now)?;

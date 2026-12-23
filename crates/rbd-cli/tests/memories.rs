@@ -383,6 +383,61 @@ fn a_long_hyphenated_key_truncates_at_a_word_boundary() {
     assert_eq!(key2, format!("{five}-2"));
     assert!(key2.chars().count() <= 60, "{key2}");
 }
+#[test]
+fn an_explicit_key_with_identical_text_is_a_no_op() {
+    let (f, cwd) = store("mem-explicit-noop");
+
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "remember", "same text", "--key", "shared"],
+        "ada",
+    );
+    run.ok();
+    assert_eq!(run.json()["data"]["key"], "shared");
+    assert_eq!(run.json()["data"]["changed"], true);
+    let first_note = note(&cwd, "shared");
+
+    sleep(Duration::from_millis(5));
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "remember", "same text", "--key", "shared"],
+        "ada",
+    );
+    run.ok();
+    let data = run.json()["data"].clone();
+    assert_eq!(data["key"], "shared");
+    assert_eq!(data["changed"], false);
+    assert_eq!(note(&cwd, "shared"), first_note);
+
+    // Differing text under the same explicit key overwrites and bumps updated_at.
+    sleep(Duration::from_millis(5));
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "remember", "other text", "--key", "shared"],
+        "ada",
+    );
+    run.ok();
+    let data = run.json()["data"].clone();
+    assert_eq!(data["key"], "shared");
+    assert_eq!(data["changed"], true);
+
+    let run = run_as(&f, &cwd, &["--json", "memories"], "ada");
+    run.ok();
+    let list = run.json()["data"].as_array().expect("array").clone();
+    let memory = list
+        .iter()
+        .find(|memory| memory["key"] == "shared")
+        .expect("shared memory");
+    assert_eq!(memory["text"], "other text");
+    assert!(
+        note(&cwd, "shared").contains(memory["updated_at"].as_str().expect("updated_at")),
+        "{memory:?}"
+    );
+    assert_ne!(note(&cwd, "shared"), first_note);
+}
 
 #[test]
 fn a_missing_key_is_exit_3() {
