@@ -1,14 +1,17 @@
-//! Step 6 two-clone scenarios for the merge driver rules and the sync state
-//! machine (`docs/design/sync.md` section 7): scenarios 1, 2, 3, 4, 5, 6, 7, 8,
-//! 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 and 22, plus the
-//! unrelated-histories refusal of section 3.1.
+//! Step 6 sync scenarios for the merge driver rules and the sync state machine
+//! (`docs/design/sync.md` section 7): scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+//! 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 and 22, plus the
+//! unrelated-histories refusal of section 3.1, the wisp directory isolation
+//! (scenario 11's invariant: a `Wisp/….md` on disk never enters a commit or the
+//! remote) and three-clone round-robin convergence.
 //!
-//! Every scenario runs two clones against one local bare remote, drives the
-//! real `rbd` and `git` binaries, and ends with byte-identical data trees,
-//! clean work trees and no conflict markers in any note. `two_clones(f, tag)`,
-//! `sync_ok(f, cwd, actor)`, `sync_ok_binary(f, binary, cwd, actor)`,
-//! `sync_fail(f, cwd, actor)`, `conflicts(store)`, `run_as(f, cwd, args, actor)`,
-//! `run_as_binary`, `create_issue`, `show`, `clock_of`, `list_all`, `issue_note`,
+//! Every scenario runs clones against one local bare remote, drives the real
+//! `rbd` and `git` binaries, and ends with byte-identical data trees, clean
+//! work trees and no conflict markers in any note. `two_clones(f, tag)`,
+//! `three_clones(f, tag)`, `sync_ok(f, cwd, actor)`,
+//! `sync_ok_binary(f, binary, cwd, actor)`, `sync_fail(f, cwd, actor)`,
+//! `conflicts(store)`, `run_as(f, cwd, args, actor)`, `run_as_binary`,
+//! `create_issue`, `show`, `clock_of`, `list_all`, `issue_note`, `wisp_note`,
 //! `commit_note`, `plain_client`, `plain_push_file` and
 //! `assert_converged(f, a, b, data_a, data_b, context)` are the harness.
 
@@ -40,6 +43,8 @@ const STEP: Duration = Duration::from_millis(5);
 const ACTOR_A: &str = "ada";
 /// The actor of clone B.
 const ACTOR_B: &str = "grace";
+/// The actor of clone C.
+const ACTOR_C: &str = "heidi";
 
 /// Two clones of one store, both synced with one local bare remote.
 struct TwoClones {
@@ -110,6 +115,80 @@ fn two_clones(f: &Fixture, tag: &str) -> TwoClones {
         store_b,
         data_a,
         data_b,
+    }
+}
+
+/// Three clones of one store, all synced with one local bare remote.
+struct ThreeClones {
+    /// A's working directory (`<repo>/sub`), where `rbd` runs.
+    a: PathBuf,
+    /// B's working directory (`<repo>/sub`), where `rbd` runs.
+    b: PathBuf,
+    /// C's working directory (`<repo>/sub`), where `rbd` runs.
+    c: PathBuf,
+    /// A's data work tree (`<store>/data`), the repository git merges in.
+    data_a: PathBuf,
+    /// B's data work tree (`<store>/data`).
+    data_b: PathBuf,
+    /// C's data work tree (`<store>/data`).
+    data_c: PathBuf,
+}
+
+/// Create three clones at `A-<tag>`, `B-<tag>` and `C-<tag>` against one bare
+/// remote at `remotes/<tag>.git`: A runs `init --remote <bare>` and syncs
+/// (publishing the orphan branch), B and C run the same `init` and sync
+/// (fetching it).
+fn three_clones(f: &Fixture, tag: &str) -> ThreeClones {
+    let a_rel = format!("A-{tag}");
+    let b_rel = format!("B-{tag}");
+    let c_rel = format!("C-{tag}");
+    layout_a_at(f, &a_rel).expect("layout A");
+    layout_a_at(f, &b_rel).expect("layout B");
+    layout_a_at(f, &c_rel).expect("layout C");
+    let bare = bare_remote(f, &format!("remotes/{tag}.git")).expect("bare remote");
+    let a = f.path(&format!("{a_rel}/sub"));
+    let b = f.path(&format!("{b_rel}/sub"));
+    let c = f.path(&format!("{c_rel}/sub"));
+    let data_a = f.path(&format!("{a_rel}/.rbd/data"));
+    let data_b = f.path(&format!("{b_rel}/.rbd/data"));
+    let data_c = f.path(&format!("{c_rel}/.rbd/data"));
+    let bare_arg = bare
+        .to_str()
+        .expect("the bare remote path is UTF-8")
+        .to_string();
+
+    run_as(
+        f,
+        &a,
+        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        ACTOR_A,
+    )
+    .ok();
+    sync_ok(f, &a, ACTOR_A);
+    run_as(
+        f,
+        &b,
+        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        ACTOR_B,
+    )
+    .ok();
+    sync_ok(f, &b, ACTOR_B);
+    run_as(
+        f,
+        &c,
+        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        ACTOR_C,
+    )
+    .ok();
+    sync_ok(f, &c, ACTOR_C);
+
+    ThreeClones {
+        a,
+        b,
+        c,
+        data_a,
+        data_b,
+        data_c,
     }
 }
 
@@ -222,6 +301,31 @@ fn issue_note(
         edges: BTreeMap::new(),
     };
     render_note(&note).expect("render the canonical note")
+}
+
+/// The canonical note relate writes for one Wisp with the given identity,
+/// title and clock (there is no wisp command yet; a test writes it by hand).
+fn wisp_note(
+    name: &str,
+    created_at: &str,
+    created_by: &str,
+    title: &str,
+    updated_at: &str,
+) -> Vec<u8> {
+    let mut props = BTreeMap::new();
+    props.insert("created_at".to_string(), Prop::Text(created_at.to_string()));
+    props.insert("created_by".to_string(), Prop::Text(created_by.to_string()));
+    props.insert("priority".to_string(), Prop::Int(2));
+    props.insert("status".to_string(), Prop::Text("open".to_string()));
+    props.insert("title".to_string(), Prop::Text(title.to_string()));
+    props.insert("updated_at".to_string(), Prop::Text(updated_at.to_string()));
+    let note = Note {
+        label: "Wisp".to_string(),
+        name: name.to_string(),
+        props,
+        edges: BTreeMap::new(),
+    };
+    render_note(&note).expect("render the canonical wisp note")
 }
 
 /// Write one note into a clone's data work tree and commit it with git, so
@@ -2760,4 +2864,160 @@ fn unrelated_histories_exit_6() {
         conflicts(&c.store_a).is_empty(),
         "an unrelated history records nothing"
     );
+}
+
+#[test]
+fn sync_never_commits_the_wisp_directory() {
+    let f = Fixture::new("scn-wisp-dir").expect("fixture");
+    let c = two_clones(&f, "wisp-dir");
+    let id = create_issue(&f, &c.a, "Durable issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A hand-written wisp note sits in the working tree's gitignored `Wisp/`
+    // directory: there is no wisp command yet, so relate never wrote it.
+    let wisp_rel = "Wisp/rbd-w1.md";
+    let wisp = wisp_note(
+        "rbd-w1",
+        "2026-12-23T09:00:00.000Z",
+        ACTOR_A,
+        "Local wisp",
+        "2026-12-23T09:00:00.000Z",
+    );
+    std::fs::create_dir_all(c.data_a.join("Wisp")).expect("create the Wisp directory");
+    std::fs::write(c.data_a.join(wisp_rel), &wisp).expect("write the wisp note");
+    assert!(
+        c.data_a.join(wisp_rel).is_file(),
+        "the wisp note is on disk before the sync"
+    );
+
+    // A durable change on A makes its next sync commit and push something.
+    run_as(
+        &f,
+        &c.a,
+        &["update", &id, "--title", "Changed by A"],
+        ACTOR_A,
+    )
+    .ok();
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // The wisp stays local: it is in neither clone's committed tree nor the
+    // remote branch, and the ignored note leaves the work tree clean.
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        let committed = f
+            .git(data, &["ls-tree", "-r", "--name-only", "HEAD"])
+            .expect("the committed tree");
+        assert!(
+            !committed.lines().any(|path| path.starts_with("Wisp/")),
+            "{name}: HEAD holds no wisp: {committed:?}"
+        );
+        assert_eq!(
+            f.git(data, &["status", "--porcelain"]).expect("git status"),
+            "",
+            "{name}: the ignored wisp leaves the data work tree clean"
+        );
+    }
+    let remote_files = f
+        .git(&c.bare, &["ls-tree", "-r", "--name-only", DEFAULT_BRANCH])
+        .expect("the remote tree");
+    assert!(
+        !remote_files.lines().any(|path| path.starts_with("Wisp/")),
+        "the remote branch holds no wisp: {remote_files:?}"
+    );
+    assert!(
+        c.data_a.join(wisp_rel).is_file(),
+        "the wisp note stays on A's disk"
+    );
+    c.assert_converged(&f, "the wisp directory never leaves the machine");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &id)["title"],
+            "Changed by A",
+            "{name}: A's durable edit reached both clones"
+        );
+    }
+}
+
+#[test]
+fn three_clones_converge_after_round_robin_sync() {
+    let f = Fixture::new("scn-three-clones").expect("fixture");
+    let t = three_clones(&f, "three-clones");
+
+    // Round one: each clone creates a different issue and syncs in turn.
+    let a_issue = create_issue(&f, &t.a, "Issue from A", ACTOR_A);
+    sync_ok(&f, &t.a, ACTOR_A);
+    let b_issue = create_issue(&f, &t.b, "Issue from B", ACTOR_B);
+    sync_ok(&f, &t.b, ACTOR_B);
+    let c_issue = create_issue(&f, &t.c, "Issue from C", ACTOR_C);
+    sync_ok(&f, &t.c, ACTOR_C);
+
+    // Round two: each clone edits its own issue and syncs in turn.
+    run_as(
+        &f,
+        &t.a,
+        &["update", &a_issue, "--title", "A's second title"],
+        ACTOR_A,
+    )
+    .ok();
+    sync_ok(&f, &t.a, ACTOR_A);
+    run_as(
+        &f,
+        &t.b,
+        &["update", &b_issue, "--title", "B's second title"],
+        ACTOR_B,
+    )
+    .ok();
+    sync_ok(&f, &t.b, ACTOR_B);
+    run_as(
+        &f,
+        &t.c,
+        &["update", &c_issue, "--title", "C's second title"],
+        ACTOR_C,
+    )
+    .ok();
+    sync_ok(&f, &t.c, ACTOR_C);
+
+    // Drain: everyone reaches the final tip (A and B fast-forward; C is there).
+    sync_ok(&f, &t.a, ACTOR_A);
+    sync_ok(&f, &t.b, ACTOR_B);
+    sync_ok(&f, &t.c, ACTOR_C);
+
+    let tree_a = read_tree(&t.data_a);
+    let tree_b = read_tree(&t.data_b);
+    let tree_c = read_tree(&t.data_c);
+    assert_eq!(
+        tree_a, tree_b,
+        "A's and B's data trees must be byte-identical"
+    );
+    assert_eq!(
+        tree_a, tree_c,
+        "A's and C's data trees must be byte-identical"
+    );
+    for (name, data) in [("A", &t.data_a), ("B", &t.data_b), ("C", &t.data_c)] {
+        assert_eq!(
+            f.git(data, &["status", "--porcelain"]).expect("git status"),
+            "",
+            "{name}'s data work tree must be clean"
+        );
+    }
+    for (name, cwd) in [("A", &t.a), ("B", &t.b), ("C", &t.c)] {
+        let list = list_all(&f, cwd);
+        assert_eq!(
+            list.as_array().expect("rows").len(),
+            3,
+            "{name}: all three issues are present: {list}"
+        );
+        for (id, title) in [
+            (&a_issue, "A's second title"),
+            (&b_issue, "B's second title"),
+            (&c_issue, "C's second title"),
+        ] {
+            assert_eq!(
+                show(&f, cwd, id)["title"],
+                title,
+                "{name}: {id} carries its clone's latest title"
+            );
+        }
+    }
 }
