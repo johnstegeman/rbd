@@ -383,3 +383,73 @@ fn the_comment_note_is_stored_under_comment_with_an_on_edge() {
         assert!(note.contains(&expected), "missing {expected:?} in:\n{note}");
     }
 }
+
+/// Two processes commenting on one issue at once: the exclusive lock queues
+/// them, both comments are written, and neither result is lost
+/// (remaining-commands.md section 14, 7a: concurrent `comment add`).
+#[test]
+fn two_processes_commenting_at_once_keep_both_comments() {
+    let (f, cwd) = store("cmt-race");
+    let issue = create_issue(&f, &cwd, "Contended comments", "ada");
+
+    let spawn = |text: &str, actor: &str| {
+        let args: Vec<String> = ["--json", "comment", "add", &issue, text]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let env = [
+            ("RBD_ACTOR".to_string(), actor.to_string()),
+            ("RBD_LOCK_WAIT_MS".to_string(), "60000".to_string()),
+        ];
+        f.rbd_command(&args, &cwd, &f.home, &env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rbd comment add")
+    };
+    let children = [
+        spawn("first from ada", "ada"),
+        spawn("second from grace", "grace"),
+    ];
+
+    let mut ids: Vec<String> = Vec::new();
+    for child in children {
+        let output = child.wait_with_output().expect("wait for rbd comment add");
+        let run = Run::from_output(output);
+        run.ok();
+        let value = run.json();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["data"]["issue"], issue.as_str());
+        ids.push(
+            value["data"]["id"]
+                .as_str()
+                .expect("the comment id")
+                .to_string(),
+        );
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "two distinct comment ids: {ids:?}");
+
+    // Both comments are listed, each under its author, and each has its note.
+    let mut listed = listed_ids(&f, &cwd, &issue);
+    listed.sort();
+    assert_eq!(listed, ids);
+    let run = run_as(&f, &cwd, &["--json", "comment", "list", &issue], "ada");
+    run.ok();
+    let authors: Vec<String> = run.json()["data"]
+        .as_array()
+        .expect("comments array")
+        .iter()
+        .map(|comment| comment["author"].as_str().expect("author").to_string())
+        .collect();
+    assert!(authors.contains(&"ada".to_string()), "{authors:?}");
+    assert!(authors.contains(&"grace".to_string()), "{authors:?}");
+    let dir = cwd.join(".rbd").join("data").join("Comment");
+    for id in &ids {
+        assert!(
+            dir.join(format!("{id}.md")).is_file(),
+            "missing note for {id}"
+        );
+    }
+}
