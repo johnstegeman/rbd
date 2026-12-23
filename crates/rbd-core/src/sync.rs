@@ -5,21 +5,32 @@
 //! never makes readers time out:
 //!
 //! - **A** (exclusive): re-assert the merge driver and config, settle
-//!   case-only collisions in the index, open and close the store (checkpointing
-//!   pending writes), commit any change in `data/` as `rbd: <actor>
-//!   <timestamp>`. A merge in progress (`MERGE_HEAD`) jumps to C before the
-//!   store is opened.
+//!   case-only collisions in the index, rewrite CRLF notes to LF, open and
+//!   close the store (checkpointing pending writes), commit any change in
+//!   `data/` as `rbd: <actor> <timestamp>`. A merge in progress (`MERGE_HEAD`)
+//!   jumps to C before the store is opened.
 //! - **B** (no lock): list and fetch the remote branch; a missing remote
 //!   branch pushes the local branch and finishes.
 //! - **C** (exclusive): commit what changed while the lock was free, merge the
 //!   remote tip with `--no-commit -X rename-threshold=100%` unless it is
-//!   already an ancestor of HEAD, stop naming any unmerged path, settle
-//!   case-only collisions in the index, then open the store writable, run
-//!   validation in one transaction, checkpoint explicitly, and complete the
-//!   merge commit (or a plain commit when only fixes changed something).
-//!   Records validation and the case settle append carry the commit's sha.
+//!   already an ancestor of HEAD, settle what the merge left (below), rewrite
+//!   CRLF notes to LF, settle case-only collisions in the index, then open the
+//!   store writable, run validation in one transaction, checkpoint explicitly,
+//!   and complete the merge commit (or a plain commit when only fixes changed
+//!   something). Records validation and the case settle append carry the
+//!   commit's sha.
 //! - **D** (no lock): push. A rejection repeats B to D once; a second
 //!   rejection is `Conflict` (`remote moved twice; run sync again`).
+//!
+//! What the merge leaves is settled before the store opens, so relate never
+//! reads a note it would refuse: modify/delete keeps the modified side and
+//! records `delete_modify`; `ontology.yaml` is settled from its `# rbd-ontology:
+//! <n>` header ([`settle_ontology`]); any other unmerged path is staged when
+//! the note now parses without conflict markers and otherwise stops the sync
+//! with `Error::Validation` naming the file (and the marker's line) while
+//! git's state is left alone, so the next sync resumes here. A merge git
+//! refuses for unrelated histories is `Error::Validation` too: v0.1 never
+//! force-merges or force-pushes one.
 //!
 //! Fetch, ls-remote and push use [`git_remote_command`](crate::git); every
 //! other git call uses [`git_command`](crate::git). Commits and merges run
@@ -32,11 +43,12 @@ use std::process::Output;
 
 use crate::config::DEFAULT_BRANCH;
 use crate::conflicts::{append_conflict, read_conflicts, ConflictRecord};
+use crate::driver::read_note;
 use crate::error::{Error, Result};
 use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
-use crate::init::register_merge_driver;
+use crate::init::{register_merge_driver, DATA_ONTOLOGY, ONTOLOGY_FILE, ONTOLOGY_VERSION};
 use crate::lock::{exclusive, LockDeadline};
-use crate::store::{map_relate_error, open_store, OpenMode};
+use crate::store::{map_relate_error, open_store, OpenMode, Store};
 use crate::time::now_rfc3339_millis;
 use crate::url::redact_urls;
 use crate::validate::validate_store;
@@ -68,6 +80,8 @@ pub struct SyncOutcome {
 
 /// The message of a local-only store's `rbd sync` (exit 2).
 const NO_REMOTE_MESSAGE: &str = "sync is unavailable (no remote configured)";
+/// The label directories whose `.md` files are relate notes.
+const NOTE_LABELS: [&str; 5] = ["Issue", "Gate", "Comment", "Memory", "Wisp"];
 
 /// What phase B found on the remote.
 enum PhaseB {
@@ -178,8 +192,9 @@ fn remote_moved_twice() -> Error {
 }
 
 /// Phase A: re-assert the merge driver and config, settle case-only collisions
-/// in the index, open and close the store (checkpointing pending writes), and
-/// commit any change in `data/`. Returns true when a merge is already in
+/// in the index, rewrite CRLF notes to LF before relate opens them, open and
+/// close the store (checkpointing pending writes), and commit any change in
+/// `data/`. Returns true when a merge is already in
 /// progress (`MERGE_HEAD` exists): the caller then jumps to C without opening
 /// the store, which an unmerged note with conflict markers would refuse.
 ///
@@ -195,7 +210,8 @@ fn phase_a(options: &SyncOptions, deadline: &LockDeadline) -> Result<bool> {
     }
     let at = now_rfc3339_millis();
     let mut records = settle_case_collisions(data, actor, &at)?;
-    open_store(data, OpenMode::Writable)?.close()?;
+    normalise_note_line_endings(data)?;
+    open_store_for_sync(data, OpenMode::Writable)?.close()?;
     stage_all(data)?;
     let committed = if has_staged_changes(data)? {
         let message = format!("rbd: {actor} {}", now_rfc3339_millis());
@@ -243,9 +259,10 @@ fn phase_b(options: &SyncOptions, remote: &str) -> Result<PhaseB> {
 
 /// Phase C (exclusive): commit what changed while the lock was free, merge the
 /// remote tip with `--no-commit` unless it is already an ancestor of HEAD,
-/// stop on any unmerged path, settle case-only collisions in the index, then
-/// validate in one transaction before the explicit checkpoint and complete the
-/// commit.
+/// settle what the merge left ([`resolve_merge_result`]), refuse conflict
+/// markers and rewrite CRLF notes to LF, settle case-only collisions in the
+/// index, then validate in one transaction before the explicit checkpoint and
+/// complete the commit.
 ///
 /// Validation and case-settle records are appended after the commit with its
 /// sha (or an empty `sync` when nothing was committed).
@@ -275,7 +292,7 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
                 "--no-commit",
                 "-X",
                 "rename-threshold=100%",
-                &remote_ref,
+                remote_ref.as_str(),
             ],
         );
         let output = git_command(data, &merge_args)
@@ -286,27 +303,30 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
                 Error::Unexpected(format!("cannot run git in {}: {err}", data.display()))
             })?;
         let merged = GitResult::from_output(output);
-        if !merged.success && unmerged_paths(data)?.is_empty() {
-            return Err(Error::Unexpected(format!(
-                "git merge failed in {}: {}",
-                data.display(),
-                redact_urls(&merged.detail())
-            )));
+        if !merged.success {
+            if unrelated_histories(&merged) {
+                return Err(unrelated_histories_error(data, &merged));
+            }
+            if unmerged_entries(data)?.is_empty() {
+                return Err(Error::Unexpected(format!(
+                    "git merge failed in {}: {}",
+                    data.display(),
+                    redact_urls(&merged.detail())
+                )));
+            }
         }
     }
 
-    let unmerged = unmerged_paths(data)?;
-    if !unmerged.is_empty() {
-        return Err(Error::Validation(format!(
-            "the merge left unmerged paths: {}; resolve them and run `rbd sync` again",
-            unmerged.join(", ")
-        )));
-    }
+    // Settle what the merge left before the store opens, so relate never reads
+    // a note it would refuse (design sections 3 and 3.2 to 3.3).
+    let at = now_rfc3339_millis();
+    let mut records = resolve_merge_result(data, &remote_ref, actor, &at)?;
+    check_no_conflict_markers(data)?;
+    normalise_note_line_endings(data)?;
 
     // 4.1: settle case-only collisions in the index after the merge and before
     // the store opens, so relate never loads two notes as one node.
-    let at = now_rfc3339_millis();
-    let mut records = settle_case_collisions(data, actor, &at)?;
+    records.extend(settle_case_collisions(data, actor, &at)?);
 
     // Validation runs in one transaction before the explicit checkpoint.
     let validation_at = now_rfc3339_millis();
@@ -329,6 +349,436 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
         &mut records,
         committed.as_deref().unwrap_or(""),
     )?;
+    Ok(())
+}
+
+/// Settle `ontology.yaml` (design 3.2): the header `# rbd-ontology: <n>` of
+/// HEAD's and the remote tip's file is compared with this binary's
+/// [`ONTOLOGY_VERSION`]. A newer version on either side is
+/// `Error::Validation` ("upgrade rbd"); an older one, or a missing file, is
+/// replaced by this binary's [`DATA_ONTOLOGY`] and staged; equal versions
+/// change nothing.
+pub fn settle_ontology(data: &Path, remote_ref: &str) -> Result<()> {
+    let (ours, theirs) = ontology_versions(data, remote_ref)?;
+    check_ontology_versions(ours, theirs)?;
+    if ours < ONTOLOGY_VERSION || theirs < ONTOLOGY_VERSION {
+        write_ontology(data)?;
+    }
+    Ok(())
+}
+
+/// The ontology version of HEAD's and of the remote tip's `ontology.yaml`.
+fn ontology_versions(data: &Path, remote_ref: &str) -> Result<(u32, u32)> {
+    Ok((
+        ontology_version(data, "HEAD")?,
+        ontology_version(data, remote_ref)?,
+    ))
+}
+
+/// One revision's `ontology.yaml` version: `0` when the file is missing or its
+/// first line is not the header.
+fn ontology_version(data: &Path, rev: &str) -> Result<u32> {
+    let spec = format!("{rev}:{ONTOLOGY_FILE}");
+    let result = run_local(data, &to_args(&["show", spec.as_str()]))?;
+    if !result.success {
+        return Ok(0);
+    }
+    Ok(parse_ontology_version(&result.stdout).unwrap_or(0))
+}
+
+/// The `<n>` of the first line `# rbd-ontology: <n>`, `None` when the first
+/// line is not that header.
+fn parse_ontology_version(text: &str) -> Option<u32> {
+    text.lines()
+        .next()?
+        .strip_prefix("# rbd-ontology:")?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// A newer `ontology.yaml` than this binary writes stops the sync with exit 6
+/// and the "upgrade rbd" message (design 3.2).
+fn check_ontology_versions(ours: u32, theirs: u32) -> Result<()> {
+    let newest = ours.max(theirs);
+    if newest > ONTOLOGY_VERSION {
+        return Err(Error::Validation(format!(
+            "{ONTOLOGY_FILE} is version {newest}; upgrade rbd"
+        )));
+    }
+    Ok(())
+}
+
+/// Write this binary's ontology file and stage it: rbd owns `ontology.yaml`.
+fn write_ontology(data: &Path) -> Result<()> {
+    write_file(data, ONTOLOGY_FILE, DATA_ONTOLOGY)?;
+    git_add(data, ONTOLOGY_FILE)
+}
+
+/// Settle what the merge left (design section 3). Modify/delete keeps the
+/// modified side (`git add`, record `delete_modify`); `ontology.yaml` is
+/// settled from its version header; any other unmerged path is staged only
+/// when the note now parses without conflict markers. A path that still does
+/// not stops the sync with `Error::Validation` naming it — and, for conflict
+/// markers, the marker's line — before anything is written or staged, so
+/// git's state is left alone and the next sync resumes here.
+fn resolve_merge_result(
+    data: &Path,
+    remote_ref: &str,
+    actor: &str,
+    at: &str,
+) -> Result<Vec<ConflictRecord>> {
+    let entries = unmerged_entries(data)?;
+    let (ours, theirs) = ontology_versions(data, remote_ref)?;
+    check_ontology_versions(ours, theirs)?;
+
+    // Every refusal is decided before anything is written or staged.
+    let mut resolutions = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.path == ONTOLOGY_FILE {
+            resolutions.push(Resolution::Ontology);
+        } else if entry.is_modify_delete() {
+            resolutions.push(Resolution::KeepModified {
+                path: entry.path.clone(),
+                keep_ours: entry.ours,
+            });
+        } else {
+            check_unmerged_note(data, &entry.path)?;
+            resolutions.push(Resolution::Stage(entry.path.clone()));
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut ontology_staged = false;
+    for resolution in resolutions {
+        match resolution {
+            Resolution::Ontology => {
+                // rbd owns the file: whatever git left for it is the binary's.
+                write_ontology(data)?;
+                ontology_staged = true;
+            }
+            Resolution::Stage(path) => git_add(data, &path)?,
+            Resolution::KeepModified { path, keep_ours } => {
+                let stage = if keep_ours { "2" } else { "3" };
+                let kept = index_stage_text(data, stage, &path)?;
+                write_file(data, &path, &kept)?;
+                git_add(data, &path)?;
+                records.push(delete_modify_record(actor, at, &path, &kept, keep_ours));
+            }
+        }
+    }
+
+    // The ontology is settled even when git merged the file cleanly: an older
+    // header on either side is replaced by this binary's file.
+    if !ontology_staged {
+        settle_ontology(data, remote_ref)?;
+    }
+    Ok(records)
+}
+
+/// How one unmerged path is resolved.
+enum Resolution {
+    /// `ontology.yaml`: the binary's file is written and staged.
+    Ontology,
+    /// Modify/delete: `keep_ours` is the modified side, whose bytes are kept.
+    KeepModified { path: String, keep_ours: bool },
+    /// A note that parses now: staged as it stands in the work tree.
+    Stage(String),
+}
+
+/// An unmerged note must parse and carry no conflict markers before the merge
+/// can continue: the person's fix (or the driver's untouched `%A`) is staged by
+/// the caller, anything else stops the sync naming the file.
+fn check_unmerged_note(data: &Path, path: &str) -> Result<()> {
+    let file = data.join(path);
+    let bytes = std::fs::read(&file).map_err(|err| {
+        Error::Validation(format!(
+            "cannot read the unmerged note {path}: {err}; resolve the conflict by hand and run `rbd sync` again"
+        ))
+    })?;
+    if let Some(line) = conflict_marker_line(&bytes) {
+        return Err(conflict_markers_error(path, line));
+    }
+    read_note(&file, Path::new(path))
+        .map(|_| ())
+        .map_err(|err| match err {
+            Error::Validation(message) => Error::Validation(format!(
+                "{message}; resolve the conflict by hand and run `rbd sync` again"
+            )),
+            other => other,
+        })
+}
+
+/// The record of a modify/delete the sync resolved by keeping the modified
+/// side: `kept` is the surviving note's text, `lost` is null (a deletion has
+/// nothing to keep) and `detail` names the path and which side kept the file.
+fn delete_modify_record(
+    actor: &str,
+    at: &str,
+    path: &str,
+    kept: &str,
+    keep_ours: bool,
+) -> ConflictRecord {
+    let (kept_side, deleted_side) = if keep_ours {
+        ("ours", "theirs")
+    } else {
+        ("theirs", "ours")
+    };
+    ConflictRecord {
+        at: at.to_string(),
+        sync: String::new(),
+        actor: actor.to_string(),
+        kind: "delete_modify".to_string(),
+        id: note_id(path),
+        field: None,
+        kept: serde_json::json!(kept),
+        lost: serde_json::Value::Null,
+        detail: serde_json::json!({
+            "path": path,
+            "kept_side": kept_side,
+            "deleted_side": deleted_side,
+        }),
+    }
+}
+
+/// One unmerged path of the current index and which stages git still holds for
+/// it: stage 1 is the base, 2 ours (HEAD) and 3 theirs (the merged commit).
+struct UnmergedEntry {
+    path: String,
+    base: bool,
+    ours: bool,
+    theirs: bool,
+}
+
+impl UnmergedEntry {
+    /// A modify/delete conflict: git holds the base and the side that modified
+    /// the file, and the other side deleted it (`UD` and `DU` in `git status`).
+    fn is_modify_delete(&self) -> bool {
+        self.base && self.ours != self.theirs
+    }
+}
+
+/// Every unmerged path of the current index, in path order.
+fn unmerged_entries(data: &Path) -> Result<Vec<UnmergedEntry>> {
+    let output = git_command(data, &["ls-files", "--unmerged", "-z"])
+        .output()
+        .map_err(|err| Error::Unexpected(format!("cannot run git in {}: {err}", data.display())))?;
+    if !output.status.success() {
+        return Err(Error::Unexpected(format!(
+            "git ls-files --unmerged failed in {}: {}",
+            data.display(),
+            redact_urls(String::from_utf8_lossy(&output.stderr).trim())
+        )));
+    }
+    let mut stages: BTreeMap<String, [bool; 3]> = BTreeMap::new();
+    for chunk in output.stdout.split(|byte| *byte == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(chunk);
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let stage = meta
+            .split_whitespace()
+            .nth(2)
+            .and_then(|stage| stage.parse::<usize>().ok())
+            .unwrap_or(0);
+        let entry = stages.entry(path.to_string()).or_insert([false; 3]);
+        if (1..=3).contains(&stage) {
+            entry[stage - 1] = true;
+        }
+    }
+    Ok(stages
+        .into_iter()
+        .map(|(path, stages)| UnmergedEntry {
+            path,
+            base: stages[0],
+            ours: stages[1],
+            theirs: stages[2],
+        })
+        .collect())
+}
+
+/// Refuse a merge git could not make for unrelated histories (design 3.1): v0.1
+/// has no migration, and rbd never force-merges or force-pushes one.
+fn unrelated_histories(result: &GitResult) -> bool {
+    let text = format!("{}\n{}", result.stderr, result.stdout).to_ascii_lowercase();
+    text.contains("unrelated histories")
+}
+
+/// The refusal for a remote branch rooted elsewhere (design 3.1).
+fn unrelated_histories_error(data: &Path, result: &GitResult) -> Error {
+    Error::Validation(format!(
+        "cannot merge the remote branch into {}: it has an unrelated history (a different root \
+         commit) and git refused to merge it: {}",
+        data.display(),
+        redact_urls(&result.detail())
+    ))
+}
+
+/// Open the store for a sync. Relate refuses a note it cannot read and its
+/// message is not a validation failure (design 3.3): when the open fails and a
+/// note holds git conflict markers, the documented exit 6 refusal naming the
+/// file and the marker's line is returned instead. Every other open failure is
+/// relate's own.
+fn open_store_for_sync(data: &Path, mode: OpenMode) -> Result<Store> {
+    match open_store(data, mode) {
+        Ok(store) => Ok(store),
+        Err(err) => {
+            check_no_conflict_markers(data)?;
+            Err(err)
+        }
+    }
+}
+
+/// Refuse any note that still carries git conflict markers before relate opens
+/// the store (design 3.3): the open would refuse the note, and the refusal
+/// names the file and the marker's line.
+fn check_no_conflict_markers(data: &Path) -> Result<()> {
+    for path in note_paths(data) {
+        let bytes = match std::fs::read(data.join(&path)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(Error::Unexpected(format!(
+                    "cannot read note {path} in {}: {err}",
+                    data.display()
+                )))
+            }
+        };
+        if let Some(line) = conflict_marker_line(&bytes) {
+            return Err(conflict_markers_error(&path, line));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal for a note that still carries git conflict markers: it names the
+/// file and the marker's line, so a person can find it.
+fn conflict_markers_error(path: &str, line: usize) -> Error {
+    Error::Validation(format!(
+        "note {path} line {line} has git conflict markers; resolve the conflict by hand and run `rbd sync` again"
+    ))
+}
+
+/// The 1-based line number of the first git conflict marker in `bytes`. CRLF
+/// markers are markers too.
+fn conflict_marker_line(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .position(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line.starts_with(b"<<<<<<<") || line.starts_with(b">>>>>>>")
+        })
+        .map(|index| index + 1)
+}
+
+/// Rewrite every note in the data work tree that holds CRLF line endings to LF
+/// before relate opens it (design 3.3; relate leaves `\r\n` inside a note
+/// body). Returns the vault-relative paths that were rewritten.
+fn normalise_note_line_endings(data: &Path) -> Result<Vec<String>> {
+    let mut rewritten = Vec::new();
+    for path in note_paths(data) {
+        let file = data.join(&path);
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(Error::Unexpected(format!(
+                    "cannot read note {path} in {}: {err}",
+                    data.display()
+                )))
+            }
+        };
+        if !bytes.windows(2).any(|pair| pair == b"\r\n") {
+            continue;
+        }
+        let normalised = to_lf(&bytes);
+        std::fs::write(&file, &normalised)
+            .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", file.display())))?;
+        rewritten.push(path);
+    }
+    Ok(rewritten)
+}
+
+/// `bytes` with every `\r\n` reduced to `\n`.
+fn to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            index += 1;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Every note file in the data work tree, as vault-relative paths in a stable
+/// order: the `*.md` files directly inside the [`NOTE_LABELS`] directories.
+fn note_paths(data: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    for label in NOTE_LABELS {
+        let entries = match std::fs::read_dir(data.join(label)) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".md") || name.len() <= 3 || !entry.path().is_file() {
+                continue;
+            }
+            paths.push(format!("{label}/{name}"));
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// True for a relate note path: `<Label>/<name>.md` in one of [`NOTE_LABELS`].
+fn is_note_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some(label), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    NOTE_LABELS.contains(&label) && name.ends_with(".md") && name.len() > 3
+}
+
+/// The id a note path names: its file stem for a note (`Issue/rbd-abc.md` is
+/// `rbd-abc`), the path itself for anything else.
+fn note_id(path: &str) -> String {
+    if is_note_path(path) {
+        if let Some(stem) = Path::new(path).file_stem().and_then(|stem| stem.to_str()) {
+            return stem.to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// The bytes of one unmerged path's stage in the index (`git show
+/// :<stage>:<path>`), without trimming.
+fn index_stage_text(data: &Path, stage: &str, path: &str) -> Result<String> {
+    let spec = format!(":{stage}:{path}");
+    let result = run_local(data, &to_args(&["show", spec.as_str()]))?;
+    if !result.success {
+        return Err(Error::Unexpected(format!(
+            "git show {spec} failed in {}: {}",
+            data.display(),
+            redact_urls(&result.detail())
+        )));
+    }
+    Ok(result.stdout)
+}
+
+/// `git add -- <path>`: stage one path.
+fn git_add(data: &Path, path: &str) -> Result<()> {
+    must_run_local(data, &to_args(&["add", "--", path]))?;
     Ok(())
 }
 
@@ -365,7 +815,7 @@ fn is_rejection(result: &GitResult) -> bool {
 /// explicitly so every note is written in relate's canonical form, and close.
 /// The validation records come back with `at`/`actor` set and `sync` empty.
 fn validate_and_checkpoint(data: &Path, actor: &str, at: &str) -> Result<Vec<ConflictRecord>> {
-    let mut store = open_store(data, OpenMode::Writable)?;
+    let mut store = open_store_for_sync(data, OpenMode::Writable)?;
     let records = {
         let mut conn = store.connect()?;
         conn.begin().map_err(map_relate_error)?;
@@ -761,27 +1211,6 @@ fn merge_in_progress(data: &Path) -> bool {
     git_stdout_allow_failure(data, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some()
 }
 
-/// Every unmerged path of the current index, in git's order.
-fn unmerged_paths(data: &Path) -> Result<Vec<String>> {
-    let output = git_command(data, &["diff", "--name-only", "--diff-filter=U", "-z"])
-        .output()
-        .map_err(|err| Error::Unexpected(format!("cannot run git in {}: {err}", data.display())))?;
-    if !output.status.success() {
-        return Err(Error::Unexpected(format!(
-            "git diff --diff-filter=U failed in {}: {}",
-            data.display(),
-            redact_urls(String::from_utf8_lossy(&output.stderr).trim())
-        )));
-    }
-    let mut paths = Vec::new();
-    for chunk in output.stdout.split(|byte| *byte == 0) {
-        if !chunk.is_empty() {
-            paths.push(String::from_utf8_lossy(chunk).into_owned());
-        }
-    }
-    Ok(paths)
-}
-
 /// True when `ancestor` is an ancestor of `descendant` (git's exit 0 and 1).
 fn is_ancestor(data: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let output = git_command(data, &["merge-base", "--is-ancestor", ancestor, descendant])
@@ -800,8 +1229,12 @@ fn is_ancestor(data: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{case_groups, lowercase_member, NO_REMOTE_MESSAGE};
+    use super::{
+        case_groups, conflict_marker_line, is_note_path, lowercase_member, note_id,
+        parse_ontology_version, to_lf, UnmergedEntry, NO_REMOTE_MESSAGE,
+    };
     use crate::error::Error;
+    use crate::init::ONTOLOGY_VERSION;
 
     #[test]
     fn the_no_remote_usage_message_is_the_documented_one() {
@@ -850,6 +1283,89 @@ mod tests {
             lowercase_member(&none),
             None,
             "a group with no all-lowercase id is left alone"
+        );
+    }
+
+    #[test]
+    fn the_ontology_header_is_the_first_line_only() {
+        assert_eq!(
+            parse_ontology_version("# rbd-ontology: 1\nschema: x\n"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_ontology_version(&format!("# rbd-ontology: {ONTOLOGY_VERSION}")),
+            Some(ONTOLOGY_VERSION)
+        );
+        assert_eq!(parse_ontology_version("# rbd-ontology: 99\n"), Some(99));
+        assert_eq!(
+            parse_ontology_version("schema: x\n# rbd-ontology: 1\n"),
+            None
+        );
+        assert_eq!(parse_ontology_version("# rbd-ontology: nope\n"), None);
+        assert_eq!(parse_ontology_version(""), None);
+    }
+
+    #[test]
+    fn the_conflict_marker_line_is_one_based_and_tolerates_crlf() {
+        assert_eq!(conflict_marker_line(b"a\nb\nc\n"), None);
+        assert_eq!(conflict_marker_line(b"a\n<<<<<<< HEAD\nb\n"), Some(2));
+        assert_eq!(
+            conflict_marker_line(b"a\r\nb\r\n>>>>>>> rbd-data\r\n"),
+            Some(3)
+        );
+        assert_eq!(
+            conflict_marker_line(b"the <<<<<<< is quoted\n"),
+            None,
+            "a marker inside a line is not a marker"
+        );
+    }
+
+    #[test]
+    fn to_lf_rewrites_only_the_crlf_pairs() {
+        assert_eq!(to_lf(b"a\r\nb\nc\r\n"), b"a\nb\nc\n".to_vec());
+        assert_eq!(to_lf(b"a\rb\n"), b"a\rb\n".to_vec(), "a lone CR stays");
+        assert_eq!(to_lf(b""), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_note_path_is_a_label_directory_and_a_md_name() {
+        assert!(is_note_path("Issue/rbd-abc.md"));
+        assert!(is_note_path("Wisp/rbd-w1.md"));
+        assert!(!is_note_path("ontology.yaml"));
+        assert!(!is_note_path("Issue/sub/rbd-abc.md"));
+        assert!(!is_note_path("Other/rbd-abc.md"));
+        assert!(!is_note_path("Issue/.md"));
+        assert_eq!(note_id("Issue/rbd-abc.md"), "rbd-abc");
+        assert_eq!(note_id("ontology.yaml"), "ontology.yaml");
+    }
+
+    #[test]
+    fn a_modify_delete_holds_the_base_and_one_side() {
+        let entry = |base, ours, theirs| UnmergedEntry {
+            path: "Issue/rbd-abc.md".to_string(),
+            base,
+            ours,
+            theirs,
+        };
+        assert!(
+            entry(true, true, false).is_modify_delete(),
+            "UD: they deleted"
+        );
+        assert!(
+            entry(true, false, true).is_modify_delete(),
+            "DU: we deleted"
+        );
+        assert!(
+            !entry(true, true, true).is_modify_delete(),
+            "UU: both edited"
+        );
+        assert!(
+            !entry(false, true, true).is_modify_delete(),
+            "AA: both added"
+        );
+        assert!(
+            !entry(false, true, false).is_modify_delete(),
+            "AU: added by us"
         );
     }
 }

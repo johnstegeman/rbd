@@ -1,27 +1,32 @@
-//! Step 6 two-clone scenarios for the merge driver rules (`docs/design/sync.md`
-//! section 7): scenarios 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17 and 22.
+//! Step 6 two-clone scenarios for the merge driver rules and the sync state
+//! machine (`docs/design/sync.md` section 7): scenarios 1, 2, 3, 4, 5, 6, 7, 8,
+//! 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 and 22, plus the
+//! unrelated-histories refusal of section 3.1.
 //!
 //! Every scenario runs two clones against one local bare remote, drives the
 //! real `rbd` and `git` binaries, and ends with byte-identical data trees,
-//! clean work trees and no conflict markers in any note. Later tasks add the
-//! remaining scenarios to this file on the same harness: `two_clones(f, tag)`,
+//! clean work trees and no conflict markers in any note. `two_clones(f, tag)`,
 //! `sync_ok(f, cwd, actor)`, `sync_ok_binary(f, binary, cwd, actor)`,
 //! `sync_fail(f, cwd, actor)`, `conflicts(store)`, `run_as(f, cwd, args, actor)`,
 //! `run_as_binary`, `create_issue`, `show`, `clock_of`, `list_all`, `issue_note`,
-//! `commit_note` and `assert_converged(f, a, b, data_a, data_b, context)`.
+//! `commit_note`, `plain_client`, `plain_push_file` and
+//! `assert_converged(f, a, b, data_a, data_b, context)` are the harness.
 
 mod common;
 
 use common::*;
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rbd_core::{
     canonicalize, read_conflicts, render_note, with_store_write, ConflictRecord, Note, Prop,
-    DEFAULT_BRANCH,
+    DATA_ONTOLOGY, DEFAULT_BRANCH, ONTOLOGY_FILE, ONTOLOGY_VERSION,
 };
 use relate::Value as RelateValue;
 
@@ -1396,5 +1401,1115 @@ fn case_only_pair_keeps_the_lowercase_note() {
     assert!(
         conflicts(&c.store_b).is_empty(),
         "B fast-forwards: no records of its own"
+    );
+}
+
+// --- Task 15: the rest of the state machine and the failure table -----------
+
+/// Wrap the `title` frontmatter line in git conflict markers, the way a
+/// textual merge leaves a note it could not merge.
+fn conflict_marked(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8(bytes.to_vec()).expect("the note is UTF-8");
+    let mut out = String::new();
+    let mut wrapped = false;
+    for line in text.split_inclusive('\n') {
+        if !wrapped && line.starts_with("title:") {
+            out.push_str("<<<<<<< HEAD\n");
+            out.push_str(line);
+            out.push_str("=======\n");
+            out.push_str("title: the other side\n");
+            out.push_str(">>>>>>> rbd-data\n");
+            wrapped = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    assert!(wrapped, "the note has a `title` frontmatter line");
+    out.into_bytes()
+}
+
+/// Append a conflict-marker block to a note's body: the shape a note has when
+/// a plain `git pull` in `data/` left it unresolved (relate still opens it;
+/// the merge driver and the sync refuse it).
+fn body_marked(bytes: &[u8]) -> Vec<u8> {
+    let mut marked = String::from_utf8(bytes.to_vec()).expect("the note is UTF-8");
+    marked.push_str("\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> rbd-data\n");
+    marked.into_bytes()
+}
+
+/// The 1-based number of the first conflict-marker line in `bytes`.
+fn first_marker_line(bytes: &[u8]) -> usize {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .position(|line| line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>"))
+        .map(|index| index + 1)
+        .expect("the note carries a conflict marker")
+}
+
+/// Clone the bare remote into `rel` as a plain git client (no rbd, no merge
+/// driver registration) and return the clone's path.
+fn plain_client(f: &Fixture, bare: &Path, rel: &str) -> PathBuf {
+    let plain = f.path(rel);
+    let plain_arg = plain.to_str().expect("the plain clone path is UTF-8");
+    let bare_arg = bare.to_str().expect("the bare remote path is UTF-8");
+    f.git(
+        &f.root,
+        &["clone", "-q", "-b", DEFAULT_BRANCH, bare_arg, plain_arg],
+    )
+    .expect("clone the bare remote");
+    plain
+}
+
+/// Write one file in the plain client, commit it and push the branch.
+fn plain_push_file(f: &Fixture, plain: &Path, rel: &str, bytes: &[u8], message: &str) {
+    let path = plain.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create the file's directory");
+    }
+    std::fs::write(&path, bytes).expect("write the plain client's file");
+    f.git(plain, &["add", rel])
+        .expect("stage the plain client's file");
+    f.git(plain, &["commit", "-q", "-m", message])
+        .expect("commit the plain client's change");
+    f.git(plain, &["push", "-q", "origin", DEFAULT_BRANCH])
+        .expect("push the plain client's change");
+}
+
+#[test]
+fn both_create_different_ids() {
+    let f = Fixture::new("scn-both-create").expect("fixture");
+    let c = two_clones(&f, "both-create");
+    let a_issue = create_issue(&f, &c.a, "Created in A", ACTOR_A);
+    sleep(STEP);
+    let b_issue = create_issue(&f, &c.b, "Created in B", ACTOR_B);
+    assert_ne!(a_issue, b_issue, "two distinct ids");
+
+    sync_ok(&f, &c.b, ACTOR_B);
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");
+    assert_eq!(summary["fixes"], 0, "no validation fix: {summary:?}");
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 3");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &a_issue)["title"],
+            "Created in A",
+            "{name}: A's issue is present"
+        );
+        assert_eq!(
+            show(&f, cwd, &b_issue)["title"],
+            "Created in B",
+            "{name}: B's issue is present"
+        );
+    }
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "two creates are no conflict: {:?}",
+        conflicts(&c.store_a)
+    );
+    assert!(conflicts(&c.store_b).is_empty());
+}
+
+#[test]
+fn delete_versus_modify_keeps_the_file() {
+    let f = Fixture::new("scn-delete-modify").expect("fixture");
+    let c = two_clones(&f, "delete-modify");
+    let modified_then_deleted = create_issue(&f, &c.a, "Modified in A", ACTOR_A);
+    let deleted_then_modified = create_issue(&f, &c.a, "Modified in B", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let first_rel = format!("Issue/{modified_then_deleted}.md");
+    let second_rel = format!("Issue/{deleted_then_modified}.md");
+
+    // A modifies the first issue; B deletes its note with a plain git client.
+    run_as(
+        &f,
+        &c.a,
+        &["update", &modified_then_deleted, "--title", "Title from A"],
+        ACTOR_A,
+    )
+    .ok();
+    f.git(&c.data_b, &["rm", "-q", &first_rel])
+        .expect("delete the first note in B");
+
+    // A deletes the second issue's note with a plain git client; B modifies it.
+    f.git(&c.data_a, &["rm", "-q", &second_rel])
+        .expect("delete the second note in A");
+    f.git(
+        &c.data_a,
+        &["commit", "-q", "-m", "delete the second note in A"],
+    )
+    .expect("commit A's deletion");
+    sleep(STEP);
+    run_as(
+        &f,
+        &c.b,
+        &["update", &deleted_then_modified, "--title", "Title from B"],
+        ACTOR_B,
+    )
+    .ok();
+    f.git(
+        &c.data_b,
+        &["commit", "-q", "-am", "delete the first note in B"],
+    )
+    .expect("commit B's deletion and modification");
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(
+        summary["merged"], 2,
+        "two modify/delete conflicts: {summary:?}"
+    );
+    assert_eq!(summary["fixes"], 0, "nothing to fix: {summary:?}");
+    let merge_sha = head_of(&f, &c.data_a);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 4");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &modified_then_deleted)["title"],
+            "Title from A",
+            "{name}: the modification on the side that kept the file wins"
+        );
+        assert_eq!(
+            show(&f, cwd, &deleted_then_modified)["title"],
+            "Title from B",
+            "{name}: the modification from the other side wins"
+        );
+    }
+    let tree_a = read_tree(&c.data_a);
+    for rel in [&first_rel, &second_rel] {
+        assert!(tree_a.contains_key(rel), "the modified file is kept: {rel}");
+    }
+
+    let records = conflicts(&c.store_a);
+    let kinds: Vec<&str> = records.iter().map(|record| record.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["delete_modify", "delete_modify"], "{records:?}");
+    for record in &records {
+        assert_eq!(record.actor, ACTOR_A);
+        assert_eq!(record.sync, merge_sha, "the record names the merge commit");
+        assert_eq!(record.field, None);
+        assert_eq!(record.lost, Value::Null, "a deletion loses nothing");
+    }
+    let ours_kept = records
+        .iter()
+        .find(|record| record.id == modified_then_deleted)
+        .expect("a record for the note A modified");
+    assert_eq!(ours_kept.detail["path"], first_rel.as_str());
+    assert_eq!(ours_kept.detail["kept_side"], "ours");
+    assert_eq!(ours_kept.detail["deleted_side"], "theirs");
+    assert!(
+        ours_kept
+            .kept
+            .as_str()
+            .is_some_and(|text| text.contains("Title from A")),
+        "the kept note is A's modified note: {:?}",
+        ours_kept.kept
+    );
+    let theirs_kept = records
+        .iter()
+        .find(|record| record.id == deleted_then_modified)
+        .expect("a record for the note B modified");
+    assert_eq!(theirs_kept.detail["path"], second_rel.as_str());
+    assert_eq!(theirs_kept.detail["kept_side"], "theirs");
+    assert_eq!(theirs_kept.detail["deleted_side"], "ours");
+    assert!(
+        theirs_kept
+            .kept
+            .as_str()
+            .is_some_and(|text| text.contains("Title from B")),
+        "the kept note is B's modified note: {:?}",
+        theirs_kept.kept
+    );
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B fast-forwards: no records of its own"
+    );
+}
+
+#[test]
+fn conflict_markers_exit_6_then_resume() {
+    let f = Fixture::new("scn-conflict-markers").expect("fixture");
+    let c = two_clones(&f, "conflict-markers");
+    let id = create_issue(&f, &c.a, "Around conflict markers", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let rel = format!("Issue/{id}.md");
+    let clean = std::fs::read(c.data_a.join(&rel)).expect("read the canonical note");
+
+    // A plain git client conflicts the note and pushes it.
+    let marked = conflict_marked(&clean);
+    let marker_line = first_marker_line(&marked);
+    let plain = plain_client(&f, &c.bare, "plain-markers");
+    plain_push_file(
+        &f,
+        &plain,
+        &rel,
+        &marked,
+        "a hand-conflicted note from a plain git client",
+    );
+
+    // A's own local issue makes this a three-way merge.
+    let local = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&rel),
+        "the failure names the note {rel}: {:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(&format!("line {marker_line}")),
+        "the failure names the marker's line {marker_line}: {:?}",
+        run.stderr
+    );
+
+    // Git's state is untouched: no merge commit, the merge still in progress,
+    // the marked note as it arrived, and the remote where it was.
+    let parents = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "no merge commit was made: {parents}"
+    );
+    let git_dir = f
+        .git(&c.data_a, &["rev-parse", "--git-dir"])
+        .expect("the data git dir");
+    assert!(
+        c.data_a.join(&git_dir).join("MERGE_HEAD").is_file(),
+        "the merge is left in progress for the next sync"
+    );
+    assert_eq!(
+        f.git(&c.bare, &["rev-parse", "refs/heads/rbd-data"])
+            .expect("the remote tip"),
+        f.git(&plain, &["rev-parse", "HEAD"])
+            .expect("the plain client's HEAD"),
+        "the refused sync pushes nothing"
+    );
+    assert_eq!(
+        std::fs::read(c.data_a.join(&rel)).expect("read the marked note after the failure"),
+        marked,
+        "the marked note is left as it arrived"
+    );
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "a refused merge records nothing"
+    );
+
+    // A person fixes the note (without `git add`): the next sync resumes the
+    // merge, stages the fixed note and finishes.
+    std::fs::write(c.data_a.join(&rel), &clean).expect("write the fixed note");
+    sync_ok(&f, &c.a, ACTOR_A);
+    let resumed = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        resumed.split_whitespace().count(),
+        3,
+        "the resumed sync completes the merge commit: {resumed}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 14");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &id)["title"],
+            "Around conflict markers",
+            "{name}: the fixed note"
+        );
+        assert_eq!(
+            show(&f, cwd, &local)["title"],
+            "A's own issue",
+            "{name}: A's local issue"
+        );
+    }
+}
+
+#[test]
+fn a_note_relate_cannot_read_stops_the_sync_naming_its_marker_line() {
+    let f = Fixture::new("scn-marked-local-note").expect("fixture");
+    let c = two_clones(&f, "marked-local-note");
+    let id = create_issue(&f, &c.a, "Hand-broken note", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let rel = format!("Issue/{id}.md");
+    let clean = std::fs::read(c.data_a.join(&rel)).expect("read the canonical note");
+
+    // A note relate refuses (markers in the frontmatter) sits in A's own tree:
+    // sync exits 6 naming the file and the marker's line (design 3.3).
+    let marked = conflict_marked(&clean);
+    let marker_line = first_marker_line(&marked);
+    commit_note(&f, &c.data_a, &rel, &marked, "a hand-broken note in A");
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&rel),
+        "the failure names the note {rel}: {:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(&format!("line {marker_line}")),
+        "the failure names the marker's line {marker_line}: {:?}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read(c.data_a.join(&rel)).expect("read the marked note after the failure"),
+        marked,
+        "the refused sync leaves the note alone"
+    );
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "a refused open records nothing"
+    );
+
+    // Fixing the note lets the next sync through.
+    std::fs::write(c.data_a.join(&rel), &clean).expect("write the fixed note");
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "a hand-broken note fixed");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &id)["title"],
+            "Hand-broken note",
+            "{name}: the fixed note"
+        );
+    }
+}
+
+#[test]
+fn a_resolved_unmerged_note_is_staged_by_the_next_sync() {
+    let f = Fixture::new("scn-unmerged-resolve").expect("fixture");
+    let c = two_clones(&f, "unmerged-resolve");
+    let id = create_issue(&f, &c.a, "Merged by hand", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    let rel = format!("Issue/{id}.md");
+
+    // A's own note carries a conflict-marker block in its body (relate still
+    // opens it; the merge driver refuses it); B edits the same note cleanly and
+    // publishes it, so git leaves the path unmerged.
+    let clean_a = std::fs::read(c.data_a.join(&rel)).expect("read A's note");
+    let marked = body_marked(&clean_a);
+    commit_note(&f, &c.data_a, &rel, &marked, "a marked note in A");
+    run_as(
+        &f,
+        &c.b,
+        &["update", &id, "--notes", "notes from B"],
+        ACTOR_B,
+    )
+    .ok();
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains(&rel),
+        "the failure names the note {rel}: {:?}",
+        run.stderr
+    );
+    let unmerged = f
+        .git(&c.data_a, &["ls-files", "--unmerged"])
+        .expect("unmerged paths");
+    assert!(unmerged.contains(&rel), "{rel} is unmerged: {unmerged:?}");
+
+    // The person resolves the note in the work tree and does not run git: the
+    // next sync stages the parsing note and completes the merge.
+    let resolved = std::fs::read(c.data_b.join(&rel)).expect("read B's note");
+    std::fs::write(c.data_a.join(&rel), &resolved).expect("write the resolved note");
+    sync_ok(&f, &c.a, ACTOR_A);
+    let parents = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "the resumed sync completes the merge commit: {parents}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "the unmerged-path resolution");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &id)["notes"],
+            "notes from B",
+            "{name}: the resolved note"
+        );
+    }
+}
+
+#[test]
+fn crlf_note_is_normalised() {
+    let f = Fixture::new("scn-crlf").expect("fixture");
+    let c = two_clones(&f, "crlf");
+    let id = "rbd-win1";
+    let rel = format!("Issue/{id}.md");
+    // A body with more than one line: relate leaves `\r\n` inside a note body
+    // (design section 1), so the sync has to normalise the note itself.
+    let mut props = BTreeMap::new();
+    props.insert(
+        "created_at".to_string(),
+        Prop::Text("2026-12-23T09:00:00.000Z".to_string()),
+    );
+    props.insert(
+        "created_by".to_string(),
+        Prop::Text("windows-client".to_string()),
+    );
+    props.insert(
+        "description".to_string(),
+        Prop::Text("First body line.\nSecond body line.".to_string()),
+    );
+    props.insert("priority".to_string(), Prop::Int(2));
+    props.insert("status".to_string(), Prop::Text("open".to_string()));
+    props.insert(
+        "title".to_string(),
+        Prop::Text("From a Windows client".to_string()),
+    );
+    props.insert("type".to_string(), Prop::Text("task".to_string()));
+    props.insert(
+        "updated_at".to_string(),
+        Prop::Text("2026-12-23T10:00:00.000Z".to_string()),
+    );
+    let canonical = render_note(&Note {
+        label: "Issue".to_string(),
+        name: id.to_string(),
+        props,
+        edges: BTreeMap::new(),
+    })
+    .expect("render the canonical note");
+    let mut crlf = Vec::new();
+    for &byte in &canonical {
+        if byte == b'\n' {
+            crlf.push(b'\r');
+        }
+        crlf.push(byte);
+    }
+    assert!(
+        crlf.windows(2).any(|pair| pair == b"\r\n"),
+        "the note carries CRLF line endings"
+    );
+
+    let plain = plain_client(&f, &c.bare, "plain-crlf");
+    plain_push_file(&f, &plain, &rel, &crlf, "a CRLF note from a Windows client");
+
+    // A's own issue makes this a three-way merge.
+    let _local = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(
+        summary["merged"], 0,
+        "a CRLF note is no conflict: {summary:?}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 15");
+    for (name, data) in [("A", &c.data_a), ("B", &c.data_b)] {
+        let tree = read_tree(data);
+        let note = tree
+            .get(&rel)
+            .unwrap_or_else(|| panic!("{name}: the note is in the tree"));
+        assert!(
+            !note.windows(2).any(|pair| pair == b"\r\n"),
+            "{name}: the note holds no CRLF line ending"
+        );
+        assert_eq!(
+            note, &canonical,
+            "{name}: the note is relate's canonical form"
+        );
+    }
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, id)["title"],
+            "From a Windows client",
+            "{name}: the normalised note reads back"
+        );
+    }
+}
+
+#[test]
+fn ontology_header_conflict() {
+    // Part one: the older binary meets a newer header and refuses.
+    let f = Fixture::new("scn-ontology-refuse").expect("fixture");
+    let c = two_clones(&f, "ontology-refuse");
+    let newer = format!(
+        "# rbd-ontology: {}\nschema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\n",
+        ONTOLOGY_VERSION + 98
+    );
+    let plain = plain_client(&f, &c.bare, "plain-ontology");
+    plain_push_file(
+        &f,
+        &plain,
+        ONTOLOGY_FILE,
+        newer.as_bytes(),
+        "set a newer ontology header",
+    );
+
+    // A edits ontology.yaml too, so both sides changed the file.
+    let local = c.data_a.join(ONTOLOGY_FILE);
+    let mut ours = std::fs::read_to_string(&local).expect("read A's ontology.yaml");
+    ours.push_str("# a local note beside the ontology\n");
+    std::fs::write(&local, &ours).expect("write A's ontology.yaml");
+    f.git(&c.data_a, &["add", ONTOLOGY_FILE])
+        .expect("stage A's ontology.yaml");
+    f.git(
+        &c.data_a,
+        &["commit", "-q", "-m", "a local ontology note in A"],
+    )
+    .expect("commit A's ontology note");
+    let head_before = head_of(&f, &c.data_a);
+    let bare_before = f
+        .git(&c.bare, &["rev-parse", "refs/heads/rbd-data"])
+        .expect("the remote tip");
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr
+            .contains("ontology.yaml is version 99; upgrade rbd"),
+        "the older binary refuses the newer header: {:?}",
+        run.stderr
+    );
+    assert_eq!(
+        head_of(&f, &c.data_a),
+        head_before,
+        "the refused sync commits nothing"
+    );
+    assert_eq!(
+        f.git(&c.bare, &["rev-parse", "refs/heads/rbd-data"])
+            .expect("the remote tip"),
+        bare_before,
+        "the refused sync pushes nothing"
+    );
+    let git_dir = f
+        .git(&c.data_a, &["rev-parse", "--git-dir"])
+        .expect("the data git dir");
+    assert!(
+        c.data_a.join(&git_dir).join("MERGE_HEAD").is_file(),
+        "the merge is left in progress for the next sync"
+    );
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "an ontology refusal records nothing"
+    );
+
+    // Part two: the binary whose ontology is newer replaces an older file.
+    let g = Fixture::new("scn-ontology-replace").expect("fixture");
+    let replace = two_clones(&g, "ontology-replace");
+    let older =
+        "# rbd-ontology: 0\nschema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\n";
+    let plain_replace = plain_client(&g, &replace.bare, "plain-ontology-old");
+    plain_push_file(
+        &g,
+        &plain_replace,
+        ONTOLOGY_FILE,
+        older.as_bytes(),
+        "set an older ontology header",
+    );
+
+    let _local = create_issue(&g, &replace.a, "A's own issue", ACTOR_A);
+    let summary = sync_json_ok(&g, &replace.a, ACTOR_A);
+    assert_eq!(
+        summary["merged"], 0,
+        "an older ontology is no conflict: {summary:?}"
+    );
+    let replaced = std::fs::read_to_string(replace.data_a.join(ONTOLOGY_FILE))
+        .expect("read A's ontology.yaml");
+    assert_eq!(
+        replaced, DATA_ONTOLOGY,
+        "the newer binary writes its own ontology"
+    );
+    sync_ok(&g, &replace.b, ACTOR_B);
+    assert_converged(
+        &g,
+        &replace.a,
+        &replace.b,
+        &replace.data_a,
+        &replace.data_b,
+        "scenario 16 replacing an older ontology",
+    );
+    let remote_ontology = g
+        .git(
+            &replace.bare,
+            &["show", &format!("{DEFAULT_BRANCH}:{ONTOLOGY_FILE}")],
+        )
+        .expect("the ontology on the remote");
+    assert_eq!(
+        remote_ontology,
+        DATA_ONTOLOGY.trim_end(),
+        "the remote carries the binary's ontology"
+    );
+    assert!(
+        conflicts(&replace.store_a).is_empty(),
+        "settling ontology.yaml records nothing: {:?}",
+        conflicts(&replace.store_a)
+    );
+}
+
+/// How long a bounded wait for a gated push runs before it fails the test.
+const GATE_DEADLINE: Duration = Duration::from_secs(60);
+/// How often a bounded wait looks for the helper's ready sidecar.
+const GATE_POLL: Duration = Duration::from_millis(10);
+
+static NEXT_GATED: AtomicUsize = AtomicUsize::new(0);
+
+/// A running `rbd sync` whose pushes wait at `rbd-git-service-helper`'s gate
+/// (`remote.origin.receivepack`), so the test decides when a push reaches the
+/// remote (the same helper `sync_race.rs` uses).
+struct GatedSync {
+    child: Child,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    ready: PathBuf,
+    signal: PathBuf,
+}
+
+impl GatedSync {
+    fn spawn(f: &Fixture, cwd: &Path, actor: &str) -> GatedSync {
+        let index = NEXT_GATED.fetch_add(1, Ordering::SeqCst);
+        let out_dir = f.path(&format!("gated-{index}"));
+        std::fs::create_dir_all(&out_dir).expect("create the output directory");
+        let stdout = out_dir.join("stdout");
+        let stderr = out_dir.join("stderr");
+        let signal = out_dir.join("push.signal");
+        let mut name = signal.as_os_str().to_os_string();
+        name.push(".ready");
+        let ready = PathBuf::from(name);
+        let mut env = service_env("receivepack", &signal);
+        env.extend([
+            ("RBD_ACTOR".to_string(), actor.to_string()),
+            ("RBD_LOCK_WAIT_MS".to_string(), "30000".to_string()),
+        ]);
+        let args = vec!["sync".to_string()];
+        let child = f
+            .rbd_command(&args, cwd, &f.home, &env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                File::create(&stdout).expect("create the stdout file"),
+            ))
+            .stderr(Stdio::from(
+                File::create(&stderr).expect("create the stderr file"),
+            ))
+            .spawn()
+            .expect("spawn rbd sync");
+        GatedSync {
+            child,
+            stdout,
+            stderr,
+            ready,
+            signal,
+        }
+    }
+
+    /// Wait until a gated push other than `previous` is waiting at the gate.
+    fn wait_at_gate(&mut self, previous: Option<&str>, what: &str) -> String {
+        let deadline = Instant::now() + GATE_DEADLINE;
+        loop {
+            if let Some(token) = gate_token(&self.ready) {
+                if previous != Some(token.as_str()) {
+                    return token;
+                }
+            }
+            if Instant::now() >= deadline {
+                self.abandon(&format!(
+                    "timed out after {} s waiting for {what}",
+                    GATE_DEADLINE.as_secs()
+                ));
+            }
+            sleep(GATE_POLL);
+        }
+    }
+
+    /// Let the push waiting at the gate through.
+    fn release(&self) {
+        std::fs::write(&self.signal, b"").expect("release the gated push");
+    }
+
+    fn abandon(&mut self, message: &str) -> ! {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let stdout = std::fs::read_to_string(&self.stdout).unwrap_or_default();
+        let stderr = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+        panic!("{message}\nchild stdout: {stdout:?}\nchild stderr: {stderr:?}");
+    }
+
+    /// Wait for the child to exit, bounded.
+    fn finish(mut self) -> Run {
+        let deadline = Instant::now() + GATE_DEADLINE;
+        loop {
+            match self.child.try_wait().expect("poll the rbd child") {
+                Some(status) => {
+                    return Run {
+                        code: status.code().unwrap_or(-1),
+                        stdout: std::fs::read_to_string(&self.stdout).unwrap_or_default(),
+                        stderr: std::fs::read_to_string(&self.stderr).unwrap_or_default(),
+                    };
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        self.abandon(&format!(
+                            "the rbd child did not exit within {} s",
+                            GATE_DEADLINE.as_secs()
+                        ));
+                    }
+                    sleep(GATE_POLL);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for GatedSync {
+    fn drop(&mut self) {
+        // A gate still waiting when an assertion fails must not leave the
+        // child behind.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The token the gate helper wrote into its `.ready` sidecar, or `None` while
+/// no invocation is waiting at the gate.
+fn gate_token(ready: &Path) -> Option<String> {
+    let token = std::fs::read_to_string(ready).ok()?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+#[test]
+fn push_retry_one_race() {
+    let f = Fixture::new("scn-push-retry").expect("fixture");
+    let c = two_clones(&f, "push-retry");
+
+    // A's push waits at the gate while B publishes its own commit.
+    let a_issue = create_issue(&f, &c.a, "From A", ACTOR_A);
+    let mut sync = GatedSync::spawn(&f, &c.a, ACTOR_A);
+    let first_push = sync.wait_at_gate(None, "A's first blocked push");
+
+    sleep(STEP);
+    let b_issue = create_issue(&f, &c.b, "From B", ACTOR_B);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // Releasing the gate lets A's push be rejected; the one retry fetches,
+    // merges and pushes again, and that push waits at its own gate.
+    sync.release();
+    let retry_push = sync.wait_at_gate(Some(&first_push), "A's retry blocked push");
+    assert_ne!(
+        retry_push, first_push,
+        "the retry push is a new gated invocation"
+    );
+    sync.release();
+    let run = sync.finish();
+    run.ok();
+
+    assert_eq!(
+        f.git(
+            &c.bare,
+            &["rev-parse", &format!("refs/heads/{DEFAULT_BRANCH}")]
+        )
+        .expect("the remote tip"),
+        head_of(&f, &c.data_a),
+        "A pushed the merge the retry made"
+    );
+    let parents = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "the retry made a merge commit: {parents}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 18");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &a_issue)["title"],
+            "From A",
+            "{name}: A's issue"
+        );
+        assert_eq!(
+            show(&f, cwd, &b_issue)["title"],
+            "From B",
+            "{name}: B's issue"
+        );
+    }
+}
+
+#[test]
+fn remote_unreachable_exit_7() {
+    let f = Fixture::new("scn-remote-unreachable").expect("fixture");
+    let c = two_clones(&f, "remote-unreachable");
+    let title = "Committed before the remote vanished";
+    let id = create_issue(&f, &c.a, title, ACTOR_A);
+
+    // The remote goes away before A's sync: phase B cannot reach it.
+    let vanished = f.path("remotes/vanished.git");
+    std::fs::rename(&c.bare, &vanished).expect("move the bare remote away");
+
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(7);
+    assert!(
+        run.stderr.contains("cannot reach remote"),
+        "the failure is the transport error: {:?}",
+        run.stderr
+    );
+
+    // Phase A's commit is intact: the note is committed, the work tree is
+    // clean and the store still reads.
+    let rel = format!("Issue/{id}.md");
+    assert!(
+        read_tree(&c.data_a).contains_key(&rel),
+        "the local commit holds A's note"
+    );
+    assert_eq!(
+        f.git(&c.data_a, &["status", "--porcelain"])
+            .expect("git status"),
+        "",
+        "A's data work tree is clean after the failed sync"
+    );
+    let message = f
+        .git(&c.data_a, &["log", "-1", "--format=%s"])
+        .expect("A's last commit");
+    assert!(
+        message.starts_with(&format!("rbd: {ACTOR_A} ")),
+        "phase A committed the note: {message:?}"
+    );
+    assert_eq!(show(&f, &c.a, &id)["title"], title);
+
+    // Once the remote answers again the same local commit is pushed.
+    std::fs::rename(&vanished, &c.bare).expect("restore the bare remote");
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    c.assert_converged(&f, "scenario 19");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(show(&f, cwd, &id)["title"], title, "{name}");
+    }
+}
+
+#[test]
+fn resume_after_interruption() {
+    let f = Fixture::new("scn-resume").expect("fixture");
+    let c = two_clones(&f, "resume");
+    let a_issue = create_issue(&f, &c.a, "A's own issue", ACTOR_A);
+    let b_issue = create_issue(&f, &c.b, "B's own issue", ACTOR_B);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // The state of a sync killed after the merge started and before the merge
+    // commit: A's own note is committed and git's merge is in progress.
+    f.git(&c.data_a, &["add", "-A"])
+        .expect("stage A's own note");
+    f.git(&c.data_a, &["commit", "-q", "-m", "A's own note"])
+        .expect("commit A's own note");
+    let refspec = format!("+refs/heads/{DEFAULT_BRANCH}:refs/remotes/origin/{DEFAULT_BRANCH}");
+    f.git(&c.data_a, &["fetch", "-q", "origin", refspec.as_str()])
+        .expect("fetch the remote branch");
+    let remote_ref = format!("refs/remotes/origin/{DEFAULT_BRANCH}");
+    f.git(
+        &c.data_a,
+        &[
+            "merge",
+            "--no-commit",
+            "-X",
+            "rename-threshold=100%",
+            &remote_ref,
+        ],
+    )
+    .expect("start the merge");
+    let git_dir = f
+        .git(&c.data_a, &["rev-parse", "--git-dir"])
+        .expect("the data git dir");
+    assert!(
+        c.data_a.join(&git_dir).join("MERGE_HEAD").is_file(),
+        "the merge is in progress before the sync"
+    );
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(
+        summary["pushed"], true,
+        "the resumed sync pushes: {summary:?}"
+    );
+    let parents = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "the resumed sync completes the merge commit: {parents}"
+    );
+    let message = f
+        .git(&c.data_a, &["log", "-1", "--format=%s"])
+        .expect("the merge commit's message");
+    assert!(
+        message.starts_with(&format!("rbd: merge {ACTOR_A} ")),
+        "the merge commit: {message:?}"
+    );
+    assert_eq!(
+        f.git(
+            &c.bare,
+            &["rev-parse", &format!("refs/heads/{DEFAULT_BRANCH}")]
+        )
+        .expect("the remote tip"),
+        head_of(&f, &c.data_a),
+        "the resumed sync pushed the merge"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    c.assert_converged(&f, "scenario 20");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        assert_eq!(
+            show(&f, cwd, &a_issue)["title"],
+            "A's own issue",
+            "{name}: A's issue"
+        );
+        assert_eq!(
+            show(&f, cwd, &b_issue)["title"],
+            "B's own issue",
+            "{name}: B's issue"
+        );
+    }
+}
+
+#[test]
+fn one_sided_pull_rewrites_nothing() {
+    let f = Fixture::new("scn-one-sided").expect("fixture");
+    let c = two_clones(&f, "one-sided");
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        ids.push(create_issue(
+            &f,
+            &c.b,
+            &format!("B's issue {index}"),
+            ACTOR_B,
+        ));
+        sleep(STEP);
+    }
+    let pushed = sync_json_ok(&f, &c.b, ACTOR_B);
+    assert_eq!(pushed["merged"], 0, "B only pushes: {pushed:?}");
+    let remote_tip = f
+        .git(
+            &c.bare,
+            &["rev-parse", &format!("refs/heads/{DEFAULT_BRANCH}")],
+        )
+        .expect("the remote tip");
+
+    let summary = sync_json_ok(&f, &c.a, ACTOR_A);
+    assert_eq!(summary["added"], 3, "A pulls B's three notes: {summary:?}");
+    assert_eq!(summary["changed"], 0, "no note is rewritten: {summary:?}");
+    assert_eq!(summary["removed"], 0, "{summary:?}");
+    assert_eq!(summary["merged"], 0, "{summary:?}");
+    assert_eq!(summary["fixes"], 0, "validation fixes nothing: {summary:?}");
+    assert_eq!(
+        summary["pushed"], false,
+        "a one-sided pull pushes nothing: {summary:?}"
+    );
+
+    assert_eq!(
+        head_of(&f, &c.data_a),
+        remote_tip,
+        "the one-sided pull made no commit of its own"
+    );
+    assert_eq!(
+        f.git(&c.data_a, &["status", "--porcelain"])
+            .expect("git status"),
+        "",
+        "A's data work tree is clean"
+    );
+    c.assert_converged(&f, "scenario 21");
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(
+                show(&f, cwd, id)["title"],
+                format!("B's issue {index}"),
+                "{name}: B's issue {index}"
+            );
+        }
+    }
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "a one-sided pull records nothing: {:?}",
+        conflicts(&c.store_a)
+    );
+}
+
+#[test]
+fn unrelated_histories_exit_6() {
+    let f = Fixture::new("scn-unrelated-histories").expect("fixture");
+    let c = two_clones(&f, "unrelated-histories");
+
+    // A plain git client replaces the remote branch with a root of its own.
+    let plain = plain_client(&f, &c.bare, "plain-orphan");
+    f.git(&plain, &["checkout", "-q", "--orphan", "rbd-stranger"])
+        .expect("start an orphan branch");
+    f.git(&plain, &["rm", "-q", "-rf", "."])
+        .expect("clear the orphan branch");
+    std::fs::write(plain.join("stranger.txt"), b"a store from another root\n")
+        .expect("write the orphan's file");
+    f.git(&plain, &["add", "stranger.txt"])
+        .expect("stage the orphan's file");
+    f.git(
+        &plain,
+        &["commit", "-q", "-m", "a store with its own root commit"],
+    )
+    .expect("commit the orphan branch");
+    f.git(
+        &plain,
+        &[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("rbd-stranger:{DEFAULT_BRANCH}"),
+        ],
+    )
+    .expect("replace the remote branch");
+    let remote_tip = format!("refs/heads/{DEFAULT_BRANCH}");
+    let bare_before = f
+        .git(&c.bare, &["rev-parse", remote_tip.as_str()])
+        .expect("the remote tip");
+
+    let head_before = head_of(&f, &c.data_a);
+    let _local = create_issue(&f, &c.a, "An issue on the original root", ACTOR_A);
+    let run = sync_fail(&f, &c.a, ACTOR_A);
+    run.failed(6);
+    assert!(
+        run.stderr.contains("unrelated histories"),
+        "the failure explains the unrelated history: {:?}",
+        run.stderr
+    );
+    assert_ne!(
+        head_of(&f, &c.data_a),
+        head_before,
+        "phase A committed A's own issue before the refusal"
+    );
+    let parents = f
+        .git(&c.data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .expect("A's HEAD and its parents");
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "no merge commit was made: {parents}"
+    );
+    let git_dir = f
+        .git(&c.data_a, &["rev-parse", "--git-dir"])
+        .expect("the data git dir");
+    assert!(
+        !c.data_a.join(&git_dir).join("MERGE_HEAD").is_file(),
+        "git refused before starting a merge"
+    );
+    assert_eq!(
+        f.git(&c.bare, &["rev-parse", remote_tip.as_str()])
+            .expect("the remote tip"),
+        bare_before,
+        "rbd never force-merges or force-pushes an unrelated history"
+    );
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "an unrelated history records nothing"
     );
 }
