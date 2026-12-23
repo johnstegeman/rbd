@@ -14,6 +14,7 @@ use relate::{Value, ValueMap};
 
 use crate::conflicts::append_conflict;
 use crate::error::{Error, Result};
+use crate::ids::structural_shape_reason;
 use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
 use crate::merge::{id_collision_detail, merge_notes, Note, Prop, ID_COLLISION_KIND};
 use crate::store::{open_store, OpenMode};
@@ -485,6 +486,12 @@ fn note_identity(rel: &Path) -> Result<(String, String)> {
             "note {} is in the {label} directory; rbd's labels are {}",
             rel.display(),
             LABELS.join(", ")
+        )));
+    }
+    if let Some(reason) = structural_shape_reason(label, name) {
+        return Err(Error::Validation(format!(
+            "note {} has an id {name:?} that is not a valid {label} id: {reason}",
+            rel.display()
         )));
     }
     Ok((label.to_string(), name.to_string()))

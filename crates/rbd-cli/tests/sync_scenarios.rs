@@ -1038,12 +1038,12 @@ fn a_wisp_edge_is_removed() {
     seed_wisp_edge(
         &c.data_a,
         &id,
-        "rbd-w1",
+        "rbd-w-abcd",
         ACTOR_A,
         "2026-12-23T11:00:00.000Z",
     );
     assert!(
-        c.data_a.join("Wisp/rbd-w1.md").is_file(),
+        c.data_a.join("Wisp/rbd-w-abcd.md").is_file(),
         "the wisp note is written locally"
     );
 
@@ -1093,10 +1093,10 @@ fn a_wisp_edge_is_removed() {
     let record = &records[0];
     assert_eq!(record.kind, "wisp_edge_removed");
     assert_eq!(record.id, id);
-    assert_eq!(record.lost, serde_json::json!("BLOCKS->Wisp/rbd-w1"));
+    assert_eq!(record.lost, serde_json::json!("BLOCKS->Wisp/rbd-w-abcd"));
     assert_eq!(record.detail["type"], "BLOCKS");
     assert_eq!(record.detail["from"], id.as_str());
-    assert_eq!(record.detail["to"], "rbd-w1");
+    assert_eq!(record.detail["to"], "rbd-w-abcd");
     assert_eq!(record.actor, ACTOR_A);
     assert_eq!(record.sync, merge_sha);
     assert!(
@@ -1182,9 +1182,9 @@ fn a_dangling_link_is_removed() {
 fn case_only_pair_keeps_the_lowercase_note() {
     let f = Fixture::new("scn-case-only").expect("fixture");
     let c = two_clones(&f, "case-only");
-    let lower_id = "rbd-abc";
+    let lower_id = "rbd-abcd";
     let lower_rel = format!("Issue/{lower_id}.md");
-    let upper_rel = "Issue/RBD-ABC.md";
+    let upper_rel = "Issue/RBD-ABCD.md";
     let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
@@ -1193,7 +1193,7 @@ fn case_only_pair_keeps_the_lowercase_note() {
         "2026-12-23T10:00:00.000Z",
     );
     let upper = issue_note_with(
-        "RBD-ABC",
+        "RBD-ABCD",
         "2026-12-23T09:00:00.000Z",
         "plain-git",
         "Uppercase note",
@@ -1223,7 +1223,7 @@ fn case_only_pair_keeps_the_lowercase_note() {
     std::fs::write(&lower_path, &lower).expect("write the lowercase note");
     f.git(&plain, &["add", &lower_rel])
         .expect("stage the lowercase note");
-    let upper_file = f.path("RBD-ABC.md");
+    let upper_file = f.path("RBD-ABCD.md");
     std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
     let upper_file_arg = upper_file.to_str().expect("the upper note path is UTF-8");
     let upper_sha = f
@@ -2424,9 +2424,9 @@ fn a_case_only_pair_survives_a_refused_open_with_its_record() {
 
     // A plain git client in A's clone commits a case-only pair: the lowercase
     // note from the work tree, the other through the index only.
-    let lower_id = "rbd-abc";
+    let lower_id = "rbd-abcd";
     let lower_rel = format!("Issue/{lower_id}.md");
-    let upper_rel = "Issue/RBD-ABC.md";
+    let upper_rel = "Issue/RBD-ABCD.md";
     let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
@@ -2435,7 +2435,7 @@ fn a_case_only_pair_survives_a_refused_open_with_its_record() {
         "2026-12-23T10:00:00.000Z",
     );
     let upper = issue_note_with(
-        "RBD-ABC",
+        "RBD-ABCD",
         "2026-12-23T09:00:00.000Z",
         "plain-git",
         "Uppercase note",
@@ -2444,7 +2444,7 @@ fn a_case_only_pair_survives_a_refused_open_with_its_record() {
     std::fs::write(c.data_a.join(&lower_rel), &lower).expect("write the lowercase note");
     f.git(&c.data_a, &["add", &lower_rel])
         .expect("stage the lowercase note");
-    let upper_file = f.path("RBD-ABC.md");
+    let upper_file = f.path("RBD-ABCD.md");
     std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
     let upper_sha = f
         .git(
@@ -2626,9 +2626,9 @@ fn sync_never_commits_the_wisp_directory() {
 
     // A hand-written wisp note sits in the working tree's gitignored `Wisp/`
     // directory: there is no wisp command yet, so relate never wrote it.
-    let wisp_rel = "Wisp/rbd-w1.md";
+    let wisp_rel = "Wisp/rbd-w-abcd.md";
     let wisp = wisp_note(
-        "rbd-w1",
+        "rbd-w-abcd",
         "2026-12-23T09:00:00.000Z",
         ACTOR_A,
         "Local wisp",
@@ -2960,9 +2960,9 @@ fn a_case_only_pair_keeps_its_record_when_relate_refuses_the_open() {
 
     // A plain git client in A's clone commits a case-only pair: the lowercase
     // note from the work tree, the other through the index only.
-    let lower_id = "rbd-abc";
+    let lower_id = "rbd-abcd";
     let lower_rel = format!("Issue/{lower_id}.md");
-    let upper_rel = "Issue/RBD-ABC.md";
+    let upper_rel = "Issue/RBD-ABCD.md";
     let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
@@ -2971,7 +2971,7 @@ fn a_case_only_pair_keeps_its_record_when_relate_refuses_the_open() {
         "2026-12-23T10:00:00.000Z",
     );
     let upper = issue_note_with(
-        "RBD-ABC",
+        "RBD-ABCD",
         "2026-12-23T09:00:00.000Z",
         "plain-git",
         "Uppercase note",
@@ -2980,7 +2980,7 @@ fn a_case_only_pair_keeps_its_record_when_relate_refuses_the_open() {
     std::fs::write(c.data_a.join(&lower_rel), &lower).expect("write the lowercase note");
     f.git(&c.data_a, &["add", &lower_rel])
         .expect("stage the lowercase note");
-    let upper_file = f.path("RBD-ABC.md");
+    let upper_file = f.path("RBD-ABCD.md");
     std::fs::write(&upper_file, &upper).expect("write the upper note outside the work tree");
     let upper_sha = f
         .git(

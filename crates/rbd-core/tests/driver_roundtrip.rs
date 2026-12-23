@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rbd_core::{
-    create_issue, dep_add, open_store, read_note, render_note, with_store_write, NewIssue, Note,
-    OpenMode, Prop, DATA_ONTOLOGY, ONTOLOGY_FILE,
+    create_issue, dep_add, open_store, read_note, render_note, run_merge_driver, with_store_write,
+    NewIssue, Note, OpenMode, Prop, DATA_ONTOLOGY, ONTOLOGY_FILE,
 };
 use relate::Value;
 
@@ -397,6 +397,31 @@ fn a_note_in_an_unknown_label_directory_is_a_validation_error() {
 }
 
 #[test]
+fn bad_label_shape_fails_the_driver() {
+    let fixture = Fixture::new("bad-shape");
+    let base = fixture.write_variant("bad-shape-base", &fixture.canonical);
+    let ours = fixture.write_variant("bad-shape-ours", &fixture.canonical);
+    let theirs = fixture.write_variant("bad-shape-theirs", &fixture.canonical);
+    // `not-a-gate` is not `gate-` plus 8 base-36 characters, so the driver
+    // refuses the note before merging anything.
+    let rel = Path::new("Gate/not-a-gate.md");
+
+    let err = run_merge_driver(&base, &ours, &theirs, rel)
+        .expect_err("a Gate note must have the gate-<8> id shape");
+    assert_eq!(err.exit_code(), 6, "{err:?}");
+    assert!(
+        err.message().contains("Gate/not-a-gate.md"),
+        "the error names the note: {}",
+        err.message()
+    );
+    assert_eq!(
+        std::fs::read(&ours).expect("read ours back"),
+        fixture.canonical,
+        "the driver leaves %A byte-identical on a failure"
+    );
+}
+
+#[test]
 fn an_edge_to_an_issue_target_round_trips_byte_for_byte() {
     let written = Written::new(
         "target-issue",
@@ -462,7 +487,7 @@ fn an_edge_to_a_dotted_id_target_round_trips_byte_for_byte() {
 fn a_gate_note_with_a_property_less_edge_round_trips_byte_for_byte() {
     let written = Written::new(
         "gate-note",
-        ("Gate", "rbd-g1"),
+        ("Gate", "gate-12345678"),
         &[("GATES", "Issue", "rbd-i1", false)],
     );
     assert_round_trip(&written, "GATES", "Issue/rbd-i1");
@@ -472,7 +497,7 @@ fn a_gate_note_with_a_property_less_edge_round_trips_byte_for_byte() {
 fn a_comment_note_with_a_property_less_edge_round_trips_byte_for_byte() {
     let written = Written::new(
         "comment-note",
-        ("Comment", "rbd-c1"),
+        ("Comment", "cmt-12345678"),
         &[("ON", "Issue", "rbd-i1", false)],
     );
     assert_round_trip(&written, "ON", "Issue/rbd-i1");

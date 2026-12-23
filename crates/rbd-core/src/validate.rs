@@ -27,18 +27,19 @@
 //! - `claim_normalised`: `field` is `status`, `kept` the status now stored and
 //!   `lost` the one it replaced; `detail` carries the claim fields, untouched.
 //! - `bad_id`: `id` is the note path `<Label>/<file name>`, the note and its
-//!   node are left alone, and `detail` says why the name breaks the id rule.
+//!   node are left alone, and `detail` says why the name breaks its label's
+//!   id shape (`{label, reason}`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use relate::Connection;
+use relate::{Connection, Value};
 
 use crate::conflicts::ConflictRecord;
 use crate::deps::{find_cycles, find_two_parents, parent_edges, precedence_edge};
 use crate::driver::is_relationship_type;
 use crate::error::{Error, Result};
-use crate::ids::id_shape_reason;
+use crate::ids::label_shape_reason;
 use crate::issues::{opt_str, params, run, text};
 
 /// The vault's note directories, in the order the rules walk them.
@@ -68,10 +69,12 @@ const GENERATED_VIEWS: [&str; 2] = ["index.md", "log.md"];
 /// Fixes are applied in the graph and returned as records with `at`/`actor`
 /// set and `sync` empty; the caller commits, checkpoints and fills `sync`.
 /// `data` is the store's data directory (the vault): a node is a stub when
-/// `<data>/<Label>/<name>.md` is not a file.
+/// `<data>/<Label>/<name>.md` is not a file. `prefix` is the store's issue id
+/// prefix, which every `Issue` and `Wisp` id starts with.
 pub fn validate_store(
     conn: &mut Connection,
     data: &Path,
+    prefix: &str,
     actor: &str,
     at: &str,
 ) -> Result<Vec<ConflictRecord>> {
@@ -81,7 +84,7 @@ pub fn validate_store(
     fix_cycles(conn, &mut records)?;
     fix_two_parents(conn, &mut records)?;
     normalise_claims(conn, &mut records)?;
-    report_bad_ids(data, &mut records)?;
+    report_bad_ids(conn, data, prefix, &mut records)?;
     Ok(records.records)
 }
 
@@ -490,14 +493,30 @@ fn normalise_claims(conn: &mut Connection, records: &mut Records) -> Result<()> 
     Ok(())
 }
 
-/// Rule 6: a note whose name breaks the id rule is reported and left alone:
-/// its file is not touched and its node is not deleted. The name is the file's
-/// stem, read from the vault's note directories the way a person sees them on
-/// disk. The generated views (`index.md`, `log.md`) are not notes. A file name
-/// that is not valid UTF-8 is reported under its lossy name rather than
-/// skipped silently.
-fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
+/// Rule 6: a note whose name breaks its label's id shape is reported and left
+/// alone: its file is not touched and its node is not deleted. The shape is
+/// per label ([`label_shape_reason`]); an `Issue` or `Wisp` id's hash length
+/// is checked against the label's node count. The name is the file's stem,
+/// read from the vault's note directories the way a person sees them on disk.
+/// The generated views (`index.md`, `log.md`) are not notes. A file name that
+/// is not valid UTF-8 is reported under its lossy name rather than skipped
+/// silently.
+fn report_bad_ids(
+    conn: &mut Connection,
+    data: &Path,
+    prefix: &str,
+    records: &mut Records,
+) -> Result<()> {
+    let issue_count = node_count(conn, "Issue")?;
+    let wisp_count = node_count(conn, "Wisp")?;
     for label in NOTE_LABELS {
+        // `count` is the number of nodes of this label: the hash length an
+        // `Issue` or `Wisp` id must reach. Other labels' shapes do not use it.
+        let count = match label {
+            "Issue" => issue_count,
+            "Wisp" => wisp_count,
+            _ => 0,
+        };
         let directory = data.join(label);
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -527,7 +546,7 @@ fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
         files.sort();
         for file_name in files {
             let name = &file_name[..file_name.len() - ".md".len()];
-            let Some(reason) = id_shape_reason(name) else {
+            let Some(reason) = label_shape_reason(label, name, prefix, count) else {
                 continue;
             };
             records.push(NewRecord {
@@ -541,6 +560,26 @@ fn report_bad_ids(data: &Path, records: &mut Records) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The number of nodes of one label, read from the caller's transaction so it
+/// reflects the fixes the earlier rules applied.
+fn node_count(conn: &mut Connection, label: &str) -> Result<u64> {
+    let rows = run(
+        conn,
+        &format!("MATCH (n:{label}) RETURN count(n)"),
+        BTreeMap::new(),
+    )?;
+    let count = rows
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| match value {
+            Value::Int(n) => u64::try_from(*n).ok(),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Unexpected(format!("count(n) of {label} is not an integer")))?;
+    Ok(count)
 }
 
 /// Delete one stored edge, given its relationship label (a constant of this

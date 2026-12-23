@@ -24,6 +24,9 @@ const T2: &str = "2026-12-22T17:52:02.000Z";
 const CREATED: &str = "2026-12-22T17:00:00.000Z";
 const AT: &str = "2026-12-22T17:53:00.000Z";
 const ACTOR: &str = "tester";
+/// The store's issue id prefix (`config.yaml`); every Issue and Wisp id
+/// starts with it.
+const PREFIX: &str = "rbd";
 
 fn text(value: &str) -> Value {
     Value::String(value.into())
@@ -123,7 +126,7 @@ fn seed(data: &Path, mut f: impl FnMut(&mut Connection)) {
 /// Run validation in one write transaction, as `sync` does, and return the
 /// records it appended to the one it returns.
 fn validate(data: &Path) -> Vec<ConflictRecord> {
-    with_store_write(data, |conn| validate_store(conn, data, ACTOR, AT)).expect("validate")
+    with_store_write(data, |conn| validate_store(conn, data, PREFIX, ACTOR, AT)).expect("validate")
 }
 
 fn query_strings(data: &Path, cypher: &str, params: &[(&str, Value)]) -> Vec<Vec<String>> {
@@ -186,7 +189,7 @@ fn assert_record(
 fn a_node_without_a_note_file_is_deleted_with_its_edges() {
     let data = fresh("validate-stub");
     seed(&data, |conn| {
-        create_node(conn, "Issue", "rbd-a", &[]);
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
     });
 
     // `rbd-stub` is created by Cypher only, in the same transaction as the
@@ -194,8 +197,8 @@ fn a_node_without_a_note_file_is_deleted_with_its_edges() {
     // node a dangling link or a deleted note leaves behind.
     let (records, nodes, edges) = with_store_write(&data, |conn| {
         create_node(conn, "Issue", "rbd-stub", &[]);
-        create_edge(conn, "BLOCKS", "Issue", "rbd-a", "Issue", "rbd-stub", T1);
-        let records = validate_store(conn, &data, ACTOR, AT)?;
+        create_edge(conn, "BLOCKS", "Issue", "rbd-aaaa", "Issue", "rbd-stub", T1);
+        let records = validate_store(conn, &data, PREFIX, ACTOR, AT)?;
         let count = |conn: &mut Connection, cypher: &str| -> rbd_core::Result<i64> {
             let rows = conn
                 .query(cypher)
@@ -225,18 +228,18 @@ fn a_node_without_a_note_file_is_deleted_with_its_edges() {
         json!({ "label": "Issue", "note": "Issue/rbd-stub.md" }),
         "the record names the missing note"
     );
-    assert_eq!(nodes, 1, "only rbd-a is left");
+    assert_eq!(nodes, 1, "only rbd-aaaa is left");
     assert_eq!(edges, 0, "the stub's edge is gone with it");
     assert_eq!(
         query_strings(&data, "MATCH (n:Issue) RETURN n.name", &[]),
-        vec![vec!["rbd-a".to_string()]],
+        vec![vec!["rbd-aaaa".to_string()]],
         "the durable issue survives"
     );
     assert!(
         !data.join("Issue").join("rbd-stub.md").exists(),
         "validation must not leave a note for a deleted stub"
     );
-    let note = std::fs::read_to_string(data.join("Issue/rbd-a.md")).expect("rbd-a's note");
+    let note = std::fs::read_to_string(data.join("Issue/rbd-aaaa.md")).expect("rbd-aaaa's note");
     assert!(
         !note.contains("rbd-stub"),
         "the durable note holds no link to the deleted stub: {note}"
@@ -248,13 +251,29 @@ fn a_node_without_a_note_file_is_deleted_with_its_edges() {
 fn an_edge_from_a_durable_issue_to_a_wisp_is_removed() {
     let data = fresh("validate-wisp-edge");
     seed(&data, |conn| {
-        create_node(conn, "Issue", "rbd-a", &[]);
-        create_node(conn, "Wisp", "rbd-w", &[]);
-        create_edge(conn, "BLOCKS", "Issue", "rbd-a", "Wisp", "rbd-w", T1);
-        create_edge(conn, "WAITS_FOR", "Wisp", "rbd-w", "Issue", "rbd-a", T1);
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        create_node(conn, "Wisp", "rbd-w-abcd", &[]);
+        create_edge(
+            conn,
+            "BLOCKS",
+            "Issue",
+            "rbd-aaaa",
+            "Wisp",
+            "rbd-w-abcd",
+            T1,
+        );
+        create_edge(
+            conn,
+            "WAITS_FOR",
+            "Wisp",
+            "rbd-w-abcd",
+            "Issue",
+            "rbd-aaaa",
+            T1,
+        );
     });
     assert!(
-        data.join("Wisp/rbd-w.md").is_file(),
+        data.join("Wisp/rbd-w-abcd.md").is_file(),
         "a Wisp has its local note file, so it is not a stub"
     );
 
@@ -264,14 +283,14 @@ fn an_edge_from_a_durable_issue_to_a_wisp_is_removed() {
     assert_record(
         &records[0],
         "wisp_edge_removed",
-        "rbd-a",
+        "rbd-aaaa",
         None,
         json!(null),
-        json!("BLOCKS->Wisp/rbd-w"),
+        json!("BLOCKS->Wisp/rbd-w-abcd"),
     );
     assert_eq!(
         records[0].detail,
-        json!({ "from": "rbd-a", "type": "BLOCKS", "to": "rbd-w" })
+        json!({ "from": "rbd-aaaa", "type": "BLOCKS", "to": "rbd-w-abcd" })
     );
     assert!(
         edges(&data, "Issue", "Wisp").is_empty(),
@@ -279,12 +298,12 @@ fn an_edge_from_a_durable_issue_to_a_wisp_is_removed() {
     );
     assert_eq!(
         query_strings(&data, "MATCH (n:Wisp) RETURN n.name", &[]),
-        vec![vec!["rbd-w".to_string()]],
+        vec![vec!["rbd-w-abcd".to_string()]],
         "the wisp keeps its note: only the durable edge goes"
     );
     assert_eq!(
         edges(&data, "Wisp", "Issue"),
-        vec!["rbd-w -WAITS_FOR-> rbd-a".to_string()],
+        vec!["rbd-w-abcd -WAITS_FOR-> rbd-aaaa".to_string()],
         "only durable to Wisp edges are removed"
     );
     let _ = std::fs::remove_dir_all(&data);
@@ -294,10 +313,10 @@ fn an_edge_from_a_durable_issue_to_a_wisp_is_removed() {
 fn a_cycle_drops_the_latest_created_at_edge_section8() {
     let data = fresh("validate-cycle");
     seed(&data, |conn| {
-        create_node(conn, "Issue", "rbd-a", &[]);
-        create_node(conn, "Issue", "rbd-b", &[]);
-        create_edge(conn, "BLOCKS", "Issue", "rbd-a", "Issue", "rbd-b", T1);
-        create_edge(conn, "BLOCKS", "Issue", "rbd-b", "Issue", "rbd-a", T2);
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        create_node(conn, "Issue", "rbd-bbbb", &[]);
+        create_edge(conn, "BLOCKS", "Issue", "rbd-aaaa", "Issue", "rbd-bbbb", T1);
+        create_edge(conn, "BLOCKS", "Issue", "rbd-bbbb", "Issue", "rbd-aaaa", T2);
     });
 
     let records = validate(&data);
@@ -306,20 +325,20 @@ fn a_cycle_drops_the_latest_created_at_edge_section8() {
     assert_record(
         &records[0],
         "cycle_fixed",
-        "rbd-b",
+        "rbd-bbbb",
         None,
         json!(null),
-        json!("BLOCKS->Issue/rbd-a"),
+        json!("BLOCKS->Issue/rbd-aaaa"),
     );
     assert_eq!(
         records[0].detail["cycle"],
-        json!(["rbd-a", "rbd-b"]),
+        json!(["rbd-aaaa", "rbd-bbbb"]),
         "the record names the cycle it broke: {:?}",
         records[0].detail
     );
     assert_eq!(
         edges(&data, "Issue", "Issue"),
-        vec!["rbd-a -BLOCKS-> rbd-b".to_string()],
+        vec!["rbd-aaaa -BLOCKS-> rbd-bbbb".to_string()],
         "the later edge is the one dropped"
     );
     assert!(
@@ -333,12 +352,28 @@ fn a_cycle_drops_the_latest_created_at_edge_section8() {
 fn a_cycle_never_drops_the_dotted_parent_edge() {
     let data = fresh("validate-cycle-dotted");
     seed(&data, |conn| {
-        create_node(conn, "Issue", "rbd-a", &[]);
-        create_node(conn, "Issue", "rbd-a.1", &[]);
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        create_node(conn, "Issue", "rbd-aaaa.1", &[]);
         // The dotted parent edge is the newer one, so only its protection keeps
         // it: the block edge back to the parent is dropped instead.
-        create_edge(conn, "BLOCKS", "Issue", "rbd-a.1", "Issue", "rbd-a", T1);
-        create_edge(conn, "PARENT_OF", "Issue", "rbd-a", "Issue", "rbd-a.1", T2);
+        create_edge(
+            conn,
+            "BLOCKS",
+            "Issue",
+            "rbd-aaaa.1",
+            "Issue",
+            "rbd-aaaa",
+            T1,
+        );
+        create_edge(
+            conn,
+            "PARENT_OF",
+            "Issue",
+            "rbd-aaaa",
+            "Issue",
+            "rbd-aaaa.1",
+            T2,
+        );
     });
 
     let records = validate(&data);
@@ -347,14 +382,14 @@ fn a_cycle_never_drops_the_dotted_parent_edge() {
     assert_record(
         &records[0],
         "cycle_fixed",
-        "rbd-a.1",
+        "rbd-aaaa.1",
         None,
         json!(null),
-        json!("BLOCKS->Issue/rbd-a"),
+        json!("BLOCKS->Issue/rbd-aaaa"),
     );
     assert_eq!(
         edges(&data, "Issue", "Issue"),
-        vec!["rbd-a -PARENT_OF-> rbd-a.1".to_string()],
+        vec!["rbd-aaaa -PARENT_OF-> rbd-aaaa.1".to_string()],
         "the dotted parent edge survives its cycle"
     );
     let _ = std::fs::remove_dir_all(&data);
@@ -364,14 +399,22 @@ fn a_cycle_never_drops_the_dotted_parent_edge() {
 fn a_cycle_across_edge_types_drops_the_stored_edge_it_names() {
     let data = fresh("validate-cycle-mixed");
     seed(&data, |conn| {
-        create_node(conn, "Issue", "rbd-a", &[]);
-        create_node(conn, "Issue", "rbd-b", &[]);
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        create_node(conn, "Issue", "rbd-bbbb", &[]);
         // `WAITS_FOR` stores the waiter to the awaited issue, so `a` waiting
         // for `b` is the precedence edge `b` before `a`: the two edges close a
         // cycle, and the later (WAITS_FOR) edge is dropped in the direction it
         // is stored in.
-        create_edge(conn, "BLOCKS", "Issue", "rbd-a", "Issue", "rbd-b", T1);
-        create_edge(conn, "WAITS_FOR", "Issue", "rbd-a", "Issue", "rbd-b", T2);
+        create_edge(conn, "BLOCKS", "Issue", "rbd-aaaa", "Issue", "rbd-bbbb", T1);
+        create_edge(
+            conn,
+            "WAITS_FOR",
+            "Issue",
+            "rbd-aaaa",
+            "Issue",
+            "rbd-bbbb",
+            T2,
+        );
     });
 
     let records = validate(&data);
@@ -380,14 +423,14 @@ fn a_cycle_across_edge_types_drops_the_stored_edge_it_names() {
     assert_record(
         &records[0],
         "cycle_fixed",
-        "rbd-a",
+        "rbd-aaaa",
         None,
         json!(null),
-        json!("WAITS_FOR->Issue/rbd-b"),
+        json!("WAITS_FOR->Issue/rbd-bbbb"),
     );
     assert_eq!(
         edges(&data, "Issue", "Issue"),
-        vec!["rbd-a -BLOCKS-> rbd-b".to_string()],
+        vec!["rbd-aaaa -BLOCKS-> rbd-bbbb".to_string()],
         "the waits_for edge is gone, the block edge stays"
     );
     let _ = std::fs::remove_dir_all(&data);
@@ -428,54 +471,57 @@ fn two_parents_keeps_the_dotted_parent_then_the_earliest_edge() {
     //    though the other parent's edge is the later one.
     let (records, left) = two_parents_case(
         "validate-two-parents-dotted",
-        "rbd-a.1",
-        &[("rbd-a", T2), ("rbd-b", T1)],
+        "rbd-aaaa.1",
+        &[("rbd-aaaa", T2), ("rbd-bbbb", T1)],
     );
     assert_eq!(kinds(&records), vec!["two_parents_fixed"], "{records:?}");
     assert_record(
         &records[0],
         "two_parents_fixed",
-        "rbd-a.1",
+        "rbd-aaaa.1",
         None,
-        json!("rbd-a"),
-        json!("rbd-b"),
+        json!("rbd-aaaa"),
+        json!("rbd-bbbb"),
     );
-    assert_eq!(records[0].detail, json!({ "parents": ["rbd-a", "rbd-b"] }));
-    assert_eq!(left, vec!["rbd-a".to_string()]);
+    assert_eq!(
+        records[0].detail,
+        json!({ "parents": ["rbd-aaaa", "rbd-bbbb"] })
+    );
+    assert_eq!(left, vec!["rbd-aaaa".to_string()]);
 
     // 2. No dotted id: the edge with the earliest `created_at` is kept.
     let (records, left) = two_parents_case(
         "validate-two-parents-earliest",
-        "rbd-c",
-        &[("rbd-y", T2), ("rbd-x", T1)],
+        "rbd-cccc",
+        &[("rbd-yyyy", T2), ("rbd-xxxx", T1)],
     );
     assert_eq!(kinds(&records), vec!["two_parents_fixed"], "{records:?}");
     assert_record(
         &records[0],
         "two_parents_fixed",
-        "rbd-c",
+        "rbd-cccc",
         None,
-        json!("rbd-x"),
-        json!("rbd-y"),
+        json!("rbd-xxxx"),
+        json!("rbd-yyyy"),
     );
-    assert_eq!(left, vec!["rbd-x".to_string()]);
+    assert_eq!(left, vec!["rbd-xxxx".to_string()]);
 
     // 3. Equal `created_at`: the smaller parent id is kept.
     let (records, left) = two_parents_case(
         "validate-two-parents-tie",
-        "rbd-d",
-        &[("rbd-y", T1), ("rbd-x", T1)],
+        "rbd-dddd",
+        &[("rbd-yyyy", T1), ("rbd-xxxx", T1)],
     );
     assert_eq!(kinds(&records), vec!["two_parents_fixed"], "{records:?}");
     assert_record(
         &records[0],
         "two_parents_fixed",
-        "rbd-d",
+        "rbd-dddd",
         None,
-        json!("rbd-x"),
-        json!("rbd-y"),
+        json!("rbd-xxxx"),
+        json!("rbd-yyyy"),
     );
-    assert_eq!(left, vec!["rbd-x".to_string()]);
+    assert_eq!(left, vec!["rbd-xxxx".to_string()]);
 }
 
 #[test]
@@ -486,11 +532,16 @@ fn a_claim_with_open_status_becomes_in_progress_and_back() {
         create_node(
             conn,
             "Issue",
-            "rbd-a",
+            "rbd-aaaa",
             &[("claimed_by", text("alice")), ("claimed_at", text(T1))],
         );
         // `in_progress` with no claim.
-        create_node(conn, "Issue", "rbd-b", &[("status", text("in_progress"))]);
+        create_node(
+            conn,
+            "Issue",
+            "rbd-bbbb",
+            &[("status", text("in_progress"))],
+        );
     });
 
     let records = validate(&data);
@@ -505,7 +556,7 @@ fn a_claim_with_open_status_becomes_in_progress_and_back() {
     assert_record(
         by_id[0],
         "claim_normalised",
-        "rbd-a",
+        "rbd-aaaa",
         Some("status"),
         json!("in_progress"),
         json!("open"),
@@ -513,7 +564,7 @@ fn a_claim_with_open_status_becomes_in_progress_and_back() {
     assert_record(
         by_id[1],
         "claim_normalised",
-        "rbd-b",
+        "rbd-bbbb",
         Some("status"),
         json!("open"),
         json!("in_progress"),
@@ -526,13 +577,13 @@ fn a_claim_with_open_status_becomes_in_progress_and_back() {
         ),
         vec![
             vec![
-                "rbd-a".to_string(),
+                "rbd-aaaa".to_string(),
                 "in_progress".to_string(),
                 "alice".to_string(),
                 T1.to_string(),
             ],
             vec![
-                "rbd-b".to_string(),
+                "rbd-bbbb".to_string(),
                 "open".to_string(),
                 "<Null>".to_string(),
                 "<Null>".to_string(),

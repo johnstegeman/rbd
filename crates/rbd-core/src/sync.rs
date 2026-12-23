@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use crate::config::DEFAULT_BRANCH;
+use crate::config::{Config, DEFAULT_BRANCH};
 use crate::conflicts::{append_conflicts, read_conflicts_since, ConflictRecord, ConflictsMark};
 use crate::driver::read_note;
 use crate::error::{Error, Result};
@@ -587,9 +587,11 @@ fn phase_c(options: &SyncOptions, remote: &str, deadline: &LockDeadline) -> Resu
         &at,
     )?);
 
-    // Validation runs in one transaction before the explicit checkpoint.
+    // Validation runs in one transaction before the explicit checkpoint; the
+    // store's prefix is what an `Issue` or `Wisp` id must start with.
     let validation_at = now_rfc3339_millis();
-    let validation = match validate_and_checkpoint(data, actor, &validation_at, deadline) {
+    let prefix = Config::load(&options.store)?.prefix;
+    let validation = match validate_and_checkpoint(data, &prefix, actor, &validation_at, deadline) {
         Ok(validation) => validation,
         Err(err) => {
             // The settle already changed the index: its records are kept with
@@ -1149,6 +1151,7 @@ fn is_rejection(result: &GitResult) -> bool {
 /// The validation records come back with `at`/`actor` set and `sync` empty.
 fn validate_and_checkpoint(
     data: &Path,
+    prefix: &str,
     actor: &str,
     at: &str,
     deadline: &LockDeadline,
@@ -1157,7 +1160,7 @@ fn validate_and_checkpoint(
     let records = {
         let mut conn = store.connect()?;
         conn.begin().map_err(map_relate_error)?;
-        match validate_store(&mut conn, data, actor, at) {
+        match validate_store(&mut conn, data, prefix, actor, at) {
             Ok(records) => {
                 if let Err(err) = conn.commit() {
                     let _ = conn.rollback();

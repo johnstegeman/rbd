@@ -55,6 +55,158 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
     None
 }
 
+/// The longest Memory key (`docs/design/remaining-commands.md` section 1).
+const MAX_MEMORY_KEY_LEN: usize = 60;
+
+/// The structural shape an id must have for its label, independent of the
+/// store's prefix and its adaptive hash length: `None` when `name` has the
+/// right form.
+///
+/// - `Issue`: any well-formed id ([`id_shape_reason`]).
+/// - `Wisp`: `<prefix>-w-<hash>`, exactly two dashes so a wisp id can never
+///   read as an issue id, the middle part `w` and a hash of at least
+///   [`MIN_HASH_LEN`] base-36 characters.
+/// - `Gate`: `gate-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
+/// - `Comment`: `cmt-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
+/// - `Memory`: a slug key, `^[a-z0-9]+(-[a-z0-9]+)*$`, of at most 60
+///   characters.
+/// - any other label: `Some("unknown label")`.
+pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+    match label {
+        "Issue" => id_shape_reason(name),
+        "Wisp" => wisp_shape_reason(name),
+        "Gate" => short_id_shape_reason(name, "gate", "a Gate id is gate-<8>"),
+        "Comment" => short_id_shape_reason(name, "cmt", "a Comment id is cmt-<8>"),
+        "Memory" => memory_key_shape_reason(name),
+        _ => Some("unknown label"),
+    }
+}
+
+/// Why `name` is not a valid id for `label` in a store whose prefix is
+/// `prefix` and which holds `count` nodes of that label, or `None` when the
+/// id is valid: [`structural_shape_reason`] first, then for `Issue` and
+/// `Wisp` the part before the hash is the store's prefix and the hash is at
+/// least [`hash_length`] characters (ADR 0005).
+pub fn label_shape_reason(
+    label: &str,
+    name: &str,
+    prefix: &str,
+    count: u64,
+) -> Option<&'static str> {
+    if let Some(reason) = structural_shape_reason(label, name) {
+        return Some(reason);
+    }
+    match label {
+        "Issue" => {
+            if id_prefix(name) != prefix {
+                return Some("the prefix is not the store's prefix");
+            }
+            if hash_part(name).chars().count() < hash_length(count) {
+                return Some("the hash is shorter than the store's hash length");
+            }
+            None
+        }
+        "Wisp" => {
+            // `structural_shape_reason` already refused a name without exactly
+            // two dashes, so the first one splits the prefix from `w-<hash>`.
+            let Some((wisp_prefix, rest)) = name.split_once('-') else {
+                return Some("the prefix is not the store's prefix");
+            };
+            if wisp_prefix != prefix {
+                return Some("the prefix is not the store's prefix");
+            }
+            let hash = rest.strip_prefix("w-").unwrap_or(rest);
+            if hash.chars().count() < hash_length(count) {
+                return Some("the hash is shorter than the store's hash length");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The prefix part of `<prefix>-...`: everything before the first `-`, or the
+/// whole name when there is none.
+fn id_prefix(name: &str) -> &str {
+    match name.split_once('-') {
+        Some((prefix, _)) => prefix,
+        None => name,
+    }
+}
+
+/// True for a lowercase base-36 character: an ASCII digit or lowercase letter.
+fn is_base36(ch: char) -> bool {
+    ch.is_ascii_lowercase() || ch.is_ascii_digit()
+}
+
+/// Why `name` is not `<prefix>-w-<hash>`: exactly two dashes, a non-empty
+/// dash-free prefix, the middle part `w` and a hash of at least
+/// [`MIN_HASH_LEN`] base-36 characters.
+fn wisp_shape_reason(name: &str) -> Option<&'static str> {
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() != 3 || parts[0].is_empty() {
+        return Some("a Wisp id is <prefix>-w-<hash> with exactly two dashes");
+    }
+    if parts[1] != "w" {
+        return Some("the middle part of a Wisp id is `w`");
+    }
+    let hash = parts[2];
+    if hash.chars().count() < MIN_HASH_LEN {
+        return Some("the hash is too short");
+    }
+    if !hash.chars().all(is_base36) {
+        return Some("the hash is not lowercase base 36");
+    }
+    None
+}
+
+/// Why `name` is not `<kind>-` plus [`SHORT_ID_LEN`] base-36 characters;
+/// `shape` is the reason returned when the name is not of that form at all.
+fn short_id_shape_reason(name: &str, kind: &str, shape: &'static str) -> Option<&'static str> {
+    let Some(hash) = name
+        .strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return Some(shape);
+    };
+    if hash.chars().count() != SHORT_ID_LEN {
+        return Some(shape);
+    }
+    if !hash.chars().all(is_base36) {
+        return Some("the hash is not lowercase base 36");
+    }
+    None
+}
+
+/// Why `name` is not a Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at most
+/// [`MAX_MEMORY_KEY_LEN`] characters.
+fn memory_key_shape_reason(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("a Memory key is empty");
+    }
+    if name.chars().count() > MAX_MEMORY_KEY_LEN {
+        return Some("a Memory key is longer than 60 characters");
+    }
+    // Every segment must be non-empty: a key starts with one and only a digit
+    // or letter may follow a `-`.
+    let mut after_dash = true;
+    for ch in name.chars() {
+        if ch == '-' {
+            if after_dash {
+                return Some("a Memory key has no empty `-` segments");
+            }
+            after_dash = true;
+        } else if is_base36(ch) {
+            after_dash = false;
+        } else {
+            return Some("a Memory key uses only lowercase letters, digits and `-`");
+        }
+    }
+    if after_dash {
+        return Some("a Memory key does not end with `-`");
+    }
+    None
+}
 /// The hash part of an id: everything after the first `-` (the prefix has no
 /// `-`), or the whole string when there is no `-`. A child id's hash part
 /// carries its `.n` suffix.
@@ -592,5 +744,60 @@ mod tests {
         let second =
             generate_wisp_id("rbd", "t", "now", &[1u8; 16], 0, &|id| Ok(id == first)).unwrap();
         assert_eq!(second.len(), first.len() + 1);
+    }
+
+    #[test]
+    fn structural_shapes_are_per_label() {
+        for (label, good) in [
+            ("Issue", "rbd-abcd"),
+            ("Issue", "rbd-abcd.1"),
+            ("Wisp", "rbd-w-abcd"),
+            ("Gate", "gate-abcdef12"),
+            ("Comment", "cmt-01234567"),
+            ("Memory", "release-plan"),
+            ("Memory", "a"),
+        ] {
+            assert_eq!(structural_shape_reason(label, good), None, "{label}/{good}");
+        }
+        let long_key = "a".repeat(61);
+        for (label, bad) in [
+            ("Issue", "Bad_ID"),
+            ("Wisp", "rbd-w1"),
+            ("Wisp", "rbd-w-abc"),
+            ("Wisp", "rbd-x-abcd"),
+            ("Wisp", "rbd-w-abcd-ef"),
+            ("Wisp", "-w-abcd"),
+            ("Gate", "gate-toolongname"),
+            ("Gate", "rbd-g1"),
+            ("Comment", "cmt-1234567"),
+            ("Comment", "gate-12345678"),
+            ("Memory", "Bad Key"),
+            ("Memory", "two--dashes"),
+            ("Memory", "-leading"),
+            ("Memory", "trailing-"),
+            ("Memory", long_key.as_str()),
+        ] {
+            assert!(
+                structural_shape_reason(label, bad).is_some(),
+                "{label}/{bad} must be refused"
+            );
+        }
+        assert_eq!(structural_shape_reason("Bogus", "x"), Some("unknown label"));
+    }
+
+    #[test]
+    fn label_shape_checks_the_prefix_and_the_adaptive_hash_length() {
+        assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd", 0), None);
+        assert!(label_shape_reason("Issue", "abc-x", "rbd", 0).is_some());
+        assert!(label_shape_reason("Issue", "rbd-abc", "rbd", 0).is_some());
+        assert_eq!(label_shape_reason("Issue", "rbd-abcde", "rbd", 1_679), None);
+        assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd", 0), None);
+        assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd", 0).is_some());
+        assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd", 0).is_some());
+        assert_eq!(
+            label_shape_reason("Gate", "gate-12345678", "rbd", 9_999),
+            None
+        );
+        assert!(label_shape_reason("Gate", "gate-1234567", "rbd", 0).is_some());
     }
 }
