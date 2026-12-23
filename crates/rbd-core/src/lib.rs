@@ -3,6 +3,7 @@
 //! are thin front ends.
 pub mod claims;
 pub mod config;
+pub mod conflicts;
 pub mod deps;
 pub mod driver;
 pub mod envelope;
@@ -21,6 +22,9 @@ pub mod url;
 pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
+};
+pub use conflicts::{
+    append_conflict, conflicts_path, read_conflicts, ConflictRecord, CONFLICTS_FILE,
 };
 pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
@@ -49,7 +53,7 @@ pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
     DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
 };
-pub use merge::{Note, Prop};
+pub use merge::{canonical_text, merge_notes, Note, Prop};
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
