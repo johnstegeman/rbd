@@ -30,7 +30,7 @@ pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
     find_two_parents, parent_edges, precedence_edge, precedence_edges, DepEdge, DEP_TYPES,
 };
-pub use driver::{read_note, render_note};
+pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use git::git_user_name;

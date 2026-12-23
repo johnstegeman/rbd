@@ -12,10 +12,12 @@ use std::sync::Arc;
 
 use relate::{Value, ValueMap};
 
+use crate::conflicts::append_conflict;
 use crate::error::{Error, Result};
 use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
-use crate::merge::{Note, Prop};
+use crate::merge::{merge_notes, Note, Prop};
 use crate::store::{open_store, OpenMode};
+use crate::time::now_rfc3339_millis;
 
 /// The label directories rbd writes. A note anywhere else is not an rbd note,
 /// so the driver refuses it instead of merging a note the store would not
@@ -303,6 +305,104 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Run the git merge driver for one note (design sections 2.6 and 5).
+///
+/// `base` is git's `%O` — empty for a path added on both sides — `ours` is
+/// `%A`, the worktree file the merged note is written to, `theirs` is `%B` and
+/// `path` is `%P`, the note's path in the vault. The three snapshots are read
+/// through relate, merged by [`crate::merge::merge_notes`], and the result
+/// rendered back into relate's canonical form; only then is `%A` written, in
+/// one write and never with conflict markers. Each conflict record the merge
+/// produced is appended to `<store>/conflicts.jsonl`, where the store is the
+/// parent of the working directory: git runs the driver from the worktree
+/// root (design section 5). The driver takes no lock — sync already holds it
+/// and a one-line append is atomic enough.
+///
+/// Any failure — a snapshot relate will not read (a parse failure, conflict
+/// markers, an unknown label directory), a render failure, a write or an
+/// append — is `Error::Validation` naming `path`, so the driver exits 6 and
+/// git leaves the path unmerged for a person (design 2.6 step 4). `%A` is not
+/// written until the merged note has rendered, so on failure it is
+/// byte-identical to what git handed over.
+pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<()> {
+    // git passes an empty `%O` for a path added on both sides (design 2.4).
+    let base_note = if base.as_os_str().is_empty() {
+        None
+    } else {
+        Some(read_snapshot(base, path)?)
+    };
+    let ours_note = read_snapshot(ours, path)?;
+    let theirs_note = read_snapshot(theirs, path)?;
+
+    let (merged, records) = merge_notes(base_note.as_ref(), &ours_note, &theirs_note);
+    let bytes = render_note(&merged).map_err(|err| driver_failure(path, &err))?;
+
+    // The store directory is the parent of the working directory, resolved
+    // before `%A` is written so that a failure here leaves it untouched.
+    let store = store_directory(path)?;
+
+    // One write, and only now that the merged note has rendered: git gets
+    // relate's canonical bytes or its file back exactly as it was handed over.
+    std::fs::write(ours, &bytes).map_err(|err| {
+        driver_failure(
+            path,
+            &Error::Unexpected(format!("cannot write {}: {err}", ours.display())),
+        )
+    })?;
+
+    let at = now_rfc3339_millis();
+    let actor = std::env::var("RBD_ACTOR").unwrap_or_default();
+    for record in &records {
+        let mut filled = record.clone();
+        filled.at = at.clone();
+        filled.actor = actor.clone();
+        filled.sync = String::new();
+        append_conflict(&store, &filled).map_err(|err| driver_failure(path, &err))?;
+    }
+    Ok(())
+}
+
+/// Read one driver snapshot (`%O`, `%A` or `%B`) through relate, mapping every
+/// failure to `Error::Validation` naming the note: [`read_note`] reports the
+/// temp vault's I/O as `Error::Unexpected`, and the driver exits 6 on any
+/// failure (design 2.6 step 4).
+fn read_snapshot(file: &Path, path: &Path) -> Result<Note> {
+    read_note(file, path).map_err(|err| driver_failure(path, &err))
+}
+
+/// The store directory the driver appends `conflicts.jsonl` to: the parent of
+/// the working directory, which git sets to the worktree root (design
+/// section 5).
+fn store_directory(path: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(|err| {
+        driver_failure(
+            path,
+            &Error::Unexpected(format!("cannot read the current directory: {err}")),
+        )
+    })?;
+    cwd.parent().map(Path::to_path_buf).ok_or_else(|| {
+        driver_failure(
+            path,
+            &Error::Unexpected(format!(
+                "the working directory {} has no parent store directory",
+                cwd.display()
+            )),
+        )
+    })
+}
+
+/// A driver failure: `Error::Validation` naming the note (`path`, git's `%P`),
+/// so the driver exits 6 and git leaves the path unmerged (design 2.6 step 4).
+/// Whatever the failing call reported is kept as the detail; no driver failure
+/// exits with any other code.
+fn driver_failure(path: &Path, err: &Error) -> Error {
+    Error::Validation(format!(
+        "cannot merge note {}: {}",
+        path.display(),
+        err.message()
+    ))
+}
+
 /// The note's label and id from its vault-relative path: `Issue/rbd-oi4.md`
 /// is label `Issue`, name `rbd-oi4`.
 fn note_identity(rel: &Path) -> Result<(String, String)> {
@@ -476,8 +576,35 @@ fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_conflict_markers, is_relationship_type, note_identity, target_ref_parts};
+    use super::{
+        driver_failure, has_conflict_markers, is_relationship_type, note_identity, target_ref_parts,
+    };
+    use crate::error::Error;
     use std::path::Path;
+
+    #[test]
+    fn a_driver_failure_is_always_exit_6_and_names_the_note() {
+        let note = Path::new("Issue/rbd-oi4.md");
+        for failure in [
+            // The temp vault's I/O arrives as `Unexpected`; the driver still
+            // exits 6 on it (design 2.6 step 4).
+            Error::Unexpected("cannot create the driver's temp vault".to_string()),
+            Error::Validation("note has git conflict markers".to_string()),
+        ] {
+            let err = driver_failure(note, &failure);
+            assert_eq!(err.exit_code(), 6, "{failure:?}: {err:?}");
+            assert!(
+                err.message().contains("Issue/rbd-oi4.md"),
+                "{}",
+                err.message()
+            );
+            assert!(
+                err.message().contains(failure.message()),
+                "{}",
+                err.message()
+            );
+        }
+    }
 
     /// The note an error message names when a target ref is refused.
     const SHOWN: &str = "Issue/rbd-subj.md";

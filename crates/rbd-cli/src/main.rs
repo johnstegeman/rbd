@@ -1,16 +1,17 @@
 //! rbd: the command-line front end. Argument parsing and output formatting
 //! only; every operation lives in `rbd-core`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
     blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove,
     git_user_name, init_store, list_issues, now_rfc3339_millis, ready_issues, release_issue,
-    reopen_issue, resolve_actor, resolve_store, show_issue, update_issue, with_store_read,
-    with_store_write, Digest, EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome,
-    IssueUpdate, ListFilter, NewIssue, ResolveRequest, WhereOutput,
+    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, update_issue,
+    with_store_read, with_store_write, Digest, EdgeRef, Edges, Envelope, Error, FullIssue,
+    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -187,6 +188,20 @@ enum Command {
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
+    /// Run the git merge driver (git calls: rbd merge-driver %O %A %B %P).
+    MergeDriver {
+        /// git's %O: the base note (empty for an add/add).
+        // git passes an empty `%O` for a path added on both sides, and clap's
+        // built-in `PathBuf` parser refuses an empty value.
+        #[arg(value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from))]
+        base: PathBuf,
+        /// git's %A: our note, where the merged note is written.
+        ours: PathBuf,
+        /// git's %B: their note.
+        theirs: PathBuf,
+        /// git's %P: the note's path in the vault.
+        path: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -316,6 +331,12 @@ fn run() -> Result<(), Error> {
         },
         Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
         Some(Command::Blocked) => cmd_blocked(&cli),
+        Some(Command::MergeDriver {
+            base,
+            ours,
+            theirs,
+            path,
+        }) => cmd_merge_driver(base, ours, theirs, path),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -579,6 +600,13 @@ fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `rbd merge-driver`: git calls it as `rbd merge-driver %O %A %B %P`. It
+/// prints nothing on success; any failure exits 6 naming the note and leaves
+/// `%A` untouched (design 2.6), so git leaves the path unmerged.
+fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Result<(), Error> {
+    run_merge_driver(base, ours, theirs, path)
 }
 
 /// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
