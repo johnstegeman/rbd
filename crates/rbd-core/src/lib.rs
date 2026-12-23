@@ -34,7 +34,7 @@ pub use ids::{
 pub use init::{
     init_store, init_store_with, merge_driver_command, InitOptions, InitOutcome, PrefixSource,
     COMMIT_MESSAGE, DATA_GITATTRIBUTES, DATA_GITIGNORE, DATA_ONTOLOGY, ONTOLOGY_FILE,
-    STORE_GITIGNORE,
+    ONTOLOGY_VERSION, STORE_GITIGNORE,
 };
 pub use issues::{
     close_issue, create_issue, list_issues, reopen_issue, resolve_actor, resolve_issue_id,

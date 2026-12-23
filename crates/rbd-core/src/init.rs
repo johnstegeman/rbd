@@ -46,10 +46,16 @@ pub const DATA_GITATTRIBUTES: &str = "*.md merge=rbd -text eol=lf\n";
 /// wikilink; this declaration travels with the notes in the vault.
 pub const ONTOLOGY_FILE: &str = "ontology.yaml";
 
+/// The vault ontology's version header (ADR 0011): the first line of
+/// [`DATA_ONTOLOGY`] is `# rbd-ontology: <ONTOLOGY_VERSION>`. A change that
+/// rewrites existing notes bumps it and ships a migration in `sync`/`doctor`.
+pub const ONTOLOGY_VERSION: u32 = 1;
+
 /// The committed ontology: the labels rbd writes and every endpoint
 /// combination of its relationship types that can carry properties, so a new
 /// property-carrying edge never breaks the load.
-pub const DATA_ONTOLOGY: &str = r#"schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json
+pub const DATA_ONTOLOGY: &str = r#"# rbd-ontology: 1
+schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json
 id: rbd-vault
 version: "1"
 nodes:
@@ -1176,7 +1182,7 @@ mod tests {
         adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, init_placement,
         is_local_path_url, is_scp_like, lock_path_for_stage, normalize_remote_url,
         remote_change_message, remote_unavailable, rerun_outcome, resolve_remote_url, run_git,
-        InitOptions, PrefixSource,
+        InitOptions, PrefixSource, DATA_ONTOLOGY, ONTOLOGY_VERSION,
     };
     use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
     use crate::error::Error;
@@ -1200,6 +1206,14 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn ontology_header_matches_the_version_constant() {
+        assert_eq!(
+            DATA_ONTOLOGY.lines().next(),
+            Some(format!("# rbd-ontology: {ONTOLOGY_VERSION}").as_str()),
+            "the ontology's first line must carry the version constant"
+        );
+    }
     #[test]
     fn cleanup_removes_only_store_staging_siblings() {
         let parent = temp_parent("cleanup-scope");

@@ -29,7 +29,7 @@ use rbd_core::{canonicalize, Config};
 /// config. Two independent inits, and an init under a hostile user config,
 /// must produce this exact hash. Changing it is a deliberate change to the
 /// on-disk store format.
-const ROOT_COMMIT: &str = "34dcf29ea9c2f3b4ac881980230f06cf1391ff20";
+const ROOT_COMMIT: &str = "22d0ca597cd25b7535d1835ff419829f45e3a070";
 
 struct Run {
     code: i32,
@@ -810,6 +810,17 @@ fn i25_two_independent_inits_share_the_literal_root_commit() {
     );
 }
 
+#[test]
+fn ontology_file_carries_the_version_header_as_its_first_line() {
+    let f = Fixture::new("ontology-header").expect("fixture");
+    layout_a_at(&f, "one").expect("layout");
+    run_in(&f, "one/sub", &["init"]).ok();
+    let text = std::fs::read_to_string(f.path("one/.rbd/data/ontology.yaml")).unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("# rbd-ontology: {}", rbd_core::ONTOLOGY_VERSION).as_str())
+    );
+}
 #[test]
 fn i25_init_is_isolated_from_a_hostile_user_git_config() {
     let f = Fixture::new("i25-hostile").expect("fixture");

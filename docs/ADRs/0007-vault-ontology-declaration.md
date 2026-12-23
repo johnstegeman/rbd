@@ -25,7 +25,7 @@ The learned relationship vocabulary lives in the `.relate/` sidecar, which `data
 ## Evidence
 
 - Reproduction with the built `rbd` before this change: `rbd init --local --prefix rbd`; `rbd create Alpha`; `rbd create Beta`; `rbd dep add <A> blocks <B>`; `rm -rf .rbd/data/.relate`; then every command failed with the relate error above (`create --parent` reproduced it with `PARENT_OF` alone, with no step 4 code involved).
-- After this change the same store reopens and answers: `rbd create C` succeeds, and `rbd dep list`/`rbd blocked` print the edges and reasons; `create --parent` followed by `dep add` and `rm -rf .rbd/data/.relate` also reopens. `git -C .rbd/data ls-tree -r --name-only HEAD` lists `.gitattributes`, `.gitignore` and `ontology.yaml`, and the deterministic root commit hash is `34dcf29ea9c2f3b4ac881980230f06cf1391ff20` (`037401e1db66cfd1c20c652ff687eaaa5d9d8aee` before the ontology gained the `Memory` label; `implementation-spec.md` section 4).
+- After this change the same store reopens and answers: `rbd create C` succeeds, and `rbd dep list`/`rbd blocked` print the edges and reasons; `create --parent` followed by `dep add` and `rm -rf .rbd/data/.relate` also reopens. `git -C .rbd/data ls-tree -r --name-only HEAD` lists `.gitattributes`, `.gitignore` and `ontology.yaml`, and the deterministic root commit hash is `22d0ca597cd25b7535d1835ff419829f45e3a070` (`34dcf29ea9c2f3b4ac881980230f06cf1391ff20` before the ontology gained the `# rbd-ontology: 1` version header; `037401e1db66cfd1c20c652ff687eaaa5d9d8aee` before the ontology gained the `Memory` label; `implementation-spec.md` section 4).
 
 ## Consequences
 
