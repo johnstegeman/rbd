@@ -7,11 +7,14 @@
 //! runs the `rbd` binary in `<root>/store/data` and reads the records back
 //! from `<root>/store`.
 
-use std::collections::BTreeMap;
+mod common;
+
+use common::issue_note_with;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use rbd_core::{conflicts_path, read_conflicts, render_note, Note, Prop};
+use rbd_core::{conflicts_path, read_conflicts};
 
 /// The note's vault-relative path (`%P`): `Issue/rbd-7drv.md`.
 const REL: &str = "Issue/rbd-7drv.md";
@@ -80,32 +83,6 @@ fn unique() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The canonical note relate writes for one Issue named `name` with the given
-/// identity, `title` and `updated_at`, all other properties equal.
-fn issue_note_with(
-    name: &str,
-    created_at: &str,
-    created_by: &str,
-    title: &str,
-    updated_at: &str,
-) -> Vec<u8> {
-    let mut props = BTreeMap::new();
-    props.insert("created_at".to_string(), Prop::Text(created_at.to_string()));
-    props.insert("created_by".to_string(), Prop::Text(created_by.to_string()));
-    props.insert("priority".to_string(), Prop::Int(2));
-    props.insert("status".to_string(), Prop::Text("open".to_string()));
-    props.insert("title".to_string(), Prop::Text(title.to_string()));
-    props.insert("type".to_string(), Prop::Text("task".to_string()));
-    props.insert("updated_at".to_string(), Prop::Text(updated_at.to_string()));
-    let note = Note {
-        label: "Issue".to_string(),
-        name: name.to_string(),
-        props,
-        edges: BTreeMap::new(),
-    };
-    render_note(&note).expect("render the canonical note")
 }
 
 /// The canonical note relate writes for `rbd-7drv` with `title` and

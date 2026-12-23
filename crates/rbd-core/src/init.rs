@@ -193,12 +193,19 @@ pub fn merge_driver_command() -> String {
         .ok()
         .and_then(|path| path.to_str().map(str::to_string))
         .unwrap_or_else(|| "rbd".to_string());
-    format!("{} merge-driver %O %A %B %P", quote_shell_word(&exe))
+    driver_command_for(&exe)
+}
+
+/// The driver command for one executable path: quoted, forward-slash, with
+/// the driver arguments.
+fn driver_command_for(exe: &str) -> String {
+    format!("{} merge-driver %O %A %B %P", quote_shell_word(exe))
 }
 
 /// Register the rbd merge driver and `core.autocrlf=false` in the data
 /// repository at `data` (design section 5). `init` writes this; `sync` and
-/// `doctor` re-assert it every run so a moved or upgraded binary heals itself.
+/// `doctor` will re-assert it every run so a moved or upgraded binary heals
+/// itself (design intent, not yet wired up).
 pub fn register_merge_driver(data: &Path) -> Result<()> {
     run_git(
         data,
@@ -1227,10 +1234,11 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, init_placement,
-        is_local_path_url, is_scp_like, lock_path_for_stage, normalize_remote_url,
-        quote_shell_word, remote_change_message, remote_unavailable, rerun_outcome,
-        resolve_remote_url, run_git, InitOptions, PrefixSource, DATA_ONTOLOGY, ONTOLOGY_VERSION,
+        adopt_prefix, branch_prefix_candidates, clean_leftovers, decide_prefix, driver_command_for,
+        init_placement, is_local_path_url, is_scp_like, lock_path_for_stage, normalize_remote_url,
+        quote_shell_word, register_merge_driver, remote_change_message, remote_unavailable,
+        rerun_outcome, resolve_remote_url, run_git, InitOptions, PrefixSource, DATA_ONTOLOGY,
+        ONTOLOGY_VERSION,
     };
     use crate::config::{validate_prefix, Config, DEFAULT_BRANCH, SCHEMA_VERSION};
     use crate::error::Error;
@@ -1262,6 +1270,27 @@ mod tests {
             "the ontology's first line must carry the version constant"
         );
     }
+
+    #[test]
+    fn driver_command_for_quotes_the_executable_and_pins_the_arguments() {
+        assert_eq!(
+            driver_command_for("rbd"),
+            "\"rbd\" merge-driver %O %A %B %P"
+        );
+    }
+
+    #[test]
+    fn register_merge_driver_fails_outside_a_git_repository() {
+        let dir = temp_parent("driver-outside-repo");
+        let err = register_merge_driver(&dir).expect_err("a plain directory is not a repository");
+        let message = match err {
+            Error::Unexpected(message) => message,
+            other => panic!("expected an unexpected error, got {other:?}"),
+        };
+        assert!(message.contains("git config"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn quote_shell_word_normalizes_and_escapes_the_executable() {
         assert_eq!(

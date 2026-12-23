@@ -17,228 +17,7 @@ mod common;
 
 use common::*;
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-use serde_json::Value;
-
-/// The longest any bounded wait runs: long enough for a slow machine, far
-/// shorter than any CI timeout.
-const DEADLINE: Duration = Duration::from_secs(60);
-
-/// How often a bounded wait looks at the file system or a child process.
-const POLL: Duration = Duration::from_millis(10);
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-/// The result of one finished `rbd` child.
-struct Run {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Run {
-    fn ok(&self) -> &Run {
-        assert_eq!(
-            self.code, 0,
-            "expected exit 0, got {}\nstdout: {:?}\nstderr: {:?}",
-            self.code, self.stdout, self.stderr
-        );
-        self
-    }
-
-    fn failed(&self, code: i32) -> &Run {
-        assert_eq!(
-            self.code, code,
-            "expected exit {code}, got {}\nstdout: {:?}\nstderr: {:?}",
-            self.code, self.stdout, self.stderr
-        );
-        self
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|err| {
-            panic!(
-                "stdout is not JSON ({err}): {:?}; stderr {:?}",
-                self.stdout, self.stderr
-            )
-        })
-    }
-}
-
-/// A running `rbd` child whose output goes to files (so neither side can block
-/// on a pipe) and whose waits are all bounded.
-struct Job {
-    child: Child,
-    stdout: PathBuf,
-    stderr: PathBuf,
-}
-
-impl Job {
-    fn spawn(f: &Fixture, cwd: &Path, args: &[&str], env: &[(String, String)]) -> Job {
-        assert!(cwd.is_dir(), "cwd {} does not exist", cwd.display());
-        let out_dir = f.path("out");
-        std::fs::create_dir_all(&out_dir).expect("create the output directory");
-        let index = NEXT.fetch_add(1, Ordering::SeqCst);
-        let stdout = out_dir.join(format!("{index}.out"));
-        let stderr = out_dir.join(format!("{index}.err"));
-        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        let child = f
-            .rbd_command(&args, cwd, &f.home, env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(
-                File::create(&stdout).expect("create the stdout file"),
-            ))
-            .stderr(Stdio::from(
-                File::create(&stderr).expect("create the stderr file"),
-            ))
-            .spawn()
-            .expect("spawn rbd");
-        Job {
-            child,
-            stdout,
-            stderr,
-        }
-    }
-
-    /// Run `rbd` to completion, bounded.
-    fn run(f: &Fixture, cwd: &Path, args: &[&str], env: &[(String, String)]) -> Run {
-        Job::spawn(f, cwd, args, env).finish()
-    }
-
-    /// Wait until a gated invocation other than `previous` is waiting at the
-    /// gate, bounded; returns the new gate token.
-    fn wait_for_gate(&mut self, ready: &Path, previous: Option<&str>, what: &str) -> String {
-        let mut token = None;
-        self.wait_until(
-            || match ready_token(ready) {
-                Some(current) if previous != Some(current.as_str()) => {
-                    token = Some(current);
-                    true
-                }
-                _ => false,
-            },
-            what,
-            &format!("no new invocation waited at {}", ready.display()),
-        );
-        token.expect("the gate token was recorded")
-    }
-
-    fn wait_until(&mut self, mut done: impl FnMut() -> bool, what: &str, detail: &str) {
-        let deadline = Instant::now() + DEADLINE;
-        while !done() {
-            if Instant::now() >= deadline {
-                self.abandon(&format!(
-                    "timed out after {} s waiting for {what}: {detail}",
-                    DEADLINE.as_secs()
-                ));
-            }
-            sleep(POLL);
-        }
-    }
-
-    /// Kill the child and fail with its captured output, so a blocked wait is
-    /// diagnosable.
-    fn abandon(&mut self, message: &str) -> ! {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let stdout = std::fs::read_to_string(&self.stdout).unwrap_or_default();
-        let stderr = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-        panic!("{message}\nchild stdout: {stdout:?}\nchild stderr: {stderr:?}");
-    }
-
-    /// Wait for the child to exit, bounded.
-    fn finish(mut self) -> Run {
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            match self.child.try_wait().expect("poll the rbd child") {
-                Some(status) => {
-                    return Run {
-                        code: status.code().unwrap_or(-1),
-                        stdout: std::fs::read_to_string(&self.stdout).unwrap_or_default(),
-                        stderr: std::fs::read_to_string(&self.stderr).unwrap_or_default(),
-                    };
-                }
-                None => {
-                    if Instant::now() >= deadline {
-                        self.abandon(&format!(
-                            "the rbd child did not exit within {} s",
-                            DEADLINE.as_secs()
-                        ));
-                    }
-                    sleep(POLL);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // A job dropped without `finish` (an assertion failed while the child
-        // was blocked at the gate) must not leave the child behind.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-    pairs
-        .iter()
-        .map(|&(key, value)| (key.to_string(), value.to_string()))
-        .collect()
-}
-
-/// Run `rbd` with `RBD_ACTOR` set to `actor`.
-fn run_as(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> Run {
-    Job::run(f, cwd, args, &env(&[("RBD_ACTOR", actor)]))
-}
-
-/// Create an issue and return its id.
-fn create_issue(f: &Fixture, cwd: &Path, title: &str, actor: &str) -> String {
-    let run = Job::run(
-        f,
-        cwd,
-        &["--json", "create", title],
-        &env(&[("RBD_ACTOR", actor)]),
-    );
-    run.ok();
-    run.json()["data"]["id"]
-        .as_str()
-        .expect("the created issue id")
-        .to_string()
-}
-
-/// The `<signal-file>.ready` sidecar the git service helper creates while it
-/// waits at the gate.
-fn ready_of(signal: &Path) -> PathBuf {
-    let mut name = signal.as_os_str().to_os_string();
-    name.push(".ready");
-    PathBuf::from(name)
-}
-/// The token the waiting helper wrote into `<signal-file>.ready`, or `None`
-/// while no invocation is waiting at the gate.
-fn ready_token(ready: &Path) -> Option<String> {
-    let token = std::fs::read_to_string(ready).ok()?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
-}
-
-/// Release one gated invocation. The helper consumes the signal, so each gate
-/// needs its own write.
-fn touch(path: &Path) {
-    std::fs::write(path, b"")
-        .unwrap_or_else(|err| panic!("cannot touch {}: {err}", path.display()));
-}
+use std::path::PathBuf;
 
 /// The data work tree of the store created at `<rel>/sub`: `<rel>/.rbd/data`.
 fn data_of(f: &Fixture, rel: &str) -> PathBuf {
@@ -270,7 +49,10 @@ fn a_sync_blocked_in_fetch_holds_no_lock() {
     let signal = f.path("upload.signal");
     let ready = ready_of(&signal);
     let mut sync_env = service_env("uploadpack", &signal);
-    sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "1000")]));
+    sync_env.extend(env_pairs(&[
+        ("RBD_ACTOR", "ada"),
+        ("RBD_LOCK_WAIT_MS", "1000"),
+    ]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
     let ls_remote = sync.wait_for_gate(&ready, None, "the blocked ls-remote");
 
@@ -279,7 +61,7 @@ fn a_sync_blocked_in_fetch_holds_no_lock() {
         &f,
         &a,
         &["show", &id],
-        &env(&[("RBD_LOCK_WAIT_MS", "1000")]),
+        &env_pairs(&[("RBD_LOCK_WAIT_MS", "1000")]),
     );
     show.ok();
     // A write from another process also gets the lock.
@@ -287,7 +69,7 @@ fn a_sync_blocked_in_fetch_holds_no_lock() {
         &f,
         &a,
         &["update", &id, "--priority", "0"],
-        &env(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
+        &env_pairs(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
     );
     update.ok();
 
@@ -352,7 +134,10 @@ fn the_push_race_is_resolved_by_one_retry_and_a_second_race_exits_4() {
     let signal = f.path("push.signal");
     let ready = ready_of(&signal);
     let mut sync_env = service_env("receivepack", &signal);
-    sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "30000")]));
+    sync_env.extend(env_pairs(&[
+        ("RBD_ACTOR", "ada"),
+        ("RBD_LOCK_WAIT_MS", "30000"),
+    ]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
     let first_push = sync.wait_for_gate(&ready, None, "A's blocked push");
 
@@ -405,7 +190,10 @@ fn the_push_race_is_resolved_by_one_retry_and_a_second_race_exits_4() {
     let signal = f.path("retry.signal");
     let ready = ready_of(&signal);
     let mut sync_env = service_env("receivepack", &signal);
-    sync_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "30000")]));
+    sync_env.extend(env_pairs(&[
+        ("RBD_ACTOR", "ada"),
+        ("RBD_LOCK_WAIT_MS", "30000"),
+    ]));
     let mut sync = Job::spawn(&f, &a, &["sync"], &sync_env);
     let first_push = sync.wait_for_gate(&ready, None, "A's first blocked push");
 
@@ -457,7 +245,10 @@ fn a_dry_run_blocked_in_fetch_holds_no_lock() {
     let signal = f.path("dry-run-upload.signal");
     let ready = ready_of(&signal);
     let mut dry_env = service_env("uploadpack", &signal);
-    dry_env.extend(env(&[("RBD_ACTOR", "ada"), ("RBD_LOCK_WAIT_MS", "1000")]));
+    dry_env.extend(env_pairs(&[
+        ("RBD_ACTOR", "ada"),
+        ("RBD_LOCK_WAIT_MS", "1000"),
+    ]));
     let mut dry = Job::spawn(&f, &a, &["--json", "sync", "--dry-run"], &dry_env);
     let ls_remote = dry.wait_for_gate(&ready, None, "the blocked ls-remote");
 
@@ -465,7 +256,7 @@ fn a_dry_run_blocked_in_fetch_holds_no_lock() {
         &f,
         &a,
         &["update", &id, "--priority", "0"],
-        &env(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
+        &env_pairs(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
     );
     write_during_ls_remote.ok();
 
@@ -476,7 +267,7 @@ fn a_dry_run_blocked_in_fetch_holds_no_lock() {
         &f,
         &a,
         &["update", &id, "--priority", "1"],
-        &env(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
+        &env_pairs(&[("RBD_ACTOR", "bob"), ("RBD_LOCK_WAIT_MS", "1000")]),
     );
     write_during_fetch.ok();
 

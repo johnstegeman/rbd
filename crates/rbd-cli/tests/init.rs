@@ -217,14 +217,25 @@ fn assert_created_store_with_remote(
             .expect("commit message"),
         "rbd: initialize data store"
     );
+    // The registered driver is the built rbd binary with the driver arguments.
+    // The exact quoting is pinned by the `driver_command_for` unit test in
+    // rbd-core; here a quoted forward-slash path naming the binary is enough
+    // (on Windows `current_exe()` may return a different spelling of the same
+    // file than `CARGO_BIN_EXE_rbd`).
+    let driver = f
+        .git(&data, &["config", "merge.rbd.driver"])
+        .expect("merge driver");
+    let exe = driver
+        .strip_suffix(" merge-driver %O %A %B %P")
+        .unwrap_or_else(|| panic!("the driver arguments are missing: {driver:?}"));
+    assert!(
+        exe.starts_with('"') && exe.ends_with('"') && !exe.contains('\\'),
+        "the driver path is a quoted forward-slash word: {driver:?}"
+    );
     assert_eq!(
-        f.git(&data, &["config", "merge.rbd.driver"])
-            .expect("merge driver"),
-        format!(
-            "{} merge-driver %O %A %B %P",
-            rbd_core::quote_shell_word(env!("CARGO_BIN_EXE_rbd"))
-        ),
-        "the driver command is the quoted forward-slash binary"
+        Path::new(&exe[1..exe.len() - 1]).file_name(),
+        Path::new(env!("CARGO_BIN_EXE_rbd")).file_name(),
+        "the driver command is the built rbd binary: {driver:?}"
     );
     assert_eq!(
         f.git(&data, &["config", "core.autocrlf"])
@@ -824,13 +835,15 @@ fn i25_two_independent_inits_share_the_literal_root_commit() {
 fn ontology_file_carries_the_version_header_as_its_first_line() {
     let f = Fixture::new("ontology-header").expect("fixture");
     layout_a_at(&f, "one").expect("layout");
-    run_in(&f, "one/sub", &["init"]).ok();
+    let init = run_in(&f, "one/sub", &["init"]);
+    init.ok();
     let text = std::fs::read_to_string(f.path("one/.rbd/data/ontology.yaml")).unwrap();
     assert_eq!(
         text.lines().next(),
         Some(format!("# rbd-ontology: {}", rbd_core::ONTOLOGY_VERSION).as_str())
     );
 }
+
 #[test]
 fn i25_init_is_isolated_from_a_hostile_user_git_config() {
     let f = Fixture::new("i25-hostile").expect("fixture");

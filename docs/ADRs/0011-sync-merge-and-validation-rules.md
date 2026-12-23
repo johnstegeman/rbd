@@ -21,7 +21,7 @@ Step 6 designed the merge driver, the sync state machine and validation against 
 ## Consequences
 
 - Spec sections 6 and 7 are rewritten as summaries pointing at `sync.md`.
-- The root commit hash changes once more (ADR 0004, ADR 0007 literals in tests).
+- The root commit hash changes once more (ADR 0007 literals in tests).
 - Two clones fix the same cycle the same way, so concurrent fixes converge.
 - A relate upgrade that changes the note rendering changes the driver output with it; the canonical-form test must also run on a driver-produced vault.
 

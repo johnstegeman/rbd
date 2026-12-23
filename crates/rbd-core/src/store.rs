@@ -112,10 +112,13 @@ impl Store {
     /// which only writes pending changes, this rewrites a hand-edited
     /// non-canonical note. A read-only store cannot be checkpointed.
     pub fn checkpoint_explicit(&mut self) -> Result<()> {
-        if self.mode == OpenMode::ReadOnly {
-            return Err(Error::Unexpected(
-                "cannot checkpoint a read-only store".to_string(),
-            ));
+        match self.mode {
+            OpenMode::ReadOnly => {
+                return Err(Error::Unexpected(
+                    "cannot checkpoint a read-only store".to_string(),
+                ));
+            }
+            OpenMode::Writable => {}
         }
         self.db
             .checkpoint()

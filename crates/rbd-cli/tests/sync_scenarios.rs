@@ -7,25 +7,23 @@
 //!
 //! Every scenario runs clones against one local bare remote, drives the real
 //! `rbd` and `git` binaries, and ends with byte-identical data trees, clean
-//! work trees and no conflict markers in any note. `two_clones(f, tag)`,
-//! `three_clones(f, tag)`, `sync_ok(f, cwd, actor)`,
+//! work trees and no conflict markers in any note. `three_clones(f, tag)`,
 //! `sync_ok_binary(f, binary, cwd, actor)`, `sync_fail(f, cwd, actor)`,
-//! `conflicts(store)`, `run_as(f, cwd, args, actor)`, `run_as_binary`,
-//! `create_issue`, `show`, `clock_of`, `list_all`, `issue_note`, `wisp_note`,
-//! `commit_note`, `plain_client`, `plain_push_file` and
-//! `assert_converged(f, a, b, data_a, data_b, context)` are the harness.
+//! `conflicts(store)`, `clock_of`, `wisp_note`, `commit_note`, `plain_client`,
+//! `plain_push_file` and `gated_sync(f, cwd, actor)` are this file's harness;
+//! `two_clones(f, tag)`, `sync_ok(f, cwd, actor)`, `assert_converged`, `run_as`,
+//! `run_as_binary`, `create_issue`, `show`, `list_all`, `issue_note_with` and
+//! the `Job` gate harness come from `common`.
 
 mod common;
 
 use common::*;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rbd_core::{
     canonicalize, read_conflicts, render_note, with_store_write, ConflictRecord, Note, Prop,
@@ -38,85 +36,6 @@ use serde_json::Value;
 /// The spacing between clock-ordered steps: real `updated_at` milliseconds
 /// (design section 7).
 const STEP: Duration = Duration::from_millis(5);
-
-/// The actor of clone A.
-const ACTOR_A: &str = "ada";
-/// The actor of clone B.
-const ACTOR_B: &str = "grace";
-/// The actor of clone C.
-const ACTOR_C: &str = "heidi";
-
-/// Two clones of one store, both synced with one local bare remote.
-struct TwoClones {
-    /// A's working directory (`<repo>/sub`), where `rbd` runs.
-    a: PathBuf,
-    /// B's working directory (`<repo>/sub`), where `rbd` runs.
-    b: PathBuf,
-    /// The bare remote both clones sync with.
-    bare: PathBuf,
-    /// A's store directory (`<repo>/.rbd`).
-    store_a: PathBuf,
-    /// B's store directory (`<repo>/.rbd`).
-    store_b: PathBuf,
-    /// A's data work tree (`<store>/data`), the repository git merges in.
-    data_a: PathBuf,
-    /// B's data work tree (`<store>/data`).
-    data_b: PathBuf,
-}
-
-impl TwoClones {
-    fn assert_converged(&self, f: &Fixture, context: &str) {
-        assert_converged(f, &self.a, &self.b, &self.data_a, &self.data_b, context);
-    }
-}
-
-/// Create two clones at `A-<tag>` and `B-<tag>` against one bare remote at
-/// `remotes/<tag>.git`: A runs `init --remote <bare>` and syncs (publishing the
-/// orphan branch), B runs the same `init` and syncs (fetching it).
-fn two_clones(f: &Fixture, tag: &str) -> TwoClones {
-    let a_rel = format!("A-{tag}");
-    let b_rel = format!("B-{tag}");
-    layout_a_at(f, &a_rel).expect("layout A");
-    layout_a_at(f, &b_rel).expect("layout B");
-    let bare = bare_remote(f, &format!("remotes/{tag}.git")).expect("bare remote");
-    let a = f.path(&format!("{a_rel}/sub"));
-    let b = f.path(&format!("{b_rel}/sub"));
-    let store_a = f.path(&format!("{a_rel}/.rbd"));
-    let store_b = f.path(&format!("{b_rel}/.rbd"));
-    let data_a = store_a.join("data");
-    let data_b = store_b.join("data");
-    let bare_arg = bare
-        .to_str()
-        .expect("the bare remote path is UTF-8")
-        .to_string();
-
-    run_as(
-        f,
-        &a,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
-        ACTOR_A,
-    )
-    .ok();
-    sync_ok(f, &a, ACTOR_A);
-    run_as(
-        f,
-        &b,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
-        ACTOR_B,
-    )
-    .ok();
-    sync_ok(f, &b, ACTOR_B);
-
-    TwoClones {
-        a,
-        b,
-        bare,
-        store_a,
-        store_b,
-        data_a,
-        data_b,
-    }
-}
 
 /// Three clones of one store, all synced with one local bare remote.
 struct ThreeClones {
@@ -192,13 +111,6 @@ fn three_clones(f: &Fixture, tag: &str) -> ThreeClones {
     }
 }
 
-/// Run `rbd sync` in `cwd` as `actor`, expecting exit 0.
-fn sync_ok(f: &Fixture, cwd: &Path, actor: &str) -> Run {
-    let run = run_as(f, cwd, &["sync"], actor);
-    run.ok();
-    run
-}
-
 /// Run the `rbd` binary at `binary` for `sync` in `cwd` as `actor`, expecting
 /// exit 0.
 fn sync_ok_binary(f: &Fixture, binary: &Path, cwd: &Path, actor: &str) -> Run {
@@ -222,85 +134,6 @@ fn sync_fail(f: &Fixture, cwd: &Path, actor: &str) -> Run {
 /// The records in a clone's `conflicts.jsonl`, read through `rbd_core`.
 fn conflicts(store: &Path) -> Vec<ConflictRecord> {
     read_conflicts(store).expect("read the conflict records")
-}
-
-/// `rbd --json list --all` in `cwd`: the digest array of the whole store.
-fn list_all(f: &Fixture, cwd: &Path) -> Value {
-    let args = vec![
-        "--json".to_string(),
-        "list".to_string(),
-        "--all".to_string(),
-    ];
-    let output = f.rbd(&args, cwd, &f.home, &[]).expect("run rbd list");
-    let run = Run::from_output(output);
-    run.ok();
-    run.json()["data"].clone()
-}
-
-/// Every check a scenario ends with (design section 7): byte-identical data
-/// trees, clean git status in both clones, no conflict markers in any note,
-/// and `rbd list` agreeing in both stores.
-fn assert_converged(f: &Fixture, a: &Path, b: &Path, data_a: &Path, data_b: &Path, context: &str) {
-    let tree_a = read_tree(data_a);
-    let tree_b = read_tree(data_b);
-    assert_eq!(
-        tree_a, tree_b,
-        "{context}: the two clones' data trees must be byte-identical"
-    );
-    for (name, data) in [("A", data_a), ("B", data_b)] {
-        assert_eq!(
-            f.git(data, &["status", "--porcelain"]).expect("git status"),
-            "",
-            "{context}: {name}'s data work tree must be clean"
-        );
-    }
-    for (name, tree) in [("A", &tree_a), ("B", &tree_b)] {
-        for (path, bytes) in tree {
-            if !path.ends_with(".md") {
-                continue;
-            }
-            let text = String::from_utf8_lossy(bytes);
-            for (index, line) in text.lines().enumerate() {
-                assert!(
-                    !line.starts_with("<<<<<<<") && !line.starts_with(">>>>>>>"),
-                    "{context}: {name}: {path} line {} is a conflict marker: {line:?}",
-                    index + 1
-                );
-            }
-        }
-    }
-    assert_eq!(
-        list_all(f, a),
-        list_all(f, b),
-        "{context}: `rbd list` must agree in both clones"
-    );
-}
-
-/// The canonical note relate writes for one Issue with the given identity,
-/// title and clock, every other property equal (what `rbd create` writes for
-/// a plain issue).
-fn issue_note(
-    name: &str,
-    created_at: &str,
-    created_by: &str,
-    title: &str,
-    updated_at: &str,
-) -> Vec<u8> {
-    let mut props = BTreeMap::new();
-    props.insert("created_at".to_string(), Prop::Text(created_at.to_string()));
-    props.insert("created_by".to_string(), Prop::Text(created_by.to_string()));
-    props.insert("priority".to_string(), Prop::Int(2));
-    props.insert("status".to_string(), Prop::Text("open".to_string()));
-    props.insert("title".to_string(), Prop::Text(title.to_string()));
-    props.insert("type".to_string(), Prop::Text("task".to_string()));
-    props.insert("updated_at".to_string(), Prop::Text(updated_at.to_string()));
-    let note = Note {
-        label: "Issue".to_string(),
-        name: name.to_string(),
-        props,
-        edges: BTreeMap::new(),
-    };
-    render_note(&note).expect("render the canonical note")
 }
 
 /// The canonical note relate writes for one Wisp with the given identity,
@@ -646,14 +479,14 @@ fn same_id_created_twice() {
 
     // Both clones add the same path on top of the same base with different
     // notes, so git hands the driver an empty `%O` for a real add/add.
-    let ours = issue_note(
+    let ours = issue_note_with(
         id,
         "2026-12-23T09:00:00.000Z",
         ACTOR_A,
         "Created by A",
         "2026-12-23T10:00:00.000Z",
     );
-    let theirs = issue_note(
+    let theirs = issue_note_with(
         id,
         "2026-12-23T09:00:00.500Z",
         ACTOR_B,
@@ -673,7 +506,7 @@ fn same_id_created_twice() {
 
     // One merged note: the earlier note's identity, the later clock's title,
     // in relate's canonical bytes.
-    let expected = issue_note(
+    let expected = issue_note_with(
         id,
         "2026-12-23T09:00:00.000Z",
         ACTOR_A,
@@ -1352,14 +1185,14 @@ fn case_only_pair_keeps_the_lowercase_note() {
     let lower_id = "rbd-abc";
     let lower_rel = format!("Issue/{lower_id}.md");
     let upper_rel = "Issue/RBD-ABC.md";
-    let lower = issue_note(
+    let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
         ACTOR_A,
         "Lowercase note",
         "2026-12-23T10:00:00.000Z",
     );
-    let upper = issue_note(
+    let upper = issue_note_with(
         "RBD-ABC",
         "2026-12-23T09:00:00.000Z",
         "plain-git",
@@ -2184,138 +2017,22 @@ fn ontology_header_conflict() {
     );
 }
 
-/// How long a bounded wait for a gated push runs before it fails the test.
-const GATE_DEADLINE: Duration = Duration::from_secs(60);
-/// How often a bounded wait looks for the helper's ready sidecar.
-const GATE_POLL: Duration = Duration::from_millis(10);
-
-static NEXT_GATED: AtomicUsize = AtomicUsize::new(0);
-
-/// A running `rbd sync` whose pushes wait at `rbd-git-service-helper`'s gate
+/// A `rbd sync` whose pushes wait at `rbd-git-service-helper`'s gate
 /// (`remote.origin.receivepack`), so the test decides when a push reaches the
-/// remote (the same helper `sync_race.rs` uses).
-struct GatedSync {
-    child: Child,
-    stdout: PathBuf,
-    stderr: PathBuf,
-    ready: PathBuf,
-    signal: PathBuf,
-}
-
-impl GatedSync {
-    fn spawn(f: &Fixture, cwd: &Path, actor: &str) -> GatedSync {
-        let index = NEXT_GATED.fetch_add(1, Ordering::SeqCst);
-        let out_dir = f.path(&format!("gated-{index}"));
-        std::fs::create_dir_all(&out_dir).expect("create the output directory");
-        let stdout = out_dir.join("stdout");
-        let stderr = out_dir.join("stderr");
-        let signal = out_dir.join("push.signal");
-        let mut name = signal.as_os_str().to_os_string();
-        name.push(".ready");
-        let ready = PathBuf::from(name);
-        let mut env = service_env("receivepack", &signal);
-        env.extend([
-            ("RBD_ACTOR".to_string(), actor.to_string()),
-            ("RBD_LOCK_WAIT_MS".to_string(), "30000".to_string()),
-        ]);
-        let args = vec!["sync".to_string()];
-        let child = f
-            .rbd_command(&args, cwd, &f.home, &env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(
-                File::create(&stdout).expect("create the stdout file"),
-            ))
-            .stderr(Stdio::from(
-                File::create(&stderr).expect("create the stderr file"),
-            ))
-            .spawn()
-            .expect("spawn rbd sync");
-        GatedSync {
-            child,
-            stdout,
-            stderr,
-            ready,
-            signal,
-        }
-    }
-
-    /// Wait until a gated push other than `previous` is waiting at the gate.
-    fn wait_at_gate(&mut self, previous: Option<&str>, what: &str) -> String {
-        let deadline = Instant::now() + GATE_DEADLINE;
-        loop {
-            if let Some(token) = gate_token(&self.ready) {
-                if previous != Some(token.as_str()) {
-                    return token;
-                }
-            }
-            if Instant::now() >= deadline {
-                self.abandon(&format!(
-                    "timed out after {} s waiting for {what}",
-                    GATE_DEADLINE.as_secs()
-                ));
-            }
-            sleep(GATE_POLL);
-        }
-    }
-
-    /// Let the push waiting at the gate through.
-    fn release(&self) {
-        std::fs::write(&self.signal, b"").expect("release the gated push");
-    }
-
-    fn abandon(&mut self, message: &str) -> ! {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let stdout = std::fs::read_to_string(&self.stdout).unwrap_or_default();
-        let stderr = std::fs::read_to_string(&self.stderr).unwrap_or_default();
-        panic!("{message}\nchild stdout: {stdout:?}\nchild stderr: {stderr:?}");
-    }
-
-    /// Wait for the child to exit, bounded.
-    fn finish(mut self) -> Run {
-        let deadline = Instant::now() + GATE_DEADLINE;
-        loop {
-            match self.child.try_wait().expect("poll the rbd child") {
-                Some(status) => {
-                    return Run {
-                        code: status.code().unwrap_or(-1),
-                        stdout: std::fs::read_to_string(&self.stdout).unwrap_or_default(),
-                        stderr: std::fs::read_to_string(&self.stderr).unwrap_or_default(),
-                    };
-                }
-                None => {
-                    if Instant::now() >= deadline {
-                        self.abandon(&format!(
-                            "the rbd child did not exit within {} s",
-                            GATE_DEADLINE.as_secs()
-                        ));
-                    }
-                    sleep(GATE_POLL);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for GatedSync {
-    fn drop(&mut self) {
-        // A gate still waiting when an assertion fails must not leave the
-        // child behind.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The token the gate helper wrote into its `.ready` sidecar, or `None` while
-/// no invocation is waiting at the gate.
-fn gate_token(ready: &Path) -> Option<String> {
-    let token = std::fs::read_to_string(ready).ok()?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+/// remote. Returns the job, the helper's ready sidecar and the signal file
+/// that releases one push.
+fn gated_sync(f: &Fixture, cwd: &Path, actor: &str) -> (Job, PathBuf, PathBuf) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let index = NEXT.fetch_add(1, Ordering::SeqCst);
+    let signal = f.path(&format!("gated-{index}.signal"));
+    let ready = ready_of(&signal);
+    let mut env = service_env("receivepack", &signal);
+    env.extend(env_pairs(&[
+        ("RBD_ACTOR", actor),
+        ("RBD_LOCK_WAIT_MS", "30000"),
+    ]));
+    let job = Job::spawn(f, cwd, &["sync"], &env);
+    (job, ready, signal)
 }
 
 #[test]
@@ -2325,8 +2042,8 @@ fn push_retry_one_race() {
 
     // A's push waits at the gate while B publishes its own commit.
     let a_issue = create_issue(&f, &c.a, "From A", ACTOR_A);
-    let mut sync = GatedSync::spawn(&f, &c.a, ACTOR_A);
-    let first_push = sync.wait_at_gate(None, "A's first blocked push");
+    let (mut sync, ready, signal) = gated_sync(&f, &c.a, ACTOR_A);
+    let first_push = sync.wait_for_gate(&ready, None, "A's first blocked push");
 
     sleep(STEP);
     let b_issue = create_issue(&f, &c.b, "From B", ACTOR_B);
@@ -2334,13 +2051,13 @@ fn push_retry_one_race() {
 
     // Releasing the gate lets A's push be rejected; the one retry fetches,
     // merges and pushes again, and that push waits at its own gate.
-    sync.release();
-    let retry_push = sync.wait_at_gate(Some(&first_push), "A's retry blocked push");
+    touch(&signal);
+    let retry_push = sync.wait_for_gate(&ready, Some(&first_push), "A's retry blocked push");
     assert_ne!(
         retry_push, first_push,
         "the retry push is a new gated invocation"
     );
-    sync.release();
+    touch(&signal);
     let run = sync.finish();
     run.ok();
 
@@ -2710,14 +2427,14 @@ fn a_case_only_pair_survives_a_refused_open_with_its_record() {
     let lower_id = "rbd-abc";
     let lower_rel = format!("Issue/{lower_id}.md");
     let upper_rel = "Issue/RBD-ABC.md";
-    let lower = issue_note(
+    let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
         "plain-git",
         "Lowercase note",
         "2026-12-23T10:00:00.000Z",
     );
-    let upper = issue_note(
+    let upper = issue_note_with(
         "RBD-ABC",
         "2026-12-23T09:00:00.000Z",
         "plain-git",
@@ -3246,14 +2963,14 @@ fn a_case_only_pair_keeps_its_record_when_relate_refuses_the_open() {
     let lower_id = "rbd-abc";
     let lower_rel = format!("Issue/{lower_id}.md");
     let upper_rel = "Issue/RBD-ABC.md";
-    let lower = issue_note(
+    let lower = issue_note_with(
         lower_id,
         "2026-12-23T09:00:00.000Z",
         "plain-git",
         "Lowercase note",
         "2026-12-23T10:00:00.000Z",
     );
-    let upper = issue_note(
+    let upper = issue_note_with(
         "RBD-ABC",
         "2026-12-23T09:00:00.000Z",
         "plain-git",

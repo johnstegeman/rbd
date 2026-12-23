@@ -40,16 +40,33 @@ fn sync_runs() -> u32 {
     }
 }
 
-/// True for a note file path under one of rbd's label directories. relate's
-/// generated `index.md` and `log.md` are not notes and are gitignored.
-fn is_note(label: &str, path: &Path) -> bool {
+/// True for a note file path (the caller iterates rbd's label directories).
+/// relate's generated `index.md` and `log.md` are not notes and are
+/// gitignored.
+fn is_note(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    ["Issue", "Gate", "Comment", "Memory", "Wisp"].contains(&label)
-        && path.extension().and_then(|ext| ext.to_str()) == Some("md")
+    path.extension().and_then(|ext| ext.to_str()) == Some("md")
         && name != "index.md"
         && name != "log.md"
+}
+
+/// Both clones' data trees are byte-identical and both work trees are clean.
+fn assert_converged(f: &Fixture, data_a: &Path, data_b: &Path, context: &str) {
+    let tree_a = read_tree(data_a);
+    let tree_b = read_tree(data_b);
+    assert_eq!(
+        tree_a, tree_b,
+        "{context}: the two clones' data trees must be byte-identical"
+    );
+    for (name, data) in [("A", data_a), ("B", data_b)] {
+        assert_eq!(
+            f.git(data, &["status", "--porcelain"]).expect("git status"),
+            "",
+            "{context}: {name}'s data work tree must be clean"
+        );
+    }
 }
 
 /// The top-level keys of a note's YAML frontmatter: a line at column 0 that
@@ -90,7 +107,7 @@ fn assert_no_stub_notes(clone: &str, data: &Path, run: u32) {
         };
         for entry in entries {
             let path = entry.expect("a directory entry").path();
-            if !is_note(label, &path) {
+            if !is_note(&path) {
                 continue;
             }
             let text = std::fs::read_to_string(&path)
@@ -180,19 +197,8 @@ fn thin_slice(run: u32) {
 
     // 1. Both clones converge on byte-identical data trees, clean work trees
     //    and the later title, with `updated_at` the max of the two edits.
+    assert_converged(&f, &data_a, &data_b, &format!("run {run}"));
     let tree_a = read_tree(&data_a);
-    let tree_b = read_tree(&data_b);
-    assert_eq!(
-        tree_a, tree_b,
-        "run {run}: the two clones' data trees must be byte-identical"
-    );
-    for (name, data) in [("A", &data_a), ("B", &data_b)] {
-        assert_eq!(
-            f.git(data, &["status", "--porcelain"]).expect("git status"),
-            "",
-            "run {run}: {name}'s data work tree must be clean"
-        );
-    }
     for (name, cwd) in [("A", &a), ("B", &b)] {
         let issue = show(&f, cwd, &id);
         assert_eq!(
@@ -236,12 +242,13 @@ fn thin_slice(run: u32) {
     assert_eq!(record.kept, Value::from(TITLE_B), "run {run}: {record:?}");
     assert_eq!(record.lost, Value::from(TITLE_A), "run {run}: {record:?}");
     assert_eq!(
-        record.detail["clocks"]["ours"], a_clock,
-        "run {run}: the record carries A's clock: {record:?}"
+        record.detail,
+        serde_json::json!({"clocks": {"ours": a_clock, "theirs": b_clock}}),
+        "run {run}: the record carries both sides' note clocks: {record:?}"
     );
-    assert_eq!(
-        record.detail["clocks"]["theirs"], b_clock,
-        "run {run}: the record carries B's clock: {record:?}"
+    assert!(
+        !record.at.is_empty(),
+        "run {run}: the driver stamps the record's time: {record:?}"
     );
     assert_eq!(
         record.sync, "",
@@ -312,17 +319,22 @@ fn thin_slice(run: u32) {
 
     // 4. The merge ran through the driver, not around it: both sides changed
     //    `title`, so a clean merge with the later title plus the record is the
-    //    proof, and the registered driver is the quoted forward-slash command.
-    //    (`merge_driver_command` quotes the running executable; here the
-    //    executable that registered the driver is the built `rbd` binary.)
+    //    proof, and the registered driver is the built `rbd` binary with the
+    //    driver arguments (`init` wrote it there).
+    let driver = f
+        .git(&data_a, &["config", "merge.rbd.driver"])
+        .expect("merge.rbd.driver");
+    let exe = driver
+        .strip_suffix(" merge-driver %O %A %B %P")
+        .unwrap_or_else(|| panic!("run {run}: the driver arguments are missing: {driver:?}"));
+    assert!(
+        exe.starts_with('"') && exe.ends_with('"') && !exe.contains('\\'),
+        "run {run}: the driver path is a quoted forward-slash word: {driver:?}"
+    );
     assert_eq!(
-        f.git(&data_a, &["config", "merge.rbd.driver"])
-            .expect("merge.rbd.driver"),
-        format!(
-            "{} merge-driver %O %A %B %P",
-            rbd_core::quote_shell_word(env!("CARGO_BIN_EXE_rbd"))
-        ),
-        "run {run}: sync re-asserts the registered driver command"
+        Path::new(&exe[1..exe.len() - 1]).file_name(),
+        Path::new(env!("CARGO_BIN_EXE_rbd")).file_name(),
+        "run {run}: the registered driver is the built rbd binary with the driver arguments"
     );
     let head = f
         .git(&data_a, &["rev-list", "--parents", "-n", "1", "HEAD"])
@@ -347,19 +359,13 @@ fn thin_slice(run: u32) {
     // issue over, B picks it up, and the merged note's bytes never change.
     run_as(&f, &a, &["sync"], "ada").ok();
     run_as(&f, &b, &["sync"], "grace").ok();
-    let final_a = read_tree(&data_a);
-    let final_b = read_tree(&data_b);
-    assert_eq!(
-        final_a, final_b,
-        "run {run}: the clones stay converged after another edit"
+    assert_converged(
+        &f,
+        &data_a,
+        &data_b,
+        &format!("run {run}, after another edit"),
     );
-    for (name, data) in [("A", &data_a), ("B", &data_b)] {
-        assert_eq!(
-            f.git(data, &["status", "--porcelain"]).expect("git status"),
-            "",
-            "run {run}: {name}'s data work tree must be clean at the end"
-        );
-    }
+    let final_a = read_tree(&data_a);
     assert_eq!(
         final_a[&note_path], before_sync[&note_path],
         "run {run}: later syncs never rewrite the merged note"

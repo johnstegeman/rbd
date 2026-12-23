@@ -8,64 +8,7 @@ mod common;
 
 use common::*;
 
-use std::path::{Path, PathBuf};
-
-const ACTOR_A: &str = "ada";
-const ACTOR_B: &str = "grace";
-
-/// Two clones of one store, both synced with one local bare remote.
-struct Pair {
-    /// A's working directory (`<repo>/sub`), where `rbd` runs.
-    a: PathBuf,
-    /// B's working directory (`<repo>/sub`), where `rbd` runs.
-    b: PathBuf,
-    /// B's store directory (`<repo>/.rbd`).
-    store_b: PathBuf,
-    /// B's data work tree (`<store>/data`).
-    data_b: PathBuf,
-}
-
-/// Create two clones at `A-<tag>` and `B-<tag>` against one bare remote at
-/// `remotes/<tag>.git`: A runs `init --remote <bare>` and syncs (publishing the
-/// orphan branch), B runs the same `init` and syncs (fetching it).
-fn two_clones(f: &Fixture, tag: &str) -> Pair {
-    let a_rel = format!("A-{tag}");
-    let b_rel = format!("B-{tag}");
-    layout_a_at(f, &a_rel).expect("layout A");
-    layout_a_at(f, &b_rel).expect("layout B");
-    let bare = bare_remote(f, &format!("remotes/{tag}.git")).expect("bare remote");
-    let a = f.path(&format!("{a_rel}/sub"));
-    let b = f.path(&format!("{b_rel}/sub"));
-    let store_b = f.path(&format!("{b_rel}/.rbd"));
-    let bare_arg = bare
-        .to_str()
-        .expect("the bare remote path is UTF-8")
-        .to_string();
-
-    run_as(
-        f,
-        &a,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
-        ACTOR_A,
-    )
-    .ok();
-    run_as(f, &a, &["sync"], ACTOR_A).ok();
-    run_as(
-        f,
-        &b,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
-        ACTOR_B,
-    )
-    .ok();
-    run_as(f, &b, &["sync"], ACTOR_B).ok();
-
-    Pair {
-        a,
-        b,
-        data_b: store_b.join("data"),
-        store_b,
-    }
-}
+use std::path::Path;
 
 /// The bytes of a clone's `conflicts.jsonl`.
 fn conflicts_bytes(store: &Path) -> Vec<u8> {
