@@ -134,6 +134,28 @@ Each stage lands with its scenarios from design section 7, deterministic over 20
 - Commits with `jj`. A new ADR only if the slice shows a decision must change, or another
   change meets the AGENTS.md ADR triggers.
 
+## Calls made at the builder check
+
+These were open in the contract; settled here as the builder's calls, so the plan does not have to
+guess. The first three are recorded in `docs/design/sync.md` section 3 phase A and C.
+
+- **Dirty tree when phase C begins.** The lock is released across the fetch (acceptance 6), so
+  another process may have written notes while sync waited. Phase C begins with phase A's last
+  step — `git add -A` and commit any change as `rbd: <actor> <timestamp>` — before deciding
+  whether to merge. The concurrent write is committed before the merge and survives, and git
+  always merges from a clean worktree.
+- **The merge is run with `--no-commit`.** Validation, the explicit checkpoint and their fixes
+  then land in the merge commit (`rbd: merge <actor> <timestamp>`), and an interruption leaves
+  `MERGE_HEAD` for the next run to resume (scenario 20). A fast-forward has no merge to commit
+  and becomes a plain commit only when fixes exist.
+- **`MERGE_HEAD` is checked before opening the store.** Phase A's open-and-close would fail on
+  a note with conflict markers, so when `MERGE_HEAD` exists phase A re-asserts the config,
+  skips the store open and jumps to C. On the rerun, an unmerged path whose note now parses and
+  has no conflict markers is staged by sync and the merge continues; a path that still does not
+  parse stops with exit 6 again (scenarios 14, 17).
+- **No remote (`init --local`).** `rbd sync` fails before phase A with the existing "sync is
+  unavailable (no remote configured)" error (exit 2); nothing is committed.
+
 ## What's left to the builder
 
 - Module layout in `rbd-core` (merge driver, `sync`, validation, git helpers) and the CLI
