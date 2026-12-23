@@ -43,6 +43,22 @@ docker run --rm \
   "rust:$version" bash -c 'cargo fetch --locked && cargo test -p rbd-cli --test lock_and_claim twenty_processes_race -- --exact twenty_processes_race_to_claim_one_issue'
 """
 
+[tasks.sync20]
+description = "Step 6 thin slice: the two-clone field conflict merged by the driver 20 consecutive times on this machine (macOS natively)."
+run = "RBD_SYNC_RUNS=20 cargo test -p rbd-cli --test sync_slice -- --exact thin_slice_two_clones_one_field_conflict"
+
+[tasks.sync20-linux]
+description = "Step 6 thin slice on Linux: the same 20 consecutive runs in Docker with the Rust version mise pins."
+run = """
+set -eu
+version=$(grep '^rust = ' mise.toml | cut -d'"' -f2)
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -e RBD_SYNC_RUNS=20 \
+  -v "$PWD":/work -w /work \
+  "rust:$version" bash -c 'cargo fetch --locked && cargo test -p rbd-cli --test sync_slice -- --exact thin_slice_two_clones_one_field_conflict'
+"""
+
 
 [tasks.perf-issues]
 description = "Step 3 acceptance: `rbd list` cold at 2,000 issues (release build) stays under 500 ms. Seeds 2,000 issues in one transaction and prints the measured time."

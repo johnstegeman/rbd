@@ -104,13 +104,23 @@ fn later_updated_at_wins_a_field_changed_on_both_sides() {
     assert_eq!(record.at, "", "the caller fills the timestamp");
     assert_eq!(record.sync, "", "the caller fills the sync sha");
     assert_eq!(record.actor, "", "the caller fills the actor");
+    assert_eq!(
+        record.detail,
+        json!({"clocks": {"ours": T1, "theirs": T2}}),
+        "the record carries both sides' note clocks"
+    );
 
-    // The same sides swapped still settle on the later clock.
+    // The same sides swapped still settle on the later clock: the clocks in
+    // the record swap with the sides, the decision does not.
     let (merged, records) = merge_notes(Some(&base), &theirs, &ours);
     assert_eq!(prop(&merged, "title"), Some(&text("B")));
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].kept, json!("B"));
     assert_eq!(records[0].lost, json!("A"));
+    assert_eq!(
+        records[0].detail,
+        json!({"clocks": {"ours": T2, "theirs": T1}})
+    );
 }
 
 #[test]
@@ -278,7 +288,13 @@ fn an_edge_added_on_both_sides_with_different_properties_follows_the_scalar_rule
     assert_eq!(record.id, "rbd-abc");
     assert_eq!(record.kept, json!("from theirs"));
     assert_eq!(record.lost, json!("from ours"));
-    assert_eq!(record.detail, json!({"edge": "BLOCKS->Issue/rbd-x"}));
+    assert_eq!(
+        record.detail,
+        json!({
+            "edge": "BLOCKS->Issue/rbd-x",
+            "clocks": {"ours": T1, "theirs": T2},
+        })
+    );
 
     // The same sides swapped still settle on the later clock.
     let (merged, records) = merge_notes(Some(&base), &theirs, &ours);

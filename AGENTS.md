@@ -40,6 +40,7 @@ Run from `main/`:
 - `mise run test` — `cargo fetch --locked` (all targets, so the no-C-dependency check can inspect Windows crates from any host) then `cargo test --workspace`. Fetching the crates may need the network once unless cached; `cargo test --workspace` itself needs no credentials and no network.
 - `mise run test-linux` — the same test suite on Linux in Docker, with the Rust version `mise.toml` pins (read from the `rust` tool entry); the CI Linux leg, locally. Needs Docker and the network for crates; not part of `ci`.
 - `mise run race50` / `mise run race50-linux` — step 5's acceptance check: the 20-process claim race 50 consecutive times (`RBD_RACE_RUNS=50`), natively and in the `test-linux` Docker image.
+- `mise run sync20` / `mise run sync20-linux` — step 6's thin-slice check: the two-clone field conflict merged by the driver 20 consecutive times (`RBD_SYNC_RUNS=20`), natively and in the `test-linux` Docker image. Not part of `test` or `ci`.
 - `mise run lint` — `cargo fmt --check --all` and `cargo clippy --workspace --all-targets --release -- -D warnings`. This is what CI runs on macOS, Linux and Windows.
 - `mise run lint-spikes` — fmt and clippy on the two spike manifests. Local only: the spikes do not compile on Windows (`libc::getrusage`), so `ci` does not run it.
 - `mise run ci` — what CI runs: lint, then test.

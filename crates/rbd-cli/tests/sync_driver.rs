@@ -175,7 +175,11 @@ fn a_two_sided_edit_merges_to_the_later_title_and_records_a_field_conflict() {
     assert_eq!(record.sync, "");
     assert_eq!(record.actor, "bob");
     assert!(!record.at.is_empty(), "at is the merge's timestamp");
-    assert_eq!(record.detail, serde_json::json!({}));
+    assert_eq!(
+        record.detail,
+        serde_json::json!({"clocks": {"ours": OURS_CLOCK, "theirs": THEIRS_CLOCK}}),
+        "the record carries both sides' note clocks"
+    );
 }
 
 #[test]

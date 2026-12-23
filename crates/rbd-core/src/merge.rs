@@ -210,7 +210,9 @@ fn merge_props(
                     Some(key),
                     kept.as_ref(),
                     lost.as_ref(),
-                    serde_json::json!({}),
+                    serde_json::json!({
+                        "clocks": { "ours": clock_ours, "theirs": clock_theirs }
+                    }),
                 ));
                 if let Some(value) = kept {
                     merged.insert(key.to_string(), value);
@@ -331,7 +333,10 @@ fn merge_edges(
                                 Some(prop_key),
                                 kept.as_ref(),
                                 lost.as_ref(),
-                                serde_json::json!({ "edge": format!("{}->{}", key.0, key.1) }),
+                                serde_json::json!({
+                                    "edge": format!("{}->{}", key.0, key.1),
+                                    "clocks": { "ours": clock_ours, "theirs": clock_theirs }
+                                }),
                             ));
                             if let Some(value) = kept {
                                 edge_props.insert(prop_key.to_string(), value);
@@ -347,9 +352,11 @@ fn merge_edges(
 }
 
 /// One conflict record for a property of `note`. `at`, `sync` and `actor` are
-/// empty: the caller fills them. An edge property's conflict names the edge in
-/// `detail` (`{"edge": "<TYPE>-><Label>/<name>"}`), since `field` is a bare
-/// property name; a note property's `detail` is an empty object.
+/// empty: the caller fills them. A `field` record's `detail` carries both
+/// sides' note clocks under `clocks` (`ours` is `%A`, `theirs` is `%B`) — the
+/// basis of rule 2's choice, design section 2.1 — and an edge property's
+/// conflict names the edge too (`{"edge": "<TYPE>-><Label>/<name>"}`), since
+/// `field` is a bare property name.
 fn record(
     note: &Note,
     kind: &str,

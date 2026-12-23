@@ -146,7 +146,7 @@ Owner decision: 3 and 4 fix deterministically. Both clones compute the same resu
 
 `<store>/conflicts.jsonl`, local to the clone, one JSON object per line, append only:
 
-`{"at":"<ts>","sync":"<merge commit or head sha>","actor":"...","kind":"field|claim|claim_over_release|delete_modify|id_collision|cycle_fixed|two_parents_fixed|stub_removed|wisp_edge_removed|claim_normalised|bad_id","id":"<issue id or path>","field":"<name or null>","kept":<value>,"lost":<value>,"detail":{...}}`. `id_collision` carries both original notes as strings under `detail`. `doctor` prints the counts by kind and the last 20 records; `doctor --clear-conflicts` truncates the file.
+`{"at":"<ts>","sync":"<merge commit or head sha>","actor":"...","kind":"field|claim|claim_over_release|delete_modify|id_collision|cycle_fixed|two_parents_fixed|stub_removed|wisp_edge_removed|claim_normalised|bad_id","id":"<issue id or path>","field":"<name or null>","kept":<value>,"lost":<value>,"detail":{...}}`. A `field` record's `detail` carries both sides' note clocks under `clocks` (`{"ours": <updated_at of %A>, "theirs": <updated_at of %B>}`), the basis of rule 2's choice, and for an edge property also the edge (`{"edge": "<TYPE>-><Label>/<name>"}`); `id_collision` carries both original notes as strings under `detail`. `doctor` prints the counts by kind and the last 20 records; `doctor --clear-conflicts` truncates the file.
 
 ## 7. Two-clone test plan
 
