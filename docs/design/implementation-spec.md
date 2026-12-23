@@ -64,7 +64,7 @@ Consequences:
     .gitignore         .relate/  .relate.lock  .relate.writer  Wisp/  index.md  log.md
                        **/index.md   (relate also writes a per-label index, e.g. Issue/index.md)
     .gitattributes     *.md merge=rbd -text eol=lf
-    ontology.yaml      the committed vault ontology: the labels and relationship types (ADR 0007)
+    ontology.yaml      the committed vault ontology: the labels and relationship types (ADR 0007); first line `# rbd-ontology: <n>`, settled by `sync` itself (ADR 0011)
     Issue/<id>.md
     Gate/<id>.md
     Comment/<id>.md
@@ -186,38 +186,36 @@ Formulas, molecules, stale and lint come in the workflow milestone and are not s
 
 ## 6. Merge rules
 
-The `rbd` merge driver is registered by `init` in the clone's git config (`merge.rbd.driver = rbd merge-driver %O %A %B %P`); `.gitattributes` on the data branch selects it for `*.md`. It runs a three-way merge on the parsed note:
+Full rules, the field table and the measurements are in `docs/design/sync.md` (ADR 0011); this is the summary. The driver (`merge.rbd.driver = "<exe> merge-driver %O %A %B %P"`, registered by `init` and re-asserted by `sync` and `doctor`; `.gitattributes` on the branch selects it for `*.md`) runs a three-way merge. The base is required to know which side changed a field.
 
-- **Scalar property:** if only one side changed it, take that side. If both changed it, take the value from the side with the later `updated_at`, ties broken by the larger value so the result is deterministic, and append a record to `conflicts.jsonl`.
-- **Claim fields** (`claimed_by`, `claimed_at`): if both sides claimed, the earlier `claimed_at` wins and the loser is recorded as a conflict.
-- **Relationship lists:** set semantics. Result = entries added by either side, minus entries removed by either side. Entry properties follow the scalar rule.
-- **Body sections:** the scalar rule, per section.
-- **Deleted on one side, modified on the other:** keep the file (modification wins) and record a conflict.
-- **Both deleted:** deleted.
+- **Scalar property:** one side changed it: that side. Both: the later note-level `updated_at` wins, ties by the larger value, a record in `conflicts.jsonl`. `updated_at` itself is `max` of both and never a conflict. `status`, `closed_at` and `close_reason` (Gate: `state`, `checked_at`) are taken together.
+- **Claim fields:** one unit. A new claim beats a release; both claiming keeps the earlier `claimed_at` and records the loser. A claim with status `open` becomes `in_progress`; `in_progress` with no claim becomes `open`.
+- **Relationship lists and `labels`:** set semantics against the base: an entry is kept unless it was removed by either side; new entries from either side are kept; entry properties follow the scalar rule.
+- **Body sections:** the scalar rule per section.
+- **Same path added on both sides:** merged as one note; if the two differ in identity (`created_at`, `created_by`) it is an id collision: the earlier `created_at` keeps the identity and both originals go in the `id_collision` record.
+- **Delete versus modify:** git never calls the driver; sync keeps the modified file and records it. **Both deleted:** deleted.
 
-**Output form (ADR 0002, Spike 1).** The driver writes the merged note in relate's exact canonical form, because relate rewrites *every* note whose bytes differ from its own rendering at the next checkpoint that writes anything: LF line endings and a trailing newline; frontmatter keys in relate's order: `type` (the label) first, then every property sorted by name, `name` and the `type_property` mirror of our `type` property included, and no property is pulled to the front (the golden note `tests/golden/issue-note.md` is the reference, and the canonical-form test pins it); relationship keys sorted, entries sorted by target; values quoted only where YAML requires it; one blank line between the frontmatter and the body; `description` as the bare body and each further body property as a `## <name>` section. A relationship entry whose target has no note in the merge result is dropped and recorded as a conflict — a wikilink to a missing note makes a stub node in relate that no note describes.
-
-The driver never leaves conflict markers in a note: relate refuses to open a note that has them, naming the file and the line. If it cannot parse a file, it exits non-zero and `sync` stops with exit 6 and the file name.
+**Output form.** The driver parses the three notes and renders the result through relate (temp vaults and an explicit checkpoint), so the output is relate's exact canonical form (ADR 0002): relate rewrites *every* non-canonical note at the next checkpoint that writes anything. It never leaves conflict markers and never touches `%A` on failure; a note it cannot parse is exit 6 and sync stops naming the file. It does not check link targets: validation removes dangling links.
 
 ## 7. Sync and validation
 
-`rbd sync`:
+Details and the failure table: `docs/design/sync.md` section 3. `rbd sync`:
 
-1. Take the lock. Open and close the store so the vault is fully checkpointed.
-2. In `data/`: commit any changes (`rbd: <actor> <timestamp>`).
-3. `git fetch <remote> rbd-data`. If the branch does not exist remotely, create it from the local branch and push, then stop.
-4. Merge the remote branch. Notes differing on both sides go through the merge driver; a failure stops with exit 6.
-5. Reopen the store (relate loads the changed files; the WAL is clean because every command checkpoints), checkpoint explicitly, then run validation. Fix problems in place. The explicit checkpoint is what canonicalizes any note the merge drove past relate's format: relate rewrites every non-canonical note at a checkpoint that writes at all (≈19 ms each on APFS), and writes nothing when the notes are already canonical (ADR 0002). A pull that brought only canonical notes costs just the open — 73–85 ms for 2,000 notes, 286–319 ms for 10,000, whatever the number changed.
-6. Commit fixes, then push. If the push is rejected because the remote moved, repeat steps 3 to 6 once, then report.
-7. Release the lock and print a summary: notes added, changed, removed, conflicts recorded, validation fixes.
+1. (exclusive lock) Re-assert driver registration. Open and close the store. Resume at 4 if a merge is in progress. Commit any change in `data/` (`rbd: <actor> <timestamp>`).
+2. (no lock) `git fetch <remote> rbd-data`. No remote branch: push the local branch, stop. Unreachable: exit 7.
+3. (nothing) Nothing to merge when the remote tip is already in HEAD: go to 5.
+4. (exclusive lock) `git merge -X rename-threshold=100%`. Resolve what git leaves: modify/delete (keep the modified file) and `ontology.yaml` (rbd owns it, header `# rbd-ontology: <n>`). Any other unmerged path stops with exit 6 naming it. Normalise CRLF to LF. Reopen the store, run validation, **then** the explicit checkpoint, commit the merge.
+5. (no lock) `git push`. Rejected: repeat 2 to 5 once, then exit 4.
+6. Print the summary.
 
-**Validation** (also run by `doctor`):
+**Validation** (also run by `doctor`), in one transaction before the explicit checkpoint, every fix recorded in `conflicts.jsonl` and the summary:
 
-- Delete every node that has no note file on disk, with its edges, and report it in the summary. Relate does not remove a node whose note was deleted on disk when another note still links to it: the node survives as a property-less stub with its edges, and relate never writes a note for it. A wikilink to a note that does not exist makes such a stub at open too. Only validation makes a deleted note stay deleted (ADR 0002). This step is the safety net for every dangling link, because git merges a note that only one side changed without calling the merge driver, so a link to a deleted issue can arrive in a note the driver never saw. `sync` and `doctor` must both always run it.
-- Reject an edge from a durable issue to a wisp (delete it and report).
-- Detect BLOCKS and PARENT_OF cycles; report and leave the data unchanged.
-- Check ids against the id rule; report bad names.
-- Report an issue claimed by two assignees after merge (should not occur given the claim rule).
+- Delete every node with no note file on disk with its edges (ADR 0002 decision 4). The explicit checkpoint writes a note for a stub, so this must come first.
+- Delete an edge from a durable issue to a wisp.
+- Cycles over BLOCKS, WAITS_FOR and PARENT_OF: drop the edge with the latest `created_at` from each cycle until acyclic (never a dotted-id parent edge).
+- Two parents: keep the dotted parent, else the earliest edge; drop the others.
+- Claim consistency (the merge normalisation).
+- Report names that break the id rule.
 
 If `data/` has unmerged changes that git cannot resolve, `sync` leaves git's state alone and explains what to do. The repository's source branches are never touched.
 

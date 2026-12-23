@@ -47,3 +47,7 @@ Decision 1 says frontmatter keys are in the order `type`, `name`, then the rest 
 ## Amendment (2026-12-22, ADR 0007)
 
 The vault layout gains `ontology.yaml`, a committed product file that `rbd init` writes and relate reads as the vault's ontology declaration (ADR 0007). It is not a note and the merge driver does not touch it. The consequence above that the store layout is unchanged held when this ADR was accepted; ADR 0007 supersedes that point.
+
+## Amendment (2026-12-23, ADR 0011)
+
+Decision 2: the explicit checkpoint must come **after** validation has deleted the stub nodes, not before it. Measured on relate 1.7.0: an explicit checkpoint writes a property-less note for every stub node, after which "no note file" no longer identifies it. Decision 3: the driver does not check link targets (it sees one file, and a one-sided merge never calls it); validation removes dangling links.
