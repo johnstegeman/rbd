@@ -20,6 +20,7 @@ pub mod merge;
 pub mod prime;
 pub mod readiness;
 pub mod resolve;
+pub mod stats;
 pub mod store;
 pub mod sync;
 pub mod time;
@@ -77,6 +78,7 @@ pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
     ResolveRequest, Resolved, ResolvedBy, WhereOutput,
 };
+pub use stats::{stats, IssueCounts, Stats, WispCounts};
 pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, BODY_PROPERTIES};
 pub use sync::{
     settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,

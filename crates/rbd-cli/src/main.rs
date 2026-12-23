@@ -12,11 +12,12 @@ use rbd_core::{
     create_wisp, delete_wisp, dep_add, dep_list, dep_remove, forget, git_user_name, init_store,
     list_comments, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, sync_dry_run, sync_store,
-    update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config, Digest,
+    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
+    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config, Digest,
     DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
     InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, GATE_TYPES,
+    ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
+    GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -242,6 +243,8 @@ enum Command {
         #[arg(long, value_name = "N")]
         budget: Option<usize>,
     },
+    /// Print the store's counts: issues, ready and blocked work, gates, comments, memories and wisps.
+    Stats,
     /// Sync the store with its remote.
     Sync {
         /// Report what a sync would do without writing anything.
@@ -562,6 +565,7 @@ fn run() -> Result<(), Error> {
         Some(Command::Memories { query }) => cmd_memories(&cli, query.as_deref()),
         Some(Command::Forget { key }) => cmd_forget(&cli, key),
         Some(Command::Prime { lean, budget }) => cmd_prime(&cli, *lean, *budget),
+        Some(Command::Stats) => cmd_stats(&cli),
         Some(Command::MergeDriver {
             base,
             ours,
@@ -1013,6 +1017,19 @@ fn cmd_prime(cli: &Cli, lean: bool, budget: Option<usize>) -> Result<(), Error> 
         println!("{}", Envelope::success(&output).to_json());
     } else {
         print!("{}", output.text);
+    }
+    Ok(())
+}
+
+/// `rbd stats`: the store's counts, read-only under the shared lock in one
+/// read transaction. `--json` data is the whole `Stats`.
+fn cmd_stats(cli: &Cli) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let output = with_store_read(&where_out.data, stats)?;
+    if cli.json {
+        println!("{}", Envelope::success(&output).to_json());
+    } else {
+        print_stats(&output);
     }
     Ok(())
 }
@@ -1485,6 +1502,39 @@ fn print_gc(outcome: &GcOutcome) {
     } else {
         println!("deleted {} {noun}", outcome.deleted.len());
     }
+}
+
+/// The text form of `stats`: one `key: value` line per top-level field, the
+/// nested counts as `name=count` pairs (`by_type`'s types in key order).
+fn print_stats(stats: &Stats) {
+    println!(
+        "issues: open={} in_progress={} blocked={} deferred={} closed={} total={}",
+        stats.issues.open,
+        stats.issues.in_progress,
+        stats.issues.blocked,
+        stats.issues.deferred,
+        stats.issues.closed,
+        stats.issues.total
+    );
+    println!("ready: {}", stats.ready);
+    println!("blocked_by_reasons: {}", stats.blocked_by_reasons);
+    let pairs: Vec<String> = stats
+        .by_type
+        .iter()
+        .map(|(type_, count)| format!("{type_}={count}"))
+        .collect();
+    if pairs.is_empty() {
+        println!("by_type:");
+    } else {
+        println!("by_type: {}", pairs.join(" "));
+    }
+    println!("gates_pending: {}", stats.gates_pending);
+    println!("comments: {}", stats.comments);
+    println!("memories: {}", stats.memories);
+    println!(
+        "wisps: open={} closed={}",
+        stats.wisps.open, stats.wisps.closed
+    );
 }
 
 /// Clap's rendered error without its own `error: ` prefix, which `report`
