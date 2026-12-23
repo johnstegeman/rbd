@@ -46,15 +46,22 @@ fn open_options(mode: OpenMode) -> OpenOptions {
     }
 }
 
+/// Relate 1.7.0's `Display` for `relate::Error::Conflict`, the write-write
+/// conflict `map_relate_error` turns into an `Unexpected` message. The write
+/// path recognises it by this text to retry the whole command (spec section 8).
+const RELATE_WRITE_CONFLICT: &str = "write-write conflict";
+
 /// Map a relate error to the rbd error vocabulary: relate's lock is `Busy`
 /// (retryable), a missing store is `NotFound`, everything else is unexpected.
 pub(crate) fn map_relate_error(err: relate::Error) -> Error {
-    match err {
-        relate::Error::Locked(message) => Error::Busy(message),
-        relate::Error::StoreNotFound { detail } => {
-            Error::NotFound(detail.unwrap_or_else(|| "store not found".to_string()))
-        }
-        other => Error::Unexpected(other.to_string()),
+    match err.unlocated() {
+        relate::Error::Locked(message) => Error::Busy(message.clone()),
+        relate::Error::StoreNotFound { detail } => Error::NotFound(
+            detail
+                .clone()
+                .unwrap_or_else(|| "store not found".to_string()),
+        ),
+        _ => Error::Unexpected(err.to_string()),
     }
 }
 
@@ -112,18 +119,60 @@ impl Drop for Store {
     }
 }
 
+/// How many times a relate write-write conflict retries the whole command
+/// before the conflict is reported (spec section 8).
+const WRITE_CONFLICT_RETRIES: u32 = 3;
+
+/// How many times a read tries to rebuild a missing `.relate/` sidecar before
+/// giving up (design: docs/design/lock-and-claim.md section 3).
+const SIDECAR_REBUILDS: u32 = 2;
+
+/// True when `err` is relate's write-write conflict, which retries the whole
+/// command under the exclusive lock.
+fn is_write_conflict(err: &Error) -> bool {
+    matches!(err, Error::Unexpected(message) if message == RELATE_WRITE_CONFLICT)
+}
+
 /// Run `f` inside one writable transaction on the store at `data`, commit it,
 /// close the store so relate checkpoints its notes, and return `f`'s value.
 /// An error rolls the transaction back and leaves the store unchanged.
 ///
-/// Step 3's stub for the shape every mutation uses: open, one transaction,
-/// close. Step 5 replaces the TODO with the real `.rbd/lock`.
-pub fn with_store_write<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-    // TODO(step 5): hold the exclusive `.rbd/lock` from open to close.
-    let store = open_store(data, OpenMode::Writable)?;
+/// The whole command holds the exclusive `.rbd/lock` from before the open to
+/// after the close, on every exit path (the guard owns the open lock file and
+/// drops last). One wait deadline, taken at the start of the call, bounds
+/// every lock acquisition and every relate-`Locked` retry inside it. A relate
+/// write-write conflict retries the whole command up to
+/// [`WRITE_CONFLICT_RETRIES`] times with a short random delay.
+pub fn with_store_write<T>(
+    data: &Path,
+    mut f: impl FnMut(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let deadline = crate::lock::LockDeadline::start()?;
+    let mut retries = 0;
+    loop {
+        match write_once(data, &deadline, &mut f) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_write_conflict(&err) && retries < WRITE_CONFLICT_RETRIES => {
+                retries += 1;
+                crate::lock::sleep_short_random();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// One attempt of [`with_store_write`]: exclusive lock, open, one
+/// transaction, close, release.
+fn write_once<T>(
+    data: &Path,
+    deadline: &crate::lock::LockDeadline,
+    f: &mut impl FnMut(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let guard = crate::lock::exclusive(data, deadline)?;
+    let store = open_within(data, OpenMode::Writable, deadline)?;
     let mut conn = store.connect()?;
     conn.begin().map_err(map_relate_error)?;
-    match f(&mut conn) {
+    let value = match f(&mut conn) {
         Ok(value) => {
             if let Err(err) = conn.commit() {
                 let _ = conn.rollback();
@@ -131,22 +180,84 @@ pub fn with_store_write<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Resul
             }
             drop(conn);
             store.close()?;
-            Ok(value)
+            value
         }
         Err(err) => {
             let _ = conn.rollback();
-            Err(err)
+            // The store is dropped (nothing pending after the rollback) before
+            // the guard, its drop runs before the guard's.
+            return Err(err);
         }
+    };
+    drop(guard);
+    Ok(value)
+}
+
+/// Run `f` against a read-only open of the store at `data` under the shared
+/// `.rbd/lock`.
+///
+/// A missing `.relate/` sidecar (a fresh clone of the data branch, or after
+/// `doctor --fix`) cannot be read: relate's read-only open needs it. The read
+/// then drops its shared lock, takes the exclusive lock, opens the store
+/// writable once and closes it (this rebuilds the sidecar from the notes),
+/// and tries again with a fresh shared lock, at most [`SIDECAR_REBUILDS`]
+/// times. One wait deadline, taken at the start of the call, bounds all of
+/// it.
+pub fn with_store_read<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    let deadline = crate::lock::LockDeadline::start()?;
+    let mut rebuilds = 0;
+    loop {
+        let guard = crate::lock::shared(data, &deadline)?;
+        if !sidecar_exists(data) {
+            drop(guard);
+            if rebuilds >= SIDECAR_REBUILDS {
+                return Err(Error::Unexpected(format!(
+                    "the store at {} has no .relate sidecar and it could not be rebuilt",
+                    data.display()
+                )));
+            }
+            rebuilds += 1;
+            let rebuild_guard = crate::lock::exclusive(data, &deadline)?;
+            let store = open_within(data, OpenMode::Writable, &deadline)?;
+            store.close()?;
+            drop(rebuild_guard);
+            continue;
+        }
+        let store = open_within(data, OpenMode::ReadOnly, &deadline)?;
+        let mut conn = store.connect()?;
+        let value = f(&mut conn);
+        drop(conn);
+        store.close()?;
+        drop(guard);
+        return value;
     }
 }
 
-/// Run `f` against a read-only open of the store at `data`.
-pub fn with_store_read<T>(data: &Path, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-    // TODO(step 5): reads take the lock briefly too (spec section 8).
-    let store = open_store(data, OpenMode::ReadOnly)?;
-    let mut conn = store.connect()?;
-    let value = f(&mut conn);
-    drop(conn);
-    store.close()?;
-    value
+/// True when the relate sidecar directory exists under the data directory.
+fn sidecar_exists(data: &Path) -> bool {
+    data.join(".relate").is_dir()
+}
+
+/// Open the store at `data`, retrying relate's `Locked` (something outside
+/// rbd has the store open) inside the command's one wait deadline. A relate
+/// lock that outlasts the deadline is `Busy` (exit 5).
+fn open_within(data: &Path, mode: OpenMode, deadline: &crate::lock::LockDeadline) -> Result<Store> {
+    let mut sleep_ms = 10;
+    loop {
+        match open_store(data, mode) {
+            Ok(store) => return Ok(store),
+            Err(Error::Busy(message)) => {
+                if deadline.expired() {
+                    return Err(Error::Busy(format!(
+                        "the relate store at {} is locked by something outside rbd ({message}); gave up after {} ms",
+                        data.display(),
+                        deadline.wait_ms()
+                    )));
+                }
+                crate::lock::sleep_jittered(sleep_ms, deadline);
+                sleep_ms = (sleep_ms * 2).min(50);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }

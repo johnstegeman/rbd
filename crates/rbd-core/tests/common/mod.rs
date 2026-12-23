@@ -12,18 +12,21 @@ pub const NOW: &str = "2026-12-22T17:52:01.123Z";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A fresh, empty directory for one test's store, unique per call so tests in
-/// one binary can run in parallel.
+/// one binary can run in parallel. It is the `data` directory of its own
+/// store directory (`<root>/data`), so the store's lock file (`<root>/lock`,
+/// as `.rbd/lock` is for a real store) belongs to this test alone.
 pub fn temp_data(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let root = std::env::temp_dir().join(format!(
         "rbd-{tag}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     // A stale directory from a killed run with a recycled pid and counter would
     // otherwise be appended to.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create the temp store directory");
-    dir
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).expect("create the temp store directory");
+    data
 }
 
 /// One graph for [`build_graph`]: every list names ids, never validated.

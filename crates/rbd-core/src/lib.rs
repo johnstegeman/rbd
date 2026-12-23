@@ -1,6 +1,7 @@
 //! rbd-core: model, store access, readiness, claims, sync, merge and
 //! validation for rbd. Every operation lives here; `rbd-cli` and `rbd-mcp`
 //! are thin front ends.
+pub mod claims;
 pub mod config;
 pub mod deps;
 pub mod envelope;
@@ -9,11 +10,13 @@ mod git;
 pub mod ids;
 pub mod init;
 pub mod issues;
+pub mod lock;
 pub mod readiness;
 pub mod resolve;
 pub mod store;
 pub mod time;
 pub mod url;
+pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
 };
@@ -38,6 +41,10 @@ pub use issues::{
     show_issue, update_issue, Digest, EdgeRef, EdgeSides, Edges, FullIssue, IdMode, IssueUpdate,
     ListFilter, NewIssue, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES,
     UPDATABLE_STATUSES,
+};
+pub use lock::{
+    exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
+    DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
 };
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{

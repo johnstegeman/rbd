@@ -971,7 +971,7 @@ fn read_status(conn: &mut Connection, id: &str) -> Result<String> {
     Ok(row.first().and_then(opt_str).unwrap_or_default())
 }
 
-fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
+pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
     let rows = run(
         conn,
         "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, i.assignee",

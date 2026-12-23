@@ -16,6 +16,33 @@ run = "cargo build --workspace --release"
 description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network."
 run = "cargo fetch --locked && cargo test --workspace"
 
+[tasks.test-linux]
+description = "Run the test suite on Linux in Docker with the Rust version mise pins (the CI Linux leg, locally; needs Docker and the network for crates)."
+run = """
+set -eu
+version=$(grep '^rust = ' mise.toml | cut -d'"' -f2)
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/work -w /work \
+  "rust:$version" bash -c 'cargo fetch --locked && cargo test --workspace'
+"""
+
+[tasks.race50]
+description = "Step 5 acceptance: the 20-process claim race 50 consecutive times on this machine (macOS natively)."
+run = "RBD_RACE_RUNS=50 cargo test -p rbd-cli --test lock_and_claim twenty_processes_race -- --exact twenty_processes_race_to_claim_one_issue"
+
+[tasks.race50-linux]
+description = "Step 5 acceptance on Linux: the same 50 consecutive race runs in Docker with the Rust version mise pins."
+run = """
+set -eu
+version=$(grep '^rust = ' mise.toml | cut -d'"' -f2)
+docker run --rm \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -e RBD_RACE_RUNS=50 \
+  -v "$PWD":/work -w /work \
+  "rust:$version" bash -c 'cargo fetch --locked && cargo test -p rbd-cli --test lock_and_claim twenty_processes_race -- --exact twenty_processes_race_to_claim_one_issue'
+"""
+
 
 [tasks.perf-issues]
 description = "Step 3 acceptance: `rbd list` cold at 2,000 issues (release build) stays under 500 ms. Seeds 2,000 issues in one transaction and prints the measured time."

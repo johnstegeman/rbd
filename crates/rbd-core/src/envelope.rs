@@ -37,12 +37,15 @@ pub struct Success<T: Serialize> {
     pub data: T,
 }
 
-/// The error body of a failure envelope.
+/// The error body of a failure envelope (spec section 5, ADR 0010).
+/// `details` is omitted from the JSON when the error carries none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErrorBody {
     pub code: &'static str,
     pub message: String,
     pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// A failure envelope.
@@ -111,6 +114,38 @@ mod tests {
                     "code": "conflict",
                     "message": "already claimed",
                     "retryable": false
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_details_free_failure_serializes_exactly_as_before() {
+        // ADR 0010: existing errors keep their exact bytes; no `details` key.
+        let envelope = Envelope::failure(&Error::Validation("bad id".into()));
+        assert_eq!(
+            envelope.to_json(),
+            r#"{"ok":false,"error":{"code":"validation","message":"bad id","retryable":false}}"#
+        );
+        assert!(!envelope.to_json().contains("details"));
+    }
+
+    #[test]
+    fn a_failure_with_details_carries_them_inside_error() {
+        let err = Error::Conflict("issue rbd-a1b2 is claimed by ada".into())
+            .with_details(json!({"claimed_by": "ada", "claimed_at": "2026-12-22T17:52:01.123Z"}));
+        let envelope = Envelope::failure(&err);
+        let value: serde_json::Value =
+            serde_json::from_str(&envelope.to_json()).expect("valid JSON");
+        assert_eq!(
+            value,
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "conflict",
+                    "message": "issue rbd-a1b2 is claimed by ada",
+                    "retryable": false,
+                    "details": {"claimed_by": "ada", "claimed_at": "2026-12-22T17:52:01.123Z"}
                 }
             })
         );

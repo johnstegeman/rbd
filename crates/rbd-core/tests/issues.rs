@@ -5,11 +5,14 @@ use std::path::PathBuf;
 
 use rbd_core::{create_issue, show_issue, with_store_read, with_store_write, Error, NewIssue};
 
+/// The `data` directory of a fresh store directory, so the store's lock file
+/// (`<root>/lock`) belongs to this test alone.
 fn temp_data(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rbd-issues-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create the temp vault");
-    dir
+    let root = std::env::temp_dir().join(format!("rbd-issues-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).expect("create the temp vault");
+    data
 }
 
 fn text(value: &str) -> &str {

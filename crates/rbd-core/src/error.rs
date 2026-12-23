@@ -25,11 +25,37 @@ pub enum Error {
     /// A transport failure reaching the remote (ls-remote, fetch, push):
     /// exit 7, retryable.
     RemoteUnavailable(String),
+    /// One of the kinds above carrying a machine-readable `details` object in
+    /// the JSON failure envelope (ADR 0010). The exit code, code string,
+    /// retryability and message are the wrapped error's; text mode prints
+    /// only the message.
+    Detailed {
+        error: Box<Error>,
+        details: serde_json::Value,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Attach the `details` object this failure carries in the JSON envelope
+    /// (ADR 0010). Wrapping an already-detailed error keeps the new details.
+    pub fn with_details(self, details: serde_json::Value) -> Error {
+        Error::Detailed {
+            error: Box::new(self),
+            details,
+        }
+    }
+
+    /// The `details` object of the JSON failure envelope, when this error
+    /// carries one.
+    pub fn details(&self) -> Option<&serde_json::Value> {
+        match self {
+            Error::Detailed { details, .. } => Some(details),
+            _ => None,
+        }
+    }
+
     /// The process exit code for this error. This is the only mapping from an
     /// error to an exit code in the codebase.
     pub fn exit_code(&self) -> u8 {
@@ -41,6 +67,7 @@ impl Error {
             Error::Busy(_) => 5,
             Error::Validation(_) => 6,
             Error::RemoteUnavailable(_) => 7,
+            Error::Detailed { error, .. } => error.exit_code(),
         }
     }
 
@@ -54,13 +81,17 @@ impl Error {
             Error::Busy(_) => "busy",
             Error::Validation(_) => "validation",
             Error::RemoteUnavailable(_) => "remote_unavailable",
+            Error::Detailed { error, .. } => error.code(),
         }
     }
 
     /// True for `Busy` and `RemoteUnavailable`: those failures can succeed on a
     /// retry. Everything else is a deterministic refusal.
     pub fn retryable(&self) -> bool {
-        matches!(self, Error::Busy(_) | Error::RemoteUnavailable(_))
+        match self {
+            Error::Detailed { error, .. } => error.retryable(),
+            other => matches!(other, Error::Busy(_) | Error::RemoteUnavailable(_)),
+        }
     }
 
     /// The human-readable message.
@@ -73,15 +104,18 @@ impl Error {
             | Error::Busy(m)
             | Error::Validation(m)
             | Error::RemoteUnavailable(m) => m,
+            Error::Detailed { error, .. } => error.message(),
         }
     }
 
-    /// The error body carried in the JSON failure envelope.
+    /// The error body carried in the JSON failure envelope. `details` is
+    /// present only on an error that carries one.
     pub fn body(&self) -> ErrorBody {
         ErrorBody {
             code: self.code(),
             message: self.message().to_string(),
             retryable: self.retryable(),
+            details: self.details().cloned(),
         }
     }
 }
@@ -148,5 +182,31 @@ mod tests {
                 "remote_unavailable"
             ]
         );
+    }
+
+    #[test]
+    fn details_keep_the_wrapped_kinds_code_exit_and_message() {
+        let plain = Error::Conflict("already claimed".into());
+        let detailed = plain
+            .clone()
+            .with_details(serde_json::json!({"claimed_by": "ada"}));
+        assert_eq!(detailed.exit_code(), 4);
+        assert_eq!(detailed.code(), "conflict");
+        assert!(!detailed.retryable());
+        assert_eq!(detailed.message(), "already claimed");
+        assert_eq!(detailed.to_string(), "already claimed");
+        assert_eq!(
+            detailed.details(),
+            Some(&serde_json::json!({"claimed_by": "ada"}))
+        );
+        assert_eq!(
+            plain.details(),
+            None,
+            "an undetailed error carries no details"
+        );
+
+        let busy = Error::Busy("timeout".into()).with_details(serde_json::json!({}));
+        assert_eq!(busy.exit_code(), 5);
+        assert!(busy.retryable());
     }
 }

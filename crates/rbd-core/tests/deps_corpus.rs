@@ -252,7 +252,7 @@ fn force_edge(data: &Path, from: &str, type_: &str, to: &str) -> String {
     params.insert("a".to_string(), relate::Value::String(from.into()));
     params.insert("b".to_string(), relate::Value::String(to.into()));
     with_store_write(data, move |conn| {
-        conn.query_with_params(&cypher, params)
+        conn.query_with_params(&cypher, params.clone())
             .map_err(|err| Error::Unexpected(err.to_string()))?;
         Ok(())
     })
@@ -270,7 +270,7 @@ fn remove_edge(data: &Path, from: &str, type_: &str, to: &str) {
     params.insert("a".to_string(), relate::Value::String(from.into()));
     params.insert("b".to_string(), relate::Value::String(to.into()));
     with_store_write(data, move |conn| {
-        conn.query_with_params(&cypher, params)
+        conn.query_with_params(&cypher, params.clone())
             .map_err(|err| Error::Unexpected(err.to_string()))?;
         Ok(())
     })

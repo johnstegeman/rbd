@@ -6,11 +6,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    blocked_issues, close_issue, create_issue, dep_add, dep_list, dep_remove, git_user_name,
-    init_store, list_issues, now_rfc3339_millis, ready_issues, reopen_issue, resolve_actor,
-    resolve_store, show_issue, update_issue, with_store_read, with_store_write, Digest, EdgeRef,
-    Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
-    ResolveRequest, WhereOutput,
+    blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove,
+    git_user_name, init_store, list_issues, now_rfc3339_millis, ready_issues, release_issue,
+    reopen_issue, resolve_actor, resolve_store, show_issue, update_issue, with_store_read,
+    with_store_write, Digest, EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome,
+    IssueUpdate, ListFilter, NewIssue, ResolveRequest, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -156,9 +156,23 @@ enum Command {
         reason: Option<String>,
     },
     /// Reopen a closed issue.
+    /// Reopen a closed issue.
     Reopen {
         /// The issue id.
         id: String,
+    },
+    /// Claim an open, ready issue for this actor.
+    Claim {
+        /// The issue id.
+        id: String,
+    },
+    /// Release a claim and set the issue back to open.
+    Release {
+        /// The issue id.
+        id: String,
+        /// Release another actor's claim.
+        #[arg(long)]
+        force: bool,
     },
     /// Add, remove or list dependency edges.
     Dep {
@@ -293,6 +307,8 @@ fn run() -> Result<(), Error> {
         ),
         Some(Command::Close { id, reason }) => cmd_close(&cli, id, reason.clone()),
         Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
+        Some(Command::Claim { id }) => cmd_claim(&cli, id),
+        Some(Command::Release { id, force }) => cmd_release(&cli, id, *force),
         Some(Command::Dep { command }) => match command {
             DepCommand::Add { from, type_, to } => cmd_dep_add(&cli, from, type_, to),
             DepCommand::Rm { from, type_, to } => cmd_dep_rm(&cli, from, type_, to),
@@ -446,6 +462,42 @@ fn cmd_reopen(cli: &Cli, id: &str) -> Result<(), Error> {
         println!("{}", Envelope::success(&digest).to_json());
     } else {
         println!("reopened {}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd claim`: one transaction under the exclusive lock. `--json` data is the
+/// digest plus `changed`; text says whether the claim was new. The failure
+/// message names the holder; the JSON error carries `details` (ADR 0010).
+fn cmd_claim(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let result = with_store_write(&where_out.data, |conn| claim_issue(conn, id, &actor, &now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&result).to_json());
+    } else if result.changed {
+        println!("claimed {}", result.digest.id);
+    } else {
+        println!("already claimed {}", result.digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd release`: one transaction under the exclusive lock.
+fn cmd_release(cli: &Cli, id: &str, force: bool) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let result = with_store_write(&where_out.data, |conn| {
+        release_issue(conn, id, &actor, force, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&result).to_json());
+    } else if result.changed {
+        println!("released {}", result.digest.id);
+    } else {
+        println!("not claimed {}", result.digest.id);
     }
     Ok(())
 }

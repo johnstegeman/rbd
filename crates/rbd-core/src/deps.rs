@@ -191,8 +191,8 @@ pub fn dep_add(
     now: &str,
 ) -> Result<DepEdge> {
     check_dep_type(type_)?;
-    let from = resolve_endpoint(conn, from, IdMode::Write)?;
-    let to = resolve_endpoint(conn, to, IdMode::Write)?;
+    let from = resolve_endpoint(conn, from, IdMode::Write, "dependency commands")?;
+    let to = resolve_endpoint(conn, to, IdMode::Write, "dependency commands")?;
     if from == to && matches!(type_, "related" | "discovered_from") {
         return Err(Error::Validation(format!(
             "cannot link {to} to itself with {type_}"
@@ -268,8 +268,8 @@ pub fn dep_remove(
     now: &str,
 ) -> Result<DepEdge> {
     check_dep_type(type_)?;
-    let from = resolve_endpoint(conn, from, IdMode::Write)?;
-    let to = resolve_endpoint(conn, to, IdMode::Write)?;
+    let from = resolve_endpoint(conn, from, IdMode::Write, "dependency commands")?;
+    let to = resolve_endpoint(conn, to, IdMode::Write, "dependency commands")?;
     let label = edge_label(type_);
     if !edge_exists(conn, label, &from, &to)? {
         return Err(Error::NotFound(format!(
@@ -304,7 +304,7 @@ pub fn dep_remove(
 /// The `edges` object of one issue, the same shape `show` carries. A Wisp id
 /// is exit 6, like the other dependency commands.
 pub fn dep_list(conn: &mut Connection, id: &str) -> Result<Edges> {
-    let id = resolve_endpoint(conn, id, IdMode::Read)?;
+    let id = resolve_endpoint(conn, id, IdMode::Read, "dependency commands")?;
     read_edges(conn, &id)
 }
 
@@ -337,11 +337,18 @@ pub fn parent_edges(conn: &mut Connection) -> Result<Vec<(String, String)>> {
     )
 }
 
-/// Resolve one endpoint of a dependency command against label `Issue` and
-/// label `Wisp`. A Wisp is exit 6 with the resolved Wisp id; a node that is
-/// neither (a Gate, an unknown id) is exit 3. The matching rules are those of
-/// [`crate::issues::resolve_issue_id`], applied over both labels.
-pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode) -> Result<String> {
+/// Resolve one endpoint of a command against label `Issue` and label `Wisp`.
+/// A Wisp is exit 6 with the resolved Wisp id; a node that is neither (a
+/// Gate, an unknown id) is exit 3. The matching rules are those of
+/// [`crate::issues::resolve_issue_id`], applied over both labels. `what` names
+/// the commands in the Wisp refusal (`dependency commands`, `claim and
+/// release`).
+pub(crate) fn resolve_endpoint(
+    conn: &mut Connection,
+    input: &str,
+    mode: IdMode,
+    what: &str,
+) -> Result<String> {
     let needle = input.to_ascii_lowercase();
     if let Some(why) = id_shape_reason(&needle) {
         return Err(Error::Validation(format!("invalid id {input:?}: {why}")));
@@ -371,15 +378,13 @@ pub(crate) fn resolve_endpoint(conn: &mut Connection, input: &str, mode: IdMode)
     // A node labelled both `:Issue` and `:Wisp` is treated as the Issue, so an
     // Issue id wins over a Wisp id.
     if !issues.contains(&id) && wisps.contains(&id) {
-        return Err(wisp_endpoint_error(&id));
+        return Err(wisp_endpoint_error(&id, what));
     }
     Ok(id)
 }
 
-fn wisp_endpoint_error(id: &str) -> Error {
-    Error::Validation(format!(
-        "{id} is a wisp; dependency commands apply to issues only"
-    ))
+fn wisp_endpoint_error(id: &str, what: &str) -> Error {
+    Error::Validation(format!("{id} is a wisp; {what} apply to issues only"))
 }
 
 fn check_dep_type(type_: &str) -> Result<()> {
