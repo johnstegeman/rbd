@@ -8,14 +8,15 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, close_issue, create_issue, dep_add,
-    dep_list, dep_remove, forget, git_user_name, init_store, list_comments, list_gates,
-    list_issues, list_memories, now_rfc3339_millis, ready_issues, recall, release_issue, remember,
-    reopen_issue, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
-    sync_dry_run, sync_store, update_issue, with_store_read, with_store_write, Comment, Config,
-    Digest, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest, SyncOptions, SyncOutcome,
-    WhereOutput, GATE_TYPES,
+    add_comment, add_gate, blocked_issues, claim_issue, close_issue, close_wisp, create_issue,
+    create_wisp, delete_wisp, dep_add, dep_list, dep_remove, forget, git_user_name, init_store,
+    list_comments, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis,
+    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
+    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, sync_dry_run, sync_store,
+    update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config, Digest,
+    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
+    InitOutcome, IssueUpdate, ListFilter, NewIssue, PromoteOutcome, ResolveRequest, SyncOptions,
+    SyncOutcome, WhereOutput, Wisp, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -196,6 +197,11 @@ enum Command {
         #[command(subcommand)]
         command: GateCommand,
     },
+    /// Create, list, show, close, promote, delete or gc local-only scratch issues (wisps).
+    Wisp {
+        #[command(subcommand)]
+        command: WispCommand,
+    },
     /// List the open issues that are ready to pick up.
     Ready {
         /// Stop after this many issues.
@@ -310,6 +316,79 @@ enum GateCommand {
     Resolve {
         /// The gate id.
         gate_id: String,
+    },
+}
+#[derive(Subcommand)]
+enum WispCommand {
+    /// Create a wisp; the text form prints its id.
+    Create {
+        /// The wisp title.
+        title: String,
+        /// The wisp type: task, bug, feature, epic or chore.
+        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+        /// The priority, 0 (highest) to 4 (lowest).
+        #[arg(short = 'p', long, value_name = "N")]
+        priority: Option<i64>,
+        /// The body text; `-` reads it from stdin.
+        #[arg(short = 'd', long = "description", value_name = "TEXT")]
+        description: Option<String>,
+        /// The design section; `-` reads it from stdin.
+        #[arg(long, value_name = "TEXT")]
+        design: Option<String>,
+        /// The acceptance criteria section; `-` reads it from stdin.
+        #[arg(long, value_name = "TEXT")]
+        acceptance: Option<String>,
+        /// The notes section; `-` reads it from stdin.
+        #[arg(long, value_name = "TEXT")]
+        notes: Option<String>,
+        /// Add a label (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+    },
+    /// List wisp digests.
+    List {
+        /// Include closed wisps.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one wisp in full.
+    Show {
+        /// The wisp id.
+        id: String,
+    },
+    /// Close a wisp (a closed wisp is a no-op success).
+    Close {
+        /// The wisp id.
+        id: String,
+        /// Why the wisp is closed; `-` reads it from stdin.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Promote a wisp to a durable issue.
+    Promote {
+        /// The wisp id.
+        id: String,
+    },
+    /// Delete a wisp and its note.
+    Delete {
+        /// The wisp id.
+        id: String,
+        /// Confirm the deletion.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete old wisps (a dry run unless --force).
+    Gc {
+        /// How old a wisp must be to qualify: `<n>m`, `<n>h` or `<n>d`.
+        #[arg(long, value_name = "AGE", default_value = "24h")]
+        age: String,
+        /// Also consider open wisps old enough by `updated_at`.
+        #[arg(long)]
+        abandoned: bool,
+        /// Delete the candidates instead of reporting them.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -430,6 +509,42 @@ fn run() -> Result<(), Error> {
             } => cmd_gate_add(&cli, issue, reason.as_deref(), type_.as_deref()),
             GateCommand::List { issue, all } => cmd_gate_list(&cli, issue.as_deref(), *all),
             GateCommand::Resolve { gate_id } => cmd_gate_resolve(&cli, gate_id),
+        },
+        Some(Command::Wisp { command }) => match command {
+            WispCommand::Create {
+                title,
+                type_,
+                priority,
+                description,
+                design,
+                acceptance,
+                notes,
+                labels,
+            } => cmd_wisp_create(
+                &cli,
+                NewIssue {
+                    title: title.clone(),
+                    type_: type_.clone(),
+                    priority: *priority,
+                    description: description.clone(),
+                    design: design.clone(),
+                    acceptance: acceptance.clone(),
+                    notes: notes.clone(),
+                    parent: None,
+                    labels: labels.clone(),
+                    external_ref: None,
+                },
+            ),
+            WispCommand::List { all } => cmd_wisp_list(&cli, *all),
+            WispCommand::Show { id } => cmd_wisp_show(&cli, id),
+            WispCommand::Close { id, reason } => cmd_wisp_close(&cli, id, reason.clone()),
+            WispCommand::Promote { id } => cmd_wisp_promote(&cli, id),
+            WispCommand::Delete { id, yes } => cmd_wisp_delete(&cli, id, *yes),
+            WispCommand::Gc {
+                age,
+                abandoned,
+                force,
+            } => cmd_wisp_gc(&cli, age, *abandoned, *force),
         },
         Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
         Some(Command::Blocked) => cmd_blocked(&cli),
@@ -866,6 +981,173 @@ fn cmd_forget(cli: &Cli, key: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// `rbd wisp create`: one transaction under the exclusive lock; the text form
+/// prints the id, `--json` the digest. The free-text flags accept `-` for
+/// stdin.
+fn cmd_wisp_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let description = opt_read_text(new.description)?;
+    let design = opt_read_text(new.design)?;
+    let acceptance = opt_read_text(new.acceptance)?;
+    let notes = opt_read_text(new.notes)?;
+    let new = NewIssue {
+        title: new.title,
+        type_: new.type_,
+        priority: new.priority,
+        description,
+        design,
+        acceptance,
+        notes,
+        parent: None,
+        labels: new.labels,
+        external_ref: None,
+    };
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| {
+        create_wisp(conn, &new, &where_out.prefix, &actor, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("{}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd wisp list`: digest rows, closed wisps only with `--all`.
+fn cmd_wisp_list(cli: &Cli, all: bool) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let wisps = with_store_read(&where_out.data, |conn| list_wisps(conn, all))?;
+    if cli.json {
+        println!("{}", Envelope::success(&wisps).to_json());
+    } else {
+        for digest in &wisps {
+            print_digest_line(digest);
+        }
+    }
+    Ok(())
+}
+
+/// `rbd wisp show`: the full wisp.
+fn cmd_wisp_show(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let wisp = with_store_read(&where_out.data, |conn| show_wisp(conn, id))?;
+    if cli.json {
+        println!("{}", Envelope::success(&wisp).to_json());
+    } else {
+        print_wisp(&wisp);
+    }
+    Ok(())
+}
+
+/// `rbd wisp close`: one transaction; closing a closed wisp writes nothing.
+fn cmd_wisp_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let reason = opt_read_text(reason)?;
+    let now = now_rfc3339_millis();
+    let digest = with_store_write(&where_out.data, |conn| {
+        close_wisp(conn, id, reason.as_deref(), &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&digest).to_json());
+    } else {
+        println!("closed {}", digest.id);
+    }
+    Ok(())
+}
+
+/// `rbd wisp promote`: one transaction; the text form is `<wisp> -> <issue>`.
+fn cmd_wisp_promote(cli: &Cli, id: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let outcome: PromoteOutcome = with_store_write(&where_out.data, |conn| {
+        promote_wisp(conn, &where_out.data, id, &where_out.prefix, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        println!("{} -> {}", outcome.wisp, outcome.issue);
+    }
+    Ok(())
+}
+
+/// `rbd wisp delete`: without `--yes` it is a usage error (exit 2) and
+/// nothing is touched.
+fn cmd_wisp_delete(cli: &Cli, id: &str, yes: bool) -> Result<(), Error> {
+    if !yes {
+        return Err(Error::Usage(
+            "wisp delete removes a wisp and its note; pass --yes to confirm".to_string(),
+        ));
+    }
+    let where_out = resolved(cli)?;
+    with_store_write(&where_out.data, |conn| {
+        delete_wisp(conn, &where_out.data, id)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&()).to_json());
+    } else {
+        println!("deleted {id}");
+    }
+    Ok(())
+}
+
+/// `rbd wisp gc`: a dry run under the shared lock unless `--force` takes the
+/// exclusive lock and deletes the candidates.
+fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Result<(), Error> {
+    let age = parse_age(age_text)?;
+    let where_out = resolved(cli)?;
+    let now = now_rfc3339_millis();
+    let mut outcome: GcOutcome = if force {
+        with_store_write(&where_out.data, |conn| {
+            wisp_gc(conn, &where_out.data, age, abandoned, true, &now)
+        })?
+    } else {
+        with_store_read(&where_out.data, |conn| {
+            wisp_gc(conn, &where_out.data, age, abandoned, false, &now)
+        })?
+    };
+    // The JSON echoes the `--age` argument exactly.
+    outcome.age = age_text.to_string();
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        print_gc(&outcome);
+    }
+    Ok(())
+}
+
+/// Parse a `wisp gc --age` value: `<n>m`, `<n>h` or `<n>d`; anything else is
+/// a usage error (exit 2).
+fn parse_age(text: &str) -> Result<std::time::Duration, Error> {
+    let invalid = || {
+        Error::Usage(format!(
+            "invalid --age {text:?}; expected <n>m, <n>h or <n>d"
+        ))
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let per_second: u64 = match bytes[bytes.len() - 1] {
+        b'm' => 60,
+        b'h' => 3_600,
+        b'd' => 86_400,
+        _ => return Err(invalid()),
+    };
+    let count: u64 = text[..bytes.len() - 1].parse().map_err(|_| invalid())?;
+    let seconds = count.checked_mul(per_second).ok_or_else(invalid)?;
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+/// The free-text argument helper for an optional flag: `-` reads stdin.
+fn opt_read_text(value: Option<String>) -> Result<Option<String>, Error> {
+    match value {
+        Some(text) => Ok(Some(read_text(&text)?)),
+        None => Ok(None),
+    }
+}
+
 /// A free-text argument: `-` reads all of stdin as UTF-8, keeping any trailing
 /// newline as given (section 1); anything else is the text itself.
 fn read_text(arg: &str) -> Result<String, Error> {
@@ -1110,6 +1392,62 @@ fn print_comment(comment: &Comment) {
     println!("{} {}: {}", comment.created_at, comment.author, first);
     for line in comment.text.lines() {
         println!("  {line}");
+    }
+}
+/// The text form of `wisp show`: one `label: value` line per set property,
+/// then the body sections.
+fn print_wisp(wisp: &Wisp) {
+    println!("id: {}", wisp.id);
+    println!("title: {}", wisp.title);
+    println!("status: {}", wisp.status);
+    println!("priority: {}", wisp.priority);
+    println!("type: {}", wisp.type_);
+    if let Some(value) = &wisp.assignee {
+        println!("assignee: {value}");
+    }
+    if !wisp.labels.is_empty() {
+        println!("labels: {}", wisp.labels.join(", "));
+    }
+    println!("created_by: {}", wisp.created_by);
+    println!("created_at: {}", wisp.created_at);
+    println!("updated_at: {}", wisp.updated_at);
+    if let Some(value) = &wisp.closed_at {
+        println!("closed_at: {value}");
+    }
+    if let Some(value) = &wisp.close_reason {
+        println!("close_reason: {value}");
+    }
+    if let Some(value) = &wisp.external_ref {
+        println!("external_ref: {value}");
+    }
+    if let Some(text) = &wisp.description {
+        println!("\n{text}");
+    }
+    for (name, value) in [
+        ("design", &wisp.design),
+        ("acceptance", &wisp.acceptance),
+        ("notes", &wisp.notes),
+    ] {
+        if let Some(text) = value {
+            println!("\n## {name}\n\n{text}");
+        }
+    }
+}
+
+/// The text form of `wisp gc`: the candidate ids, then a summary line.
+fn print_gc(outcome: &GcOutcome) {
+    for id in &outcome.candidates {
+        println!("{id}");
+    }
+    let noun = if outcome.candidates.len() == 1 {
+        "wisp"
+    } else {
+        "wisps"
+    };
+    if outcome.dry_run {
+        println!("dry run: would delete {} {noun}", outcome.candidates.len());
+    } else {
+        println!("deleted {} {noun}", outcome.deleted.len());
     }
 }
 

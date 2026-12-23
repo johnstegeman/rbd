@@ -246,14 +246,14 @@ pub(crate) fn opt_str(value: &Value) -> Option<String> {
     }
 }
 
-fn opt_i64(value: &Value) -> Option<i64> {
+pub(crate) fn opt_i64(value: &Value) -> Option<i64> {
     match value {
         Value::Int(i) => Some(*i),
         _ => None,
     }
 }
 
-fn list_of_strings(value: &Value) -> Vec<String> {
+pub(crate) fn list_of_strings(value: &Value) -> Vec<String> {
     match value {
         Value::List(items) => items.iter().filter_map(opt_str).collect(),
         _ => Vec::new(),
@@ -269,14 +269,14 @@ pub(crate) fn run(
         .map_err(map_relate_error)
 }
 
-fn validate_title(title: &str) -> Result<()> {
+pub(crate) fn validate_title(title: &str) -> Result<()> {
     if title.trim().is_empty() {
         return Err(Error::Validation("title must not be empty".to_string()));
     }
     Ok(())
 }
 
-fn check_type(value: &str) -> Result<()> {
+pub(crate) fn check_type(value: &str) -> Result<()> {
     if TYPES.contains(&value) {
         Ok(())
     } else {
@@ -289,7 +289,9 @@ fn check_type(value: &str) -> Result<()> {
 
 /// Labels are stored sorted and deduplicated, and an empty label is refused,
 /// so `create` and `update` produce the same list for the same labels.
-fn normalise_labels<'a>(labels: impl IntoIterator<Item = &'a String>) -> Result<Vec<String>> {
+pub(crate) fn normalise_labels<'a>(
+    labels: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<String>> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     for label in labels {
         if label.trim().is_empty() {
@@ -299,7 +301,7 @@ fn normalise_labels<'a>(labels: impl IntoIterator<Item = &'a String>) -> Result<
     }
     Ok(set.into_iter().collect())
 }
-fn check_priority(priority: i64) -> Result<()> {
+pub(crate) fn check_priority(priority: i64) -> Result<()> {
     if (0..=4).contains(&priority) {
         Ok(())
     } else {

@@ -24,6 +24,7 @@ pub mod sync;
 pub mod time;
 pub mod url;
 pub mod validate;
+pub mod wisps;
 pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use comments::{add_comment, list_comments, Comment, MAX_COMMENT_BYTES};
 pub use config::{
@@ -78,3 +79,7 @@ pub use sync::{
 pub use time::{format_rfc3339_millis, now_rfc3339_millis};
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
+pub use wisps::{
+    close_wisp, create_wisp, delete_wisp, list_wisps, promote_wisp, show_wisp, wisp_gc, GcOutcome,
+    PromoteOutcome, Wisp,
+};
