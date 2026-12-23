@@ -1,0 +1,565 @@
+//! Note snapshots through relate (design section 2.6): [`read_note`] reads a
+//! note file into a [`Note`] and [`render_note`] renders a [`Note`] back to
+//! relate's canonical bytes. Both go through a throwaway relate vault with the
+//! store's ontology and body-property configuration, so relate parses and
+//! relate renders — no YAML is read or written here, and a relate upgrade that
+//! changes the note format changes this module with it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use relate::{Value, ValueMap};
+
+use crate::error::{Error, Result};
+use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
+use crate::merge::{Note, Prop};
+use crate::store::{open_store, OpenMode};
+
+/// The label directories rbd writes. A note anywhere else is not an rbd note,
+/// so the driver refuses it instead of merging a note the store would not
+/// load (design 2.6, step 4).
+const LABELS: [&str; 5] = ["Issue", "Gate", "Comment", "Memory", "Wisp"];
+
+/// Distinguishes the temp vaults of concurrent calls in one process.
+static NEXT_VAULT: AtomicU64 = AtomicU64::new(0);
+
+/// A throwaway relate vault holding one note, removed when it drops. It
+/// carries the committed ontology, so relate classifies the note's frontmatter
+/// keys and links exactly as it does in the store.
+struct TempVault {
+    path: PathBuf,
+}
+
+impl TempVault {
+    fn new(tag: &str) -> Result<TempVault> {
+        let path = std::env::temp_dir().join(format!(
+            "rbd-driver-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_VAULT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).map_err(|err| {
+            Error::Unexpected(format!(
+                "cannot create the driver's temp vault {}: {err}",
+                path.display()
+            ))
+        })?;
+        let ontology = path.join(ONTOLOGY_FILE);
+        std::fs::write(&ontology, DATA_ONTOLOGY).map_err(|err| {
+            Error::Unexpected(format!("cannot write {}: {err}", ontology.display()))
+        })?;
+        Ok(TempVault { path })
+    }
+
+    /// Where the note with `label` and `name` lives in this vault.
+    fn note_path(&self, label: &str, name: &str) -> PathBuf {
+        self.path.join(label).join(format!("{name}.md"))
+    }
+}
+
+impl Drop for TempVault {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Read one note into a [`Note`].
+///
+/// `file` is the note's bytes on disk (one of git's `%O`, `%A`, `%B`) and
+/// `rel` its vault-relative path (`%P`, e.g. `Issue/rbd-oi4.md`), which gives
+/// the note's label and id. The bytes are copied into a fresh temp vault at
+/// `rel`, opened with relate, and the node's properties and outgoing
+/// relationships are read back through Cypher. A note relate will not read —
+/// a parse failure, or conflict markers, which relate only notices in the
+/// frontmatter — and a label directory rbd does not use are
+/// `Error::Validation` naming `rel` (the driver's exit 6, design 2.6 step 4).
+///
+/// Each edge is keyed by `(relationship type, "<Label>/<name>")`, built from
+/// the target node's own label and name as relate read them: the target's
+/// label is never defaulted.
+pub fn read_note(file: &Path, rel: &Path) -> Result<Note> {
+    let (label, name) = note_identity(rel)?;
+    let bytes = std::fs::read(file)
+        .map_err(|err| Error::Validation(format!("cannot read note {}: {err}", rel.display())))?;
+    if has_conflict_markers(&bytes) {
+        return Err(Error::Validation(format!(
+            "note {} has git conflict markers; resolve the conflict by hand",
+            rel.display()
+        )));
+    }
+
+    let vault = TempVault::new("read")?;
+    let copy = vault.note_path(&label, &name);
+    if let Some(parent) = copy.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            Error::Unexpected(format!("cannot create {}: {err}", parent.display()))
+        })?;
+    }
+    std::fs::write(&copy, &bytes)
+        .map_err(|err| Error::Unexpected(format!("cannot write {}: {err}", copy.display())))?;
+
+    // Writable, not read-only: relate's read-only open needs the `.relate`
+    // sidecar that only a writable open builds. Nothing is pending here, so
+    // close writes nothing and the note's bytes are untouched.
+    let store = open_store(&vault.path, OpenMode::Writable)
+        .map_err(|err| unreadable(rel, &err.to_string()))?;
+    let mut conn = store
+        .connect()
+        .map_err(|err| unreadable(rel, &err.to_string()))?;
+
+    let rows = conn
+        .query_with_params(
+            &format!("MATCH (n:{label} {{name: $name}}) RETURN properties(n)"),
+            params(&[("name", text(&name))]),
+        )
+        .map_err(|err| unreadable(rel, &err.to_string()))?;
+    let row = rows.rows.first().ok_or_else(|| {
+        Error::Validation(format!(
+            "note {} has no {label} node named {name}",
+            rel.display()
+        ))
+    })?;
+    let mut props = BTreeMap::new();
+    match row.first() {
+        Some(Value::Map(map)) => {
+            for (key, value) in map.iter() {
+                if key == "name" {
+                    continue;
+                }
+                props.insert(
+                    key.clone(),
+                    prop_from_value(value, rel, &format!("property `{key}`"))?,
+                );
+            }
+        }
+        other => {
+            return Err(unreadable(
+                rel,
+                &format!("expected the node's property map, got {other:?}"),
+            ))
+        }
+    }
+
+    let rows = conn
+        .query_with_params(
+            &format!(
+                "MATCH (n:{label} {{name: $name}})-[r]->(t) \
+                 RETURN type(r), labels(t), t.name, properties(r)"
+            ),
+            params(&[("name", text(&name))]),
+        )
+        .map_err(|err| unreadable(rel, &err.to_string()))?;
+    let mut edges: BTreeMap<(String, String), BTreeMap<String, Prop>> = BTreeMap::new();
+    for row in &rows.rows {
+        let edge_type = row
+            .first()
+            .and_then(opt_str)
+            .ok_or_else(|| unreadable(rel, "an outgoing edge has no type"))?;
+        let target = target_ref(row.get(1), row.get(2), rel, &edge_type)?;
+        let mut edge_props = BTreeMap::new();
+        match row.get(3) {
+            Some(Value::Map(map)) => {
+                for (key, value) in map.iter() {
+                    edge_props.insert(
+                        key.clone(),
+                        prop_from_value(
+                            value,
+                            rel,
+                            &format!("the {edge_type} edge's property `{key}`"),
+                        )?,
+                    );
+                }
+            }
+            Some(Value::Null) | None => {}
+            other => {
+                return Err(unreadable(
+                    rel,
+                    &format!("expected the edge's property map, got {other:?}"),
+                ))
+            }
+        }
+        let key = (edge_type, target);
+        if let Some(existing) = edges.get(&key) {
+            if existing != &edge_props {
+                return Err(Error::Validation(format!(
+                    "note {} has two {} edges to {} with different properties",
+                    rel.display(),
+                    key.0,
+                    key.1
+                )));
+            }
+            continue;
+        }
+        edges.insert(key, edge_props);
+    }
+
+    drop(conn);
+    store
+        .close()
+        .map_err(|err| unreadable(rel, &err.to_string()))?;
+    Ok(Note {
+        label,
+        name,
+        props,
+        edges,
+    })
+}
+
+/// Render one [`Note`] to the bytes relate writes for it.
+///
+/// The note is created in a fresh temp vault by Cypher — its label and `name`,
+/// every property as a query parameter, each edge's target as a property-less
+/// node of the label its target ref names and each edge with its properties —
+/// then explicitly checkpointed, which is what writes relate's canonical form
+/// (design 2.6, step 3). The bytes of the one note file relate wrote are the
+/// result.
+pub fn render_note(note: &Note) -> Result<Vec<u8>> {
+    let shown = format!("{}/{}.md", note.label, note.name);
+    if !LABELS.contains(&note.label.as_str()) {
+        return Err(Error::Validation(format!(
+            "cannot render {shown}: rbd's labels are {}",
+            LABELS.join(", ")
+        )));
+    }
+
+    let vault = TempVault::new("render")?;
+    let mut store = open_store(&vault.path, OpenMode::Writable)
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+    let mut conn = store
+        .connect()
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+    conn.begin()
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+
+    // `name` is the note's identity, never a property: a `name` key in the
+    // map would only fight the note's own id.
+    let mut node_props = ValueMap::new();
+    for (key, prop) in &note.props {
+        if key == "name" {
+            continue;
+        }
+        node_props.insert(key.clone(), prop_to_value(prop));
+    }
+    let create_node = if node_props.is_empty() {
+        format!("CREATE (n:{} {{name: $name}})", note.label)
+    } else {
+        format!("CREATE (n:{} {{name: $name}}) SET n += $props", note.label)
+    };
+    let bound = params(&[
+        ("name", text(&note.name)),
+        ("props", Value::Map(Arc::new(node_props))),
+    ]);
+    conn.query_with_params(&create_node, bound)
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+
+    for ((edge_type, target), edge_props) in &note.edges {
+        if !is_relationship_type(edge_type) {
+            return Err(Error::Validation(format!(
+                "cannot render {shown}: {edge_type:?} is not a relationship type"
+            )));
+        }
+        // The target is a property-less node of the label its ref names: the
+        // driver sees one note, so the target note is not there to load
+        // (design 2.3, 2.6). The label never defaults.
+        let (target_label, target_name) = target_ref_parts(target, &shown)?;
+        let mut bound = params(&[("name", text(&note.name)), ("target", text(target_name))]);
+        let cypher = if edge_props.is_empty() {
+            format!(
+                "MATCH (a:{} {{name: $name}}) MERGE (t:{target_label} {{name: $target}}) \
+                 CREATE (a)-[:{edge_type}]->(t)",
+                note.label
+            )
+        } else {
+            let mut props = ValueMap::new();
+            for (key, prop) in edge_props {
+                props.insert(key.clone(), prop_to_value(prop));
+            }
+            bound.insert("props".to_string(), Value::Map(Arc::new(props)));
+            format!(
+                "MATCH (a:{} {{name: $name}}) MERGE (t:{target_label} {{name: $target}}) \
+                 CREATE (a)-[r:{edge_type}]->(t) SET r += $props",
+                note.label
+            )
+        };
+        conn.query_with_params(&cypher, bound)
+            .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+    }
+
+    conn.commit()
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+    drop(conn);
+    store
+        .checkpoint_explicit()
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+    store
+        .close()
+        .map_err(|err| unrenderable(&shown, &err.to_string()))?;
+
+    let path = vault.note_path(&note.label, &note.name);
+    let bytes = std::fs::read(&path)
+        .map_err(|err| unrenderable(&shown, &format!("relate wrote no such note: {err}")))?;
+    Ok(bytes)
+}
+
+/// The note's label and id from its vault-relative path: `Issue/rbd-oi4.md`
+/// is label `Issue`, name `rbd-oi4`.
+fn note_identity(rel: &Path) -> Result<(String, String)> {
+    let not_a_note = || {
+        Error::Validation(format!(
+            "note path {} is not <label>/<id>.md",
+            rel.display()
+        ))
+    };
+    if rel.extension().and_then(|ext| ext.to_str()) != Some("md") {
+        return Err(not_a_note());
+    }
+    let label = rel
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|part| part.to_str())
+        .ok_or_else(not_a_note)?;
+    let name = rel
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(not_a_note)?;
+    if !LABELS.contains(&label) {
+        return Err(Error::Validation(format!(
+            "note {} is in the {label} directory; rbd's labels are {}",
+            rel.display(),
+            LABELS.join(", ")
+        )));
+    }
+    Ok((label.to_string(), name.to_string()))
+}
+
+/// The target ref of one edge, `"<Label>/<name>"`: the wikilink path the note
+/// writes. Both parts come from the query result — the target node's label and
+/// its name — and nothing is defaulted; a target that is not exactly one
+/// labelled node with a name is a failure naming the note.
+fn target_ref(
+    labels: Option<&Value>,
+    name: Option<&Value>,
+    rel: &Path,
+    edge_type: &str,
+) -> Result<String> {
+    let labels: Vec<String> = match labels {
+        Some(Value::List(items)) => items.iter().filter_map(opt_str).collect(),
+        _ => Vec::new(),
+    };
+    let name = name.and_then(opt_str);
+    match (labels.as_slice(), name) {
+        ([label], Some(name)) if !name.is_empty() && !name.contains('/') => {
+            Ok(format!("{label}/{name}"))
+        }
+        _ => Err(unreadable(
+            rel,
+            &format!("the {edge_type} edge's target is not a single labelled node with a name"),
+        )),
+    }
+}
+
+/// The label and name of an edge's target ref, split on the FIRST `/`
+/// (`"Issue/rbd-abc.1"` is label `Issue`, name `rbd-abc.1`). A ref with no
+/// `/`, an empty name, or a label rbd does not use is a failure naming the
+/// note — the label never defaults to `Issue`.
+fn target_ref_parts<'a>(target: &'a str, shown: &str) -> Result<(&'a str, &'a str)> {
+    let Some((label, name)) = target.split_once('/') else {
+        return Err(Error::Validation(format!(
+            "cannot render {shown}: edge target {target:?} is not `<Label>/<name>`"
+        )));
+    };
+    if !LABELS.contains(&label) {
+        return Err(Error::Validation(format!(
+            "cannot render {shown}: edge target {target:?} is not in one of rbd's label directories ({})",
+            LABELS.join(", ")
+        )));
+    }
+    if name.is_empty() || name.contains('/') {
+        return Err(Error::Validation(format!(
+            "cannot render {shown}: edge target {target:?} has no usable name"
+        )));
+    }
+    Ok((label, name))
+}
+
+/// True when any line opens or closes a git conflict block. Git's `=======`
+/// separator is deliberately not consulted: on its own it is a markdown
+/// setext heading underline.
+fn has_conflict_markers(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<<") || line.starts_with(b">>>>>>>"))
+}
+
+/// A relate failure while reading a note: `Error::Validation` naming the note,
+/// so the driver exits 6 and git leaves the path for a person (design 2.6).
+fn unreadable(rel: &Path, detail: &str) -> Error {
+    Error::Validation(format!("cannot read note {}: {detail}", rel.display()))
+}
+
+/// A relate failure while rendering a note: `Error::Validation` naming the
+/// note, the same exit 6 as [`unreadable`].
+fn unrenderable(shown: &str, detail: &str) -> Error {
+    Error::Validation(format!("cannot render note {shown}: {detail}"))
+}
+
+/// One relate property value as a [`Prop`]: the shapes rbd's notes use. Any
+/// other shape is refused rather than dropped, so a merge can never lose a
+/// value it does not understand.
+fn prop_from_value(value: &Value, rel: &Path, what: &str) -> Result<Prop> {
+    match value {
+        Value::String(s) => Ok(Prop::Text(s.to_string())),
+        Value::Int(i) => Ok(Prop::Int(*i)),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match item {
+                    Value::String(s) => out.push(s.to_string()),
+                    other => {
+                        return Err(Error::Validation(format!(
+                            "note {}: {what} holds {other:?}, which the merge driver cannot carry",
+                            rel.display()
+                        )))
+                    }
+                }
+            }
+            Ok(Prop::List(out))
+        }
+        other => Err(Error::Validation(format!(
+            "note {}: {what} is {other:?}, which the merge driver cannot carry",
+            rel.display()
+        ))),
+    }
+}
+
+/// One [`Prop`] as a relate value for a query parameter.
+fn prop_to_value(prop: &Prop) -> Value {
+    match prop {
+        Prop::Text(s) => text(s),
+        Prop::Int(i) => Value::Int(*i),
+        Prop::List(items) => Value::List(Arc::new(items.iter().map(|item| text(item)).collect())),
+    }
+}
+
+/// True for a relation type that can be written into a Cypher pattern: a
+/// letter or underscore, then letters, digits or underscores. A note cannot
+/// then inject Cypher through its relationship type.
+fn is_relationship_type(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn text(value: &str) -> Value {
+    Value::String(Arc::from(value))
+}
+
+fn opt_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_conflict_markers, is_relationship_type, note_identity, target_ref_parts};
+    use std::path::Path;
+
+    /// The note an error message names when a target ref is refused.
+    const SHOWN: &str = "Issue/rbd-subj.md";
+
+    #[test]
+    fn conflict_markers_are_found_on_any_line_and_a_setext_underline_is_not_one() {
+        assert!(has_conflict_markers(b"<<<<<<< HEAD\nours\n"));
+        assert!(has_conflict_markers(
+            b"---\ntype: Issue\n---\n\nbody\n>>>>>>> rbd-data\n"
+        ));
+        // CRLF markers are markers too.
+        assert!(has_conflict_markers(b"<<<<<<< HEAD\r\nours\r\n"));
+        // `=======` alone is a markdown setext heading underline, and a marker
+        // that is not at the start of a line is prose.
+        assert!(!has_conflict_markers(b"Title\n=======\n\nbody\n"));
+        assert!(!has_conflict_markers(b"the <<<<<<< is quoted\n"));
+        assert!(!has_conflict_markers(b""));
+    }
+
+    #[test]
+    fn a_relationship_type_must_be_a_plain_identifier() {
+        for good in ["BLOCKS", "WAITS_FOR", "_X", "on2"] {
+            assert!(is_relationship_type(good), "{good} must be allowed");
+        }
+        for bad in ["", "1BLOCKS", "BLOCKS]->() CREATE (", "BLOCKS:X", "BLÖCKS"] {
+            assert!(!is_relationship_type(bad), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_note_path_yields_its_label_and_id() {
+        assert_eq!(
+            note_identity(Path::new("Issue/rbd-oi4.md")).expect("an Issue note"),
+            ("Issue".to_string(), "rbd-oi4".to_string())
+        );
+        for bad in [
+            "Issue/rbd-oi4.txt",
+            "Bogus/rbd-oi4.md",
+            "rbd-oi4.md",
+            "Issue/.md",
+            "Issue/sub/rbd-oi4.md",
+        ] {
+            let err = note_identity(Path::new(bad)).expect_err(bad);
+            assert_eq!(err.exit_code(), 6, "{bad}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_ref_splits_on_the_first_slash_and_keeps_the_label() {
+        for (label, name) in [
+            ("Issue", "rbd-oi4"),
+            ("Wisp", "rbd-w1"),
+            ("Gate", "rbd-g1"),
+            ("Comment", "rbd-c1"),
+            ("Memory", "rbd-m1"),
+            // The name keeps its dots: a dotted child id is one name.
+            ("Issue", "rbd-abc.1"),
+        ] {
+            let target = format!("{label}/{name}");
+            assert_eq!(
+                target_ref_parts(&target, SHOWN).expect("a label-qualified ref"),
+                (label, name)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unqualified_or_unknown_target_ref_is_a_validation_error_naming_the_note() {
+        for bad in [
+            "rbd-t",       // no label at all: never defaulted to Issue
+            "Bogus/rbd-t", // not one of rbd's label directories
+            "Issue/",      // a label with no name
+            "Issue/a/b",   // a second slash is not a name
+            "",
+        ] {
+            let err = target_ref_parts(bad, SHOWN).expect_err(bad);
+            assert_eq!(err.exit_code(), 6, "{bad:?}: {err:?}");
+            assert!(
+                err.message().contains(SHOWN),
+                "{bad:?} must name the note: {}",
+                err.message()
+            );
+        }
+    }
+}

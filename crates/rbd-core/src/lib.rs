@@ -4,6 +4,7 @@
 pub mod claims;
 pub mod config;
 pub mod deps;
+pub mod driver;
 pub mod envelope;
 pub mod error;
 mod git;
@@ -11,6 +12,7 @@ pub mod ids;
 pub mod init;
 pub mod issues;
 pub mod lock;
+pub mod merge;
 pub mod readiness;
 pub mod resolve;
 pub mod store;
@@ -24,6 +26,7 @@ pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
     find_two_parents, parent_edges, precedence_edge, precedence_edges, DepEdge, DEP_TYPES,
 };
+pub use driver::{read_note, render_note};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use git::git_user_name;
@@ -46,6 +49,7 @@ pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
     DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
 };
+pub use merge::{Note, Prop};
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
