@@ -1259,6 +1259,11 @@ fn case_only_pair_keeps_the_lowercase_note() {
     );
     let upper_text = String::from_utf8(upper.clone()).expect("the upper note is UTF-8");
 
+    // A publishes an issue first, so the plain client clones on top of it and
+    // A's next sync is a real three-way merge rather than a fast-forward.
+    let _first = create_issue(&f, &c.a, "First issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+
     // A plain git client pushes both case variants in one commit: the
     // lowercase note from its work tree, the other through the index, so the
     // collision does not depend on a case-sensitive file system.
@@ -1301,6 +1306,11 @@ fn case_only_pair_keeps_the_lowercase_note() {
     .expect("commit the collision");
     f.git(&plain, &["push", "-q", "origin", DEFAULT_BRANCH])
         .expect("push the collision from the plain client");
+
+    // A creates one more issue, so its sync three-way merges the remote tip:
+    // on a case-insensitive file system that leaves the colliding index entry
+    // with content differing from both the work tree and HEAD.
+    let _second = create_issue(&f, &c.a, "Second issue", ACTOR_A);
 
     let summary = sync_json_ok(&f, &c.a, ACTOR_A);
     assert_eq!(summary["merged"], 0, "no driver conflict: {summary:?}");

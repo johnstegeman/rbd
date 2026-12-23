@@ -137,7 +137,13 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
     let new_records = records.get(conflicts_before..).unwrap_or(&[]);
     let merged = count_kinds(
         new_records,
-        &["field", "claim", "claim_over_release", "id_collision"],
+        &[
+            "field",
+            "claim",
+            "claim_over_release",
+            "id_collision",
+            "delete_modify",
+        ],
     );
     let fixes = count_kinds(
         new_records,
@@ -403,11 +409,12 @@ fn append_sync_records(store: &Path, records: &mut [ConflictRecord], sync_sha: &
 /// Settle case-only collisions in the data repository's index (design 4.1):
 /// group the tracked paths by lowercase and, for a group with more than one
 /// path, keep the all-lowercase note path (the valid id), drop the others from
-/// the index with `git rm --cached` and delete the file where the file system
-/// kept it. Each dropped note's text is read from the index (`git show :<path>`)
-/// and returned in a `bad_id` record's `detail` as `{"dropped": <path>,
-/// "text": <note>}`. A group with no all-lowercase member is reported (one
-/// `bad_id` record per path, `detail` carrying the group) and left alone.
+/// the index with `git rm --cached -f` and delete the file where the file
+/// system kept it. Each dropped note's text is read from the index (`git show
+/// :<path>`) and returned in a `bad_id` record's `detail` as `{"dropped":
+/// <path>, "text": <note>}`. A group with no all-lowercase member is reported
+/// (one `bad_id` record per path, `detail` carrying the group and that path's
+/// text) and left alone, so the losing text is never lost.
 ///
 /// The returned records carry `at` and `actor` and an empty `sync`; the caller
 /// commits and fills `sync` with the commit's sha.
@@ -432,6 +439,7 @@ pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<
             // No path is all-lowercase: report the group and leave every path
             // alone, so both clones agree and nothing is lost.
             for path in &group {
+                let text = index_text(data, path)?;
                 records.push(conflict_record(
                     actor,
                     at,
@@ -440,6 +448,7 @@ pub fn settle_case_collisions(data: &Path, actor: &str, at: &str) -> Result<Vec<
                     serde_json::json!({
                         "reason": "case-only collision with no all-lowercase path",
                         "group": group,
+                        "text": text,
                     }),
                 ));
             }
@@ -506,15 +515,15 @@ fn case_groups(paths: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The member of a case-only group whose file name (the note's id and
-/// extension) is all lowercase — the valid id that survives — if the group has
-/// one.
+/// The member of a case-only group whose note id — the file stem — is all
+/// lowercase, if the group has one. The label directory is mixed-case by design
+/// (`Issue/`, `Wisp/`, ...), so only the id decides which path is valid.
 fn lowercase_member(group: &[String]) -> Option<&String> {
     group.iter().find(|path| {
         Path::new(path.as_str())
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == name.to_lowercase())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == stem.to_lowercase())
     })
 }
 
@@ -532,17 +541,11 @@ fn index_text(data: &Path, path: &str) -> Result<String> {
     Ok(result.stdout)
 }
 
-/// Remove one path from the index only (`git rm --cached -- <path>`).
+/// Remove one path from the index only, forcing it past a staged entry whose
+/// content differs from both the work tree and HEAD: that is the state a
+/// three-way merge leaves on a case-insensitive file system.
 fn remove_from_index(data: &Path, path: &str) -> Result<()> {
-    let result = run_local(data, &to_args(&["rm", "--cached", "--", path]))?;
-    if !result.success {
-        return Err(Error::Unexpected(format!(
-            "git rm --cached {path} failed in {}: {}",
-            data.display(),
-            redact_urls(&result.detail())
-        )));
-    }
-    Ok(())
+    must_run_local(data, &to_args(&["rm", "--cached", "-f", "--", path])).map(|_| ())
 }
 
 /// Delete the dropped path's file only when the file system kept it as its own
