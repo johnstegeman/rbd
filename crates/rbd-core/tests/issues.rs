@@ -76,7 +76,7 @@ fn hostile_text_round_trips_through_title_and_body() {
     .expect("create the hostile issues");
 
     for (id, new) in &made {
-        let issue = with_store_read(&data, |conn| show_issue(conn, id))
+        let issue = with_store_read(&data, |conn| show_issue(conn, id, false))
             .unwrap_or_else(|err| panic!("show {id}: {err}"));
         assert_eq!(&issue.title, &new.title, "title round trip for {id}");
         assert_eq!(issue.description, new.description, "description for {id}");
@@ -128,7 +128,7 @@ fn a_newline_in_a_title_round_trips_because_relate_encodes_it() {
         note.contains(r#"title: "first line\nsecond line""#),
         "the newline is written as a YAML escape:\n{note}"
     );
-    let issue = with_store_read(&data, |conn| show_issue(conn, &id)).expect("show");
+    let issue = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
     assert_eq!(issue.title, title);
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -161,7 +161,7 @@ fn labels_are_sorted_deduplicated_and_never_empty() {
         Ok(create_issue(conn, &new, "rbd", "tester", now)?.id)
     })
     .expect("create");
-    let issue = with_store_read(&data, |conn| show_issue(conn, &id)).expect("show");
+    let issue = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
     assert_eq!(issue.labels, vec!["alpha".to_string(), "beta".to_string()]);
 
     let err = with_store_write(&data, |conn| {
@@ -207,8 +207,8 @@ fn two_creates_in_a_row_survive_a_reopen() {
     .expect("two creates");
     assert_ne!(first, second);
     let reopened = with_store_read(&data, |conn| {
-        let a = show_issue(conn, &first)?;
-        let b = show_issue(conn, &second)?;
+        let a = show_issue(conn, &first, false)?;
+        let b = show_issue(conn, &second, false)?;
         Ok((a.title, b.title))
     })
     .expect("reopen and show");

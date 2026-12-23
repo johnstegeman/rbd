@@ -2,6 +2,7 @@
 //! validation for rbd. Every operation lives here; `rbd-cli` and `rbd-mcp`
 //! are thin front ends.
 pub mod claims;
+pub mod comments;
 pub mod config;
 pub mod conflicts;
 pub mod deps;
@@ -23,6 +24,7 @@ pub mod time;
 pub mod url;
 pub mod validate;
 pub use claims::{claim_issue, release_issue, ClaimResult};
+pub use comments::{add_comment, list_comments, Comment, MAX_COMMENT_BYTES};
 pub use config::{
     default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
 };

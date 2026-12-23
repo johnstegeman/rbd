@@ -10,6 +10,7 @@ use std::sync::Arc;
 use relate::{Connection, QueryResult, Value};
 use serde::Serialize;
 
+use crate::comments::Comment;
 use crate::error::{Error, Result};
 use crate::ids::{child_id, generate_id, hash_part, id_shape_reason, random_nonce};
 use crate::store::map_relate_error;
@@ -127,7 +128,8 @@ impl Edges {
 }
 
 /// The full issue `show` returns: every property, the digest fields, every
-/// edge type in both directions, and the comment count.
+/// edge type in both directions, the comment count and, when asked for, the
+/// comments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FullIssue {
     pub id: String,
@@ -154,6 +156,10 @@ pub struct FullIssue {
     pub blocked_by: Vec<String>,
     pub edges: Edges,
     pub comment_count: i64,
+    /// The comments themselves (`show --comments` only): absent from the
+    /// JSON otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comments: Option<Vec<Comment>>,
 }
 
 /// The fields `create` accepts (section 5 plus the step-3 additions).
@@ -530,8 +536,9 @@ pub fn create_issue(
 // --- show ------------------------------------------------------------------
 
 /// Read one issue in full: every property, the digest fields, all edges in
-/// both directions, and the comment count.
-pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
+/// both directions, the comment count and, when `comments` is set, the
+/// comments themselves (the field is absent from the JSON otherwise).
+pub fn show_issue(conn: &mut Connection, id: &str, comments: bool) -> Result<FullIssue> {
     let id = resolve_issue_id(conn, id, IdMode::Read)?;
     let rows = run(
         conn,
@@ -585,7 +592,12 @@ pub fn show_issue(conn: &mut Connection, id: &str) -> Result<FullIssue> {
         parent,
         blocked_by,
         edges,
-        comment_count: 0, // TODO(step 6): ON edges from Comment notes
+        comment_count: crate::comments::count_comments(conn, &id)?,
+        comments: if comments {
+            Some(crate::comments::read_comments(conn, &id)?)
+        } else {
+            None
+        },
     })
 }
 

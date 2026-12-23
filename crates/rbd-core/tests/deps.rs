@@ -73,7 +73,7 @@ fn dep_add_reports_changed_false_for_an_existing_edge() {
             changed: true,
         }
     );
-    let shown = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
     assert_eq!(shown.updated_at, NOW);
 
     let again = with_store_write(&data, |conn| {
@@ -89,10 +89,10 @@ fn dep_add_reports_changed_false_for_an_existing_edge() {
             changed: false,
         }
     );
-    let shown = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
     assert_eq!(shown.updated_at, NOW, "the no-op must not touch updated_at");
 
-    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b)).expect("show b");
+    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b, false)).expect("show b");
     assert_eq!(
         shown_b.edges.blocks.inbound,
         vec![EdgeRef {
@@ -116,9 +116,9 @@ fn dep_add_and_dep_rm_work_on_closed_issues() {
     })
     .expect("adding a blocker of a closed issue is allowed");
     assert!(added.changed);
-    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b)).expect("show b");
+    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b, false)).expect("show b");
     assert_eq!(shown_b.updated_at, NOW, "the closed target is untouched");
-    let shown_a = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
+    let shown_a = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
     assert_eq!(shown_a.updated_at, NOW2, "the source's updated_at moves");
 
     let removed = with_store_write(&data, |conn| dep_remove(conn, &a, "blocks", &b, NOW3))
@@ -132,9 +132,9 @@ fn dep_add_and_dep_rm_work_on_closed_issues() {
             changed: true,
         }
     );
-    let shown_a = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
+    let shown_a = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
     assert_eq!(shown_a.updated_at, NOW3);
-    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b)).expect("show b");
+    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b, false)).expect("show b");
     assert_eq!(
         shown_b.updated_at, NOW,
         "the closed target is still untouched after the removal"
@@ -167,7 +167,7 @@ fn a_second_add_of_an_existing_edge_on_a_closed_issue_is_a_noop() {
             changed: false,
         }
     );
-    let shown = with_store_read(&data, |conn| show_issue(conn, &a)).expect("show a");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
     assert_eq!(shown.updated_at, NOW2);
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -434,7 +434,7 @@ fn dep_list_returns_the_edges_object_and_show_carries_them() {
     assert!(added.changed);
 
     let (listed, shown) = with_store_read(&data, |conn| {
-        Ok((dep_list(conn, "a")?, show_issue(conn, "a")?))
+        Ok((dep_list(conn, "a")?, show_issue(conn, "a", false)?))
     })
     .expect("dep list and show");
     assert_eq!(listed, shown.edges);

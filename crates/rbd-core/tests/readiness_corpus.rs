@@ -361,8 +361,8 @@ fn blocked_by_and_parent_are_filled_in_every_digest_command() {
             .blocked_by,
         vec![a.clone()]
     );
-    let shown =
-        rbd_core::with_store_read(&data, |conn| rbd_core::show_issue(conn, &b)).expect("show");
+    let shown = rbd_core::with_store_read(&data, |conn| rbd_core::show_issue(conn, &b, false))
+        .expect("show");
     assert_eq!(shown.blocked_by, vec![a.clone()]);
     let closed =
         rbd_core::with_store_write(&data, |conn| rbd_core::close_issue(conn, &b, None, now2))
@@ -408,8 +408,8 @@ fn the_lowest_parent_id_wins_when_two_parents_exist() {
             .parent,
         Some("p1".to_string())
     );
-    let shown =
-        rbd_core::with_store_read(&data, |conn| rbd_core::show_issue(conn, "c")).expect("show");
+    let shown = rbd_core::with_store_read(&data, |conn| rbd_core::show_issue(conn, "c", false))
+        .expect("show");
     assert_eq!(shown.parent, Some("p1".to_string()));
     let _ = std::fs::remove_dir_all(&data);
 }

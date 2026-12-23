@@ -8,12 +8,13 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove, forget,
-    git_user_name, init_store, list_issues, list_memories, now_rfc3339_millis, ready_issues,
-    recall, release_issue, remember, reopen_issue, resolve_actor, resolve_store, run_merge_driver,
-    show_issue, sync_dry_run, sync_store, update_issue, with_store_read, with_store_write, Config,
-    Digest, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome,
-    IssueUpdate, ListFilter, NewIssue, ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
+    add_comment, blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list,
+    dep_remove, forget, git_user_name, init_store, list_comments, list_issues, list_memories,
+    now_rfc3339_millis, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
+    resolve_store, run_merge_driver, show_issue, sync_dry_run, sync_store, update_issue,
+    with_store_read, with_store_write, Comment, Config, Digest, DryRunOutcome, EdgeRef, Edges,
+    Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
+    ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -92,6 +93,9 @@ enum Command {
     Show {
         /// The issue id.
         id: String,
+        /// Include the issue's comments in the output.
+        #[arg(long)]
+        comments: bool,
     },
     /// List issue digests.
     List {
@@ -181,6 +185,11 @@ enum Command {
         #[command(subcommand)]
         command: DepCommand,
     },
+    /// Add a comment to an issue or list an issue's comments.
+    Comment {
+        #[command(subcommand)]
+        command: CommentCommand,
+    },
     /// List the open issues that are ready to pick up.
     Ready {
         /// Stop after this many issues.
@@ -254,6 +263,22 @@ enum DepCommand {
     List { id: String },
 }
 
+#[derive(Subcommand)]
+enum CommentCommand {
+    /// Add a comment to an issue; the text form prints the comment's id.
+    Add {
+        /// The issue id.
+        issue: String,
+        /// The comment text; `-` reads it from stdin.
+        text: String,
+    },
+    /// List an issue's comments, oldest `created_at` first.
+    List {
+        /// The issue id.
+        issue: String,
+    },
+}
+
 fn run() -> Result<(), Error> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -297,7 +322,7 @@ fn run() -> Result<(), Error> {
                 external_ref: external_ref.clone(),
             },
         ),
-        Some(Command::Show { id }) => cmd_show(&cli, id),
+        Some(Command::Show { id, comments }) => cmd_show(&cli, id, *comments),
         Some(Command::List {
             status,
             type_,
@@ -358,6 +383,10 @@ fn run() -> Result<(), Error> {
             DepCommand::Add { from, type_, to } => cmd_dep_add(&cli, from, type_, to),
             DepCommand::Rm { from, type_, to } => cmd_dep_rm(&cli, from, type_, to),
             DepCommand::List { id } => cmd_dep_list(&cli, id),
+        },
+        Some(Command::Comment { command }) => match command {
+            CommentCommand::Add { issue, text } => cmd_comment_add(&cli, issue, text),
+            CommentCommand::List { issue } => cmd_comment_list(&cli, issue),
         },
         Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
         Some(Command::Blocked) => cmd_blocked(&cli),
@@ -455,14 +484,46 @@ fn cmd_create(cli: &Cli, new: NewIssue) -> Result<(), Error> {
     Ok(())
 }
 
-/// `rbd show`: the full issue.
-fn cmd_show(cli: &Cli, id: &str) -> Result<(), Error> {
+/// `rbd show`: the full issue; `--comments` embeds its comments.
+fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<(), Error> {
     let where_out = resolved(cli)?;
-    let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id))?;
+    let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id, comments))?;
     if cli.json {
         println!("{}", Envelope::success(&issue).to_json());
     } else {
         print_full(&issue);
+    }
+    Ok(())
+}
+
+/// `rbd comment add`: one transaction under the exclusive lock; the text form
+/// prints the comment id, `--json` the comment object.
+fn cmd_comment_add(cli: &Cli, issue: &str, text: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let text = read_text(text)?;
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let comment = with_store_write(&where_out.data, |conn| {
+        add_comment(conn, issue, &text, &actor, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&comment).to_json());
+    } else {
+        println!("{}", comment.id);
+    }
+    Ok(())
+}
+
+/// `rbd comment list`: one issue's comments, oldest `created_at` first.
+fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let comments = with_store_read(&where_out.data, |conn| list_comments(conn, issue))?;
+    if cli.json {
+        println!("{}", Envelope::success(&comments).to_json());
+    } else {
+        for comment in &comments {
+            print_comment(comment);
+        }
     }
     Ok(())
 }
@@ -910,6 +971,22 @@ fn print_full(issue: &FullIssue) {
         if let Some(text) = value {
             println!("\n## {name}\n\n{text}");
         }
+    }
+    if let Some(comments) = &issue.comments {
+        for comment in comments {
+            println!();
+            print_comment(comment);
+        }
+    }
+}
+
+/// The text form of one comment: `<created_at> <author>: <first line>`, then
+/// the full text indented by two spaces (section 2).
+fn print_comment(comment: &Comment) {
+    let first = comment.text.lines().next().unwrap_or("");
+    println!("{} {}: {}", comment.created_at, comment.author, first);
+    for line in comment.text.lines() {
+        println!("  {line}");
     }
 }
 

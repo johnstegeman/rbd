@@ -42,7 +42,7 @@ Storage: a `Comment` note `Comment/cmt-<8>.md`, properties `name`, `author`, `cr
 | `comment add <issue> <text>` | Issue id resolves with the write rules (full id or exact bare hash). Text is `-` for stdin. Empty or whitespace-only text is exit 6; text over 65,536 bytes is exit 6. A closed issue accepts comments. A Wisp id is exit 6 (`comments are for issues`). Sets nothing on the issue (`updated_at` unchanged, so a comment never causes an issue merge). `author` = actor (`unknown` is allowed). Text output: the comment id. |
 | `comment list <issue>` | Read rules (abbreviations allowed). Ordered by `created_at`, then id. Text output: `<created_at> <author>: <first line>` blocks, then the full text indented by two spaces. |
 
-`--json` data: add returns `{id, issue, author, created_at}`. List returns `[{id, issue, author, created_at, text}]`.
+`--json` data: add returns the comment object `{id, issue, author, created_at, text}` (the shape list returns; step 7a task 4). List returns `[{id, issue, author, created_at, text}]`.
 
 `show <id> --comments` embeds the same objects under `comments` (the field is absent without the flag); `comment_count` is always filled now (it was 0 until comments existed). `rbd show` counts with one query over `ON` edges.
 
