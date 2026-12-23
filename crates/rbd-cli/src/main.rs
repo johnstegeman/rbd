@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove,
     git_user_name, init_store, list_issues, now_rfc3339_millis, ready_issues, release_issue,
-    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, update_issue,
-    with_store_read, with_store_write, Digest, EdgeRef, Edges, Envelope, Error, FullIssue,
-    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest, WhereOutput,
+    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, sync_store,
+    update_issue, with_store_read, with_store_write, Config, Digest, EdgeRef, Edges, Envelope,
+    Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest,
+    SyncOptions, SyncOutcome, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -188,6 +189,12 @@ enum Command {
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
+    /// Sync the store with its remote.
+    Sync {
+        /// Report what a sync would do without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run the git merge driver (git calls: rbd merge-driver %O %A %B %P).
     MergeDriver {
         /// git's %O: the base note (empty for an add/add).
@@ -337,6 +344,7 @@ fn run() -> Result<(), Error> {
             theirs,
             path,
         }) => cmd_merge_driver(base, ours, theirs, path),
+        Some(Command::Sync { dry_run }) => cmd_sync(&cli, *dry_run),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -609,6 +617,37 @@ fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Res
     run_merge_driver(base, ours, theirs, path)
 }
 
+/// `rbd sync`: sync the store with its remote (design section 3). The text
+/// form prints the counts of the one sync; `--json` carries the same counts.
+fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
+    if dry_run {
+        // `sync --dry-run` (design section 9) reports without writing; it is
+        // refused rather than running a real sync.
+        return Err(Error::Usage(
+            "sync --dry-run is not available yet".to_string(),
+        ));
+    }
+    let where_out = resolved(cli)?;
+    let config = Config::load(&where_out.store)?;
+    let options = SyncOptions {
+        store: where_out.store,
+        data: where_out.data,
+        remote: if config.remote.is_empty() {
+            None
+        } else {
+            Some(config.remote)
+        },
+        actor: actor(cli),
+    };
+    let outcome = sync_store(&options)?;
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        print_sync(&outcome);
+    }
+    Ok(())
+}
+
 /// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
 fn digest_line(digest: &Digest) -> String {
     format!(
@@ -673,6 +712,21 @@ fn print_init(outcome: &InitOutcome, explicit: bool) {
         }
         println!("{line}");
     }
+}
+
+/// The text form of `sync` (design section 3): the notes added, changed and
+/// removed, the records merged and the validation fixes, then whether the
+/// branch was pushed.
+fn print_sync(outcome: &SyncOutcome) {
+    let pushed = if outcome.pushed {
+        "pushed"
+    } else {
+        "not pushed"
+    };
+    println!(
+        "sync: added {} changed {} removed {} merged {} fixes {}; {}",
+        outcome.added, outcome.changed, outcome.removed, outcome.merged, outcome.fixes, pushed
+    );
 }
 
 /// The text form of `where` (section 4): one `label: value` line per field,
