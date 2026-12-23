@@ -10,9 +10,9 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
     create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
-    doctor_conflicts, forget, git_user_name, init_store, list_comments, list_gates, list_issues,
-    list_memories, list_wisps, now_rfc3339_millis, prime, promote_wisp, ready_issues, recall,
-    release_issue, remember, reopen_issue, resolve_actor, resolve_gate, resolve_store,
+    doctor_conflicts, export_lines, forget, git_user_name, init_store, list_comments, list_gates,
+    list_issues, list_memories, list_wisps, now_rfc3339_millis, prime, promote_wisp, ready_issues,
+    recall, release_issue, remember, reopen_issue, resolve_actor, resolve_gate, resolve_store,
     run_merge_driver, show_issue, show_wisp, stats, sync_dry_run, sync_store, update_issue,
     wisp_gc, with_store_read, with_store_write, Comment, Config, ConflictRecord, Digest,
     DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
@@ -262,6 +262,18 @@ enum Command {
         yes: bool,
         #[command(subcommand)]
         command: Option<DoctorCommand>,
+    },
+    /// Export the store as JSONL: one JSON object per line, ordered by kind then id.
+    Export {
+        /// The output format; only `jsonl` is available.
+        #[arg(long, value_name = "FORMAT", default_value = "jsonl")]
+        format: String,
+        /// Write to this path instead of stdout (`-` is stdout).
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Include local-only wisps in the export.
+        #[arg(long)]
+        include_wisps: bool,
     },
     /// Sync the store with its remote.
     Sync {
@@ -615,6 +627,11 @@ fn run() -> Result<u8, Error> {
             path,
         }) => cmd_merge_driver(base, ours, theirs, path),
         Some(Command::Sync { dry_run }) => cmd_sync(&cli, *dry_run),
+        Some(Command::Export {
+            format,
+            output,
+            include_wisps,
+        }) => cmd_export(&cli, format, output.as_deref(), *include_wisps),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -1123,6 +1140,40 @@ fn cmd_doctor_clear_conflicts(cli: &Cli, yes: bool) -> Result<u8, Error> {
         println!("{}", Envelope::success(&cleared).to_json());
     } else {
         println!("cleared {cleared} conflict record(s)");
+    }
+    Ok(0)
+}
+
+/// `rbd export`: the one-way JSONL exit (section 8), read-only under the shared
+/// lock in one read transaction. The output is the data, so `--json` wraps
+/// nothing (errors still use the envelope). `--format` other than `jsonl` is a
+/// usage error (exit 2); `--output <path>` writes the same bytes as stdout, and
+/// nothing is written when the path cannot be created (exit 1).
+fn cmd_export(
+    cli: &Cli,
+    format: &str,
+    output: Option<&Path>,
+    include_wisps: bool,
+) -> Result<u8, Error> {
+    if format != "jsonl" {
+        return Err(Error::Usage(format!(
+            "format {format:?} is not available; export writes jsonl"
+        )));
+    }
+    let where_out = resolved(cli)?;
+    let lines = with_store_read(&where_out.data, |conn| export_lines(conn, include_wisps))?;
+    let mut text = String::new();
+    for line in &lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    match output {
+        Some(path) if path != Path::new("-") => {
+            std::fs::write(path, text.as_bytes()).map_err(|err| {
+                Error::Unexpected(format!("cannot write {}: {err}", path.display()))
+            })?;
+        }
+        _ => print!("{text}"),
     }
     Ok(0)
 }

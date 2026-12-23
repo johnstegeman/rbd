@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod driver;
 pub mod envelope;
 pub mod error;
+pub mod export;
 pub mod gates;
 mod git;
 pub mod ids;
@@ -47,6 +48,7 @@ pub use doctor::{
 pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
+pub use export::export_lines;
 pub use gates::{add_gate, list_gates, resolve_gate, Gate, GateResolution, GATE_TYPES};
 pub use git::git_user_name;
 pub use ids::{
