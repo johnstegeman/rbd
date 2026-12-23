@@ -82,16 +82,16 @@ v0.1 wisps are standalone: they carry no dependency edges, no comments and no ga
 
 ## 5. Memories
 
-Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, `created_by`, body (`description`) = text. They sync like any note.
+Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, body (`description`) = text. A Memory carries no `created_at` and no `created_by`: `remember` records no author. They sync like any note.
 
 | Command | Behavior |
 |---|---|
-| `remember <text> [--key k]` | Text is `-` for stdin. Empty text or over 2,048 bytes is exit 6. With `--key`: the key is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, else exit 6) and an existing memory with that key is overwritten (`updated_at` set). Without `--key`: a single token that already looks like a key (matches the key pattern, no spaces) is exit 2 with `give an explicit --key to store a single word`. Otherwise the key is derived (below); if that key exists with different text the key gets `-2`, `-3`, ... up to `-9` (then exit 6). Identical text under the derived key is a no-op success (`changed:false`). Text output: the key. |
+| `remember <text> [--key k]` | Text is `-` for stdin. Empty text or over 2,048 bytes is exit 6. With `--key`: the key is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, else exit 6) and an existing memory with that key is overwritten (`updated_at` set, `changed: true`). Without `--key`: a single token that already looks like a key (matches the key pattern, no spaces) is exit 2 with `give an explicit --key to store a single word`. Otherwise the key is derived (below); if that key exists with different text the base is truncated to 58 characters with the same boundary rule and `-2`, `-3`, ... up to `-9` is appended (the key stays at most 60 characters; no suffix left is exit 6). Identical text under the derived key is a no-op success (`changed:false`). No author is recorded. Text output: the key. |
 | `recall <key>` | Prints the text. A missing key is exit 3. Exact key only. |
 | `memories [query]` | Lists `key: first line (truncated to 80 characters)`, newest `updated_at` first, then key. With `query`: case-insensitive substring match over key and text. `--json` data: `[{key, text, updated_at}]` (full text). |
-| `forget <key>` | Deletes the note. Missing key is exit 3. |
+| `forget <key>` | Deletes the node and the note. Missing key is exit 3. |
 
-Derived key: lowercase the text, replace each run of characters outside `[a-z0-9]` with one `-`, take the first 8 words, trim leading and trailing `-`, truncate to 60 characters (cut at a `-` boundary when one exists after character 20), reject an empty result (exit 6).
+Derived key: lowercase the text (folding Latin letters with diacritics to their ASCII base letter, so `Ünïcode — ok` derives `unicode-ok`), replace each run of characters outside `[a-z0-9]` with one `-`, take the first 8 words, trim leading and trailing `-`, truncate to 60 characters (cut at a `-` boundary when one exists after character 20), reject an empty result (exit 6).
 
 The spec's old `recall [<key>]` form is replaced by `memories`.
 
@@ -197,7 +197,7 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 
 ## 14. Test plan (summary)
 
-- 7a (comments to memories): each command's exit codes and JSON shapes; gate lifecycle against readiness (`blocked` shows `gate` and `ready` releases the issue after `gate resolve`); wisp never in `ready`/`list`/`export`; wisp promote preserves fields; `wisp gc` candidate rules table; memory key derivation table (unicode, long text, collisions up to `-9`); concurrent `comment add` from two processes; sync of a comment, a gate and a memory across two clones.
+- 7a (comments to memories): each command's exit codes and JSON shapes; gate lifecycle against readiness (`blocked` shows `gate` and `ready` releases the issue after `gate resolve`); wisp never in `ready`/`list`/`export`; wisp promote preserves fields; `wisp gc` candidate rules table; memory key derivation table (unicode, long text, collisions up to `-9`, a 58+ character base collision yielding `<base>-2` within 60 characters); concurrent `comment add` from two processes; sync of a comment, a gate and a memory across two clones.
 - 7a (prime to export): `prime` golden files (full, lean, over budget) with a fixed store; `prime` byte-identical on repeated runs; `doctor` clean store is all `ok`; one corrupted-store case per check and its `--fix`; `export` golden with every kind and a bd-shape check of the dependency mapping.
 - 7b: section 10 tests.
 - 7c:  `dist` produces the host archive and a verifying `SHA256SUMS`; `install.sh` against a local fixture; `install.ps1` verified on the Windows CI leg when it exists.

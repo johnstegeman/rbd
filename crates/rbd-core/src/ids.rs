@@ -56,7 +56,7 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
 }
 
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
-const MAX_MEMORY_KEY_LEN: usize = 60;
+pub const MAX_MEMORY_KEY_LEN: usize = 60;
 
 /// The structural shape an id must have for its label, independent of the
 /// store's prefix and its adaptive hash length: `None` when `name` has the
@@ -174,6 +174,12 @@ fn short_id_shape_reason(name: &str, kind: &str, shape: &'static str) -> Option<
         return Some("the hash is not lowercase base 36");
     }
     None
+}
+
+/// True when `key` is a valid Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at
+/// most [`MAX_MEMORY_KEY_LEN`] characters.
+pub fn is_valid_key(key: &str) -> bool {
+    memory_key_shape_reason(key).is_none()
 }
 
 /// Why `name` is not a Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at most

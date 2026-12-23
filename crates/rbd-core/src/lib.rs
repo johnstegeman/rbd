@@ -13,6 +13,7 @@ pub mod ids;
 pub mod init;
 pub mod issues;
 pub mod lock;
+pub mod memories;
 pub mod merge;
 pub mod readiness;
 pub mod resolve;
@@ -55,6 +56,10 @@ pub use issues::{
 pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
     DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
+};
+pub use memories::{
+    derive_key, forget, is_valid_key, list_memories, recall, remember, Memory, RememberOutcome,
+    MAX_KEY_LEN, MAX_MEMORY_BYTES,
 };
 pub use merge::{canonical_text, merge_notes, Note, Prop};
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};

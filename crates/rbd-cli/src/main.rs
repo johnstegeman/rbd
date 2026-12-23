@@ -1,18 +1,19 @@
 //! rbd: the command-line front end. Argument parsing and output formatting
 //! only; every operation lives in `rbd-core`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove,
-    git_user_name, init_store, list_issues, now_rfc3339_millis, ready_issues, release_issue,
-    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, sync_dry_run,
-    sync_store, update_issue, with_store_read, with_store_write, Config, Digest, DryRunOutcome,
-    EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter,
-    NewIssue, ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
+    blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove, forget,
+    git_user_name, init_store, list_issues, list_memories, now_rfc3339_millis, ready_issues,
+    recall, release_issue, remember, reopen_issue, resolve_actor, resolve_store, run_merge_driver,
+    show_issue, sync_dry_run, sync_store, update_issue, with_store_read, with_store_write, Config,
+    Digest, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome,
+    IssueUpdate, ListFilter, NewIssue, ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -188,6 +189,29 @@ enum Command {
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
+    /// Store a durable project fact; the text form prints its key.
+    Remember {
+        /// The text; `-` reads it from stdin.
+        text: String,
+        /// Store under this key instead of deriving one.
+        #[arg(long, value_name = "KEY")]
+        key: Option<String>,
+    },
+    /// Print one memory's text.
+    Recall {
+        /// The memory key.
+        key: String,
+    },
+    /// List memories, newest first.
+    Memories {
+        /// Only memories whose key or text contains this (case-insensitive).
+        query: Option<String>,
+    },
+    /// Delete a memory.
+    Forget {
+        /// The memory key.
+        key: String,
+    },
     /// Sync the store with its remote.
     Sync {
         /// Report what a sync would do without writing anything.
@@ -337,6 +361,10 @@ fn run() -> Result<(), Error> {
         },
         Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
         Some(Command::Blocked) => cmd_blocked(&cli),
+        Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
+        Some(Command::Recall { key }) => cmd_recall(&cli, key),
+        Some(Command::Memories { query }) => cmd_memories(&cli, query.as_deref()),
+        Some(Command::Forget { key }) => cmd_forget(&cli, key),
         Some(Command::MergeDriver {
             base,
             ours,
@@ -607,6 +635,84 @@ fn cmd_blocked(cli: &Cli) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// `rbd remember`: one transaction under the exclusive lock; the text form
+/// prints the key, `--json` the outcome (`key`, `changed`).
+fn cmd_remember(cli: &Cli, text: &str, key: Option<&str>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let text = read_text(text)?;
+    let now = now_rfc3339_millis();
+    let outcome = with_store_write(&where_out.data, |conn| {
+        remember(conn, &where_out.data, &text, key, &now)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        println!("{}", outcome.key);
+    }
+    Ok(())
+}
+
+/// `rbd recall`: one memory's text, by exact key.
+fn cmd_recall(cli: &Cli, key: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let memory = with_store_read(&where_out.data, |conn| recall(conn, key))?;
+    if cli.json {
+        println!("{}", Envelope::success(&memory).to_json());
+    } else {
+        println!("{}", memory.text);
+    }
+    Ok(())
+}
+
+/// `rbd memories`: `key: <first line, 80 characters>` lines, newest first.
+fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let memories = with_store_read(&where_out.data, |conn| list_memories(conn, query))?;
+    if cli.json {
+        println!("{}", Envelope::success(&memories).to_json());
+    } else {
+        for memory in &memories {
+            println!("{}: {}", memory.key, first_line(&memory.text, 80));
+        }
+    }
+    Ok(())
+}
+
+/// `rbd forget`: one transaction under the exclusive lock.
+fn cmd_forget(cli: &Cli, key: &str) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    with_store_write(&where_out.data, |conn| forget(conn, &where_out.data, key))?;
+    if cli.json {
+        println!("{}", Envelope::success(&()).to_json());
+    } else {
+        println!("forgot {key}");
+    }
+    Ok(())
+}
+
+/// A free-text argument: `-` reads all of stdin as UTF-8, keeping any trailing
+/// newline as given (section 1); anything else is the text itself.
+fn read_text(arg: &str) -> Result<String, Error> {
+    if arg != "-" {
+        return Ok(arg.to_string());
+    }
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|err| Error::Unexpected(format!("cannot read stdin: {err}")))?;
+    Ok(text)
+}
+
+/// The first line of `text`, at most `limit` characters.
+fn first_line(text: &str, limit: usize) -> String {
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(limit)
+        .collect()
 }
 
 /// `rbd merge-driver`: git calls it as `rbd merge-driver %O %A %B %P`. It
