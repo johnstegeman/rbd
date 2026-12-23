@@ -37,7 +37,7 @@
 //! with an isolated identity and hook path, so no user config can change what
 //! lands on the branch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -47,7 +47,7 @@ use crate::driver::read_note;
 use crate::error::{Error, Result};
 use crate::git::{git_command, git_remote_command, git_stdout_allow_failure};
 use crate::init::{register_merge_driver, DATA_ONTOLOGY, ONTOLOGY_FILE, ONTOLOGY_VERSION};
-use crate::lock::{exclusive, LockDeadline};
+use crate::lock::{exclusive, shared, LockDeadline};
 use crate::store::{map_relate_error, open_store, OpenMode, Store};
 use crate::time::now_rfc3339_millis;
 use crate::url::redact_urls;
@@ -78,6 +78,25 @@ pub struct SyncOutcome {
     pub pushed: bool,
 }
 
+/// The report of one `rbd sync --dry-run` (design section 9).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DryRunOutcome {
+    /// True when the remote already has the `rbd-data` branch.
+    pub remote_branch: bool,
+    /// Commits on the local branch the remote lacks (every local commit when
+    /// the remote branch is absent).
+    pub ahead: u32,
+    /// Commits on the remote branch the local branch lacks.
+    pub behind: u32,
+    /// Changed note paths in `data/`, staged or not.
+    pub uncommitted: Vec<String>,
+    /// Note paths changed since the merge base on both sides: the ones a
+    /// merge would hand the driver.
+    pub both_sides_changed: Vec<String>,
+    /// What a real sync would do: `nothing`, `push`, `fast_forward` or
+    /// `merge`.
+    pub would: String,
+}
 /// The message of a local-only store's `rbd sync` (exit 2).
 const NO_REMOTE_MESSAGE: &str = "sync is unavailable (no remote configured)";
 /// The label directories whose `.md` files are relate notes.
@@ -177,6 +196,166 @@ pub fn sync_store(options: &SyncOptions) -> Result<SyncOutcome> {
         fixes,
         pushed,
     })
+}
+
+/// The `would` value of a dry run for the branch's committed state.
+fn dry_run_would(ahead: u32, behind: u32) -> &'static str {
+    match (ahead, behind) {
+        (0, 0) => "nothing",
+        (_, 0) => "push",
+        (0, _) => "fast_forward",
+        _ => "merge",
+    }
+}
+
+/// Report what a sync would do without writing anything in `data/` (design
+/// section 9): take the shared lock, list and fetch the remote branch (the
+/// fetch updates only the remote-tracking ref), and compare. Nothing is
+/// committed, merged or appended to `conflicts.jsonl`. A local-only store is
+/// the same [`Error::Usage`] as [`sync_store`]; an unreachable remote is
+/// [`Error::RemoteUnavailable`] (exit 7).
+pub fn sync_dry_run(options: &SyncOptions) -> Result<DryRunOutcome> {
+    let remote = configured_remote(options)?;
+    let deadline = LockDeadline::start()?;
+    let data = &options.data;
+    // The store lock lives beside `data` (`<store>/lock`); holding it shared
+    // keeps writers out while the report is built.
+    let _guard = shared(data, &deadline)?;
+
+    let listing = run_remote(
+        data,
+        &to_args(&["ls-remote", "--heads", remote, DEFAULT_BRANCH]),
+    )?;
+    if !listing.success {
+        return Err(remote_unavailable(remote, &listing.detail()));
+    }
+    let remote_branch = !listing.stdout.trim().is_empty();
+    let uncommitted = uncommitted_note_paths(data)?;
+
+    if !remote_branch {
+        // There is no remote tip to compare with: every local commit would be
+        // pushed and the branch created.
+        return Ok(DryRunOutcome {
+            remote_branch: false,
+            ahead: commit_count(data, "HEAD")?,
+            behind: 0,
+            uncommitted,
+            both_sides_changed: Vec::new(),
+            would: "push".to_string(),
+        });
+    }
+
+    let refspec = format!("+refs/heads/{DEFAULT_BRANCH}:refs/remotes/{remote}/{DEFAULT_BRANCH}");
+    let fetch = run_remote(data, &to_args(&["fetch", remote, refspec.as_str()]))?;
+    if !fetch.success {
+        return Err(remote_unavailable(remote, &fetch.detail()));
+    }
+    let remote_ref = format!("refs/remotes/{remote}/{DEFAULT_BRANCH}");
+    let (ahead, behind) = ahead_behind(data, &remote_ref)?;
+    let both_sides_changed = both_sides_changed(data, &remote_ref)?;
+    Ok(DryRunOutcome {
+        remote_branch: true,
+        ahead,
+        behind,
+        uncommitted,
+        both_sides_changed,
+        would: dry_run_would(ahead, behind).to_string(),
+    })
+}
+
+/// The number of commits reachable from `rev` (`git rev-list --count`).
+fn commit_count(data: &Path, rev: &str) -> Result<u32> {
+    let out = must_run_local(data, &to_args(&["rev-list", "--count", rev]))?;
+    out.trim().parse::<u32>().map_err(|_| {
+        Error::Unexpected(format!(
+            "git rev-list --count {rev} did not print a count in {}: {out:?}",
+            data.display()
+        ))
+    })
+}
+
+/// How many commits `HEAD` and `remote_ref` each have the other lacks:
+/// `(ahead, behind)` from `git rev-list --left-right --count`.
+fn ahead_behind(data: &Path, remote_ref: &str) -> Result<(u32, u32)> {
+    let range = format!("HEAD...{remote_ref}");
+    let out = must_run_local(
+        data,
+        &to_args(&["rev-list", "--left-right", "--count", &range]),
+    )?;
+    let mut counts = out.split_whitespace();
+    let ahead = counts.next().and_then(|n| n.parse::<u32>().ok());
+    let behind = counts.next().and_then(|n| n.parse::<u32>().ok());
+    match (ahead, behind) {
+        (Some(ahead), Some(behind)) => Ok((ahead, behind)),
+        _ => Err(Error::Unexpected(format!(
+            "git rev-list --left-right --count {range} failed in {}: {out:?}",
+            data.display()
+        ))),
+    }
+}
+
+/// The note paths changed on both sides since the merge base: the ones a
+/// merge would hand the driver. Empty when there is no merge base (unrelated
+/// histories) or nothing changed on one side.
+fn both_sides_changed(data: &Path, remote_ref: &str) -> Result<Vec<String>> {
+    let base = run_local(data, &to_args(&["merge-base", "HEAD", remote_ref]))?;
+    if !base.success {
+        return Ok(Vec::new());
+    }
+    let base = base.stdout.trim().to_string();
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ours = changed_note_paths(data, &base, "HEAD")?;
+    let theirs = changed_note_paths(data, &base, remote_ref)?;
+    Ok(ours.intersection(&theirs).cloned().collect())
+}
+
+/// The note paths in `git diff --name-only <from> <to>`.
+fn changed_note_paths(data: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    let out = must_run_local(data, &to_args(&["diff", "--name-only", from, to]))?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|path| is_note_path(path))
+        .map(str::to_string)
+        .collect())
+}
+
+/// The changed note paths in `data/`, staged or not, from
+/// `git status --porcelain -z --untracked-files=all`. A non-note file (the
+/// ontology, git's own metadata) is not a note and is left out.
+fn uncommitted_note_paths(data: &Path) -> Result<Vec<String>> {
+    let result = run_local(
+        data,
+        &to_args(&["status", "--porcelain", "-z", "--untracked-files=all"]),
+    )?;
+    if !result.success {
+        return Err(Error::Unexpected(format!(
+            "git status failed in {}: {}",
+            data.display(),
+            redact_urls(&result.detail())
+        )));
+    }
+    let mut paths = BTreeSet::new();
+    // Porcelain v1 -z entries are `XY <path>` separated by NUL; a rename or
+    // copy carries the source path as the next NUL chunk.
+    let mut entries = result.stdout.split('\0').filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() <= 3 || bytes[2] != b' ' {
+            continue;
+        }
+        let status = &entry[..2];
+        let path = &entry[3..];
+        if status.contains('R') || status.contains('C') {
+            entries.next();
+        }
+        if is_note_path(path) {
+            paths.insert(path.to_string());
+        }
+    }
+    Ok(paths.into_iter().collect())
 }
 
 /// The configured remote name, or the usage error of a local-only store.

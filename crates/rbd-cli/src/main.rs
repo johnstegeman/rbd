@@ -9,10 +9,10 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     blocked_issues, claim_issue, close_issue, create_issue, dep_add, dep_list, dep_remove,
     git_user_name, init_store, list_issues, now_rfc3339_millis, ready_issues, release_issue,
-    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, sync_store,
-    update_issue, with_store_read, with_store_write, Config, Digest, EdgeRef, Edges, Envelope,
-    Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, ResolveRequest,
-    SyncOptions, SyncOutcome, WhereOutput,
+    reopen_issue, resolve_actor, resolve_store, run_merge_driver, show_issue, sync_dry_run,
+    sync_store, update_issue, with_store_read, with_store_write, Config, Digest, DryRunOutcome,
+    EdgeRef, Edges, Envelope, Error, FullIssue, InitOptions, InitOutcome, IssueUpdate, ListFilter,
+    NewIssue, ResolveRequest, SyncOptions, SyncOutcome, WhereOutput,
 };
 
 #[derive(Parser)]
@@ -619,14 +619,9 @@ fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Res
 
 /// `rbd sync`: sync the store with its remote (design section 3). The text
 /// form prints the counts of the one sync; `--json` carries the same counts.
+/// `--dry-run` (design section 9) reports what a sync would do and writes
+/// nothing in `data/`.
 fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
-    if dry_run {
-        // `sync --dry-run` (design section 9) reports without writing; it is
-        // refused rather than running a real sync.
-        return Err(Error::Usage(
-            "sync --dry-run is not available yet".to_string(),
-        ));
-    }
     let where_out = resolved(cli)?;
     let config = Config::load(&where_out.store)?;
     let options = SyncOptions {
@@ -639,6 +634,15 @@ fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<(), Error> {
         },
         actor: actor(cli),
     };
+    if dry_run {
+        let outcome = sync_dry_run(&options)?;
+        if cli.json {
+            println!("{}", Envelope::success(&outcome).to_json());
+        } else {
+            print_dry_run(&outcome);
+        }
+        return Ok(());
+    }
     let outcome = sync_store(&options)?;
     if cli.json {
         println!("{}", Envelope::success(&outcome).to_json());
@@ -726,6 +730,18 @@ fn print_sync(outcome: &SyncOutcome) {
     println!(
         "sync: added {} changed {} removed {} merged {} fixes {}; {}",
         outcome.added, outcome.changed, outcome.removed, outcome.merged, outcome.fixes, pushed
+    );
+}
+
+/// The text form of `sync --dry-run` (design section 9): one report line.
+fn print_dry_run(outcome: &DryRunOutcome) {
+    println!(
+        "would: {}; ahead {}, behind {}, uncommitted {}, both sides changed {}",
+        outcome.would,
+        outcome.ahead,
+        outcome.behind,
+        outcome.uncommitted.len(),
+        outcome.both_sides_changed.len()
     );
 }
 

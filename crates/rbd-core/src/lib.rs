@@ -62,7 +62,9 @@ pub use resolve::{
     ResolveRequest, Resolved, ResolvedBy, WhereOutput,
 };
 pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, BODY_PROPERTIES};
-pub use sync::{settle_ontology, sync_store, SyncOptions, SyncOutcome};
+pub use sync::{
+    settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,
+};
 pub use time::{format_rfc3339_millis, now_rfc3339_millis};
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
