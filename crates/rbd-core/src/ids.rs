@@ -17,6 +17,9 @@ pub const MAX_ID_LEN: usize = 64;
 /// The shortest hash part of an id.
 pub const MIN_HASH_LEN: usize = 4;
 
+/// The length, in characters, of the hash in a Gate or Comment id.
+pub const SHORT_ID_LEN: usize = 8;
+
 /// The base-36 alphabet (lowercase, so ids stay lowercase).
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -95,8 +98,55 @@ pub fn generate_id(
     issue_count: u64,
     exists: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<String> {
-    let max_hash = max_hash_len(prefix);
-    let mut length = hash_length(issue_count);
+    generate_hashed_id(
+        prefix,
+        "",
+        title,
+        created_at,
+        nonce,
+        hash_length(issue_count),
+        exists,
+    )
+}
+
+/// Generate a new wisp id: `<prefix>-w-<hash>`, the [`generate_id`] algorithm
+/// with the hash length counted over the existing wisps and room for the `-w-`
+/// infix inside [`MAX_ID_LEN`].
+pub fn generate_wisp_id(
+    prefix: &str,
+    title: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    wisp_count: u64,
+    exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<String> {
+    generate_hashed_id(
+        prefix,
+        "w-",
+        title,
+        created_at,
+        nonce,
+        hash_length(wisp_count),
+        exists,
+    )
+}
+
+/// The shared id generator behind [`generate_id`] and [`generate_wisp_id`]:
+/// `<prefix>-<tag><hash>`, where the hash is the low-order `length`
+/// characters of the base-36 SHA-256 digest of title, creation time and nonce
+/// (see [`generate_id`]). `length` comes from [`hash_length`] and grows by one
+/// on a collision, extending the hash to the left.
+fn generate_hashed_id(
+    prefix: &str,
+    tag: &str,
+    title: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    start_length: usize,
+    exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<String> {
+    let max_hash = max_hash_len(prefix, tag);
+    let mut length = start_length;
     let mut attempt: u32 = 0;
     loop {
         let digits = digest_base36(title, created_at, nonce, attempt);
@@ -107,7 +157,7 @@ pub fn generate_id(
                 )));
             }
             let start = digits.len() - length;
-            let candidate = format!("{prefix}-{}", &digits[start..]);
+            let candidate = format!("{prefix}-{tag}{}", &digits[start..]);
             if !exists(&candidate)? {
                 return Ok(candidate);
             }
@@ -120,11 +170,11 @@ pub fn generate_id(
     }
 }
 
-/// The longest hash that still fits in [`MAX_ID_LEN`] beside `prefix-`.
-fn max_hash_len(prefix: &str) -> usize {
+/// The longest hash that still fits in [`MAX_ID_LEN`] beside `prefix-` and `tag`.
+fn max_hash_len(prefix: &str, tag: &str) -> usize {
     MAX_ID_LEN
         .saturating_sub(prefix.chars().count())
-        .saturating_sub(1)
+        .saturating_sub(1 + tag.chars().count())
 }
 
 /// The next child id, `<parent>.<n>`: `n` is the largest existing child
@@ -236,6 +286,34 @@ fn base36(bytes: &[u8]) -> String {
         .rev()
         .map(|&d| DIGITS[d as usize] as char)
         .collect()
+}
+
+/// Mint a Gate (`kind` `"gate"`) or Comment (`kind` `"cmt"`) id: `kind`
+/// followed by the last [`SHORT_ID_LEN`] characters of the base-36 SHA-256
+/// digest of issue id, actor, creation time, nonce and attempt, left-padded to
+/// 50 characters so the slice is stable. A collision retries with the next
+/// `attempt` (a fresh nonce inside the transaction).
+pub fn mint_short_id(
+    kind: &str,
+    issue_id: &str,
+    actor: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    attempt: u32,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(issue_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(actor.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(created_at.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(nonce);
+    hasher.update(attempt.to_be_bytes());
+    let encoded = base36(&hasher.finalize());
+    let padded = format!("{encoded:0>50}");
+    let start = padded.len() - SHORT_ID_LEN;
+    format!("{kind}-{}", &padded[start..])
 }
 
 #[cfg(test)]
@@ -456,5 +534,63 @@ mod tests {
             "10",
             "leading zeroes do not change the number"
         );
+    }
+
+    #[test]
+    fn short_id_is_kind_dash_8_base36() {
+        let at = "2026-12-23T10:00:00.000Z";
+        let gate = mint_short_id("gate", "rbd-abc", "alice", at, &[7u8; 16], 0);
+        assert_eq!(gate.len(), 13);
+        assert!(gate.starts_with("gate-"));
+        assert!(gate[5..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()));
+        let cmt = mint_short_id("cmt", "rbd-abc", "alice", at, &[7u8; 16], 0);
+        assert_eq!(cmt.len(), 12);
+        assert!(cmt.starts_with("cmt-"));
+    }
+
+    #[test]
+    fn short_id_is_deterministic_and_nonce_sensitive() {
+        let a = mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 0);
+        assert_eq!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 1)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[2u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abd", "alice", "t", &[1u8; 16], 0)
+        );
+    }
+
+    #[test]
+    fn wisp_id_shape() {
+        let id = generate_wisp_id(
+            "rbd",
+            "a title",
+            "2026-12-23T10:00:00.000Z",
+            &[1u8; 16],
+            0,
+            &|_| Ok(false),
+        )
+        .unwrap();
+        assert!(id.starts_with("rbd-w-"), "{id}");
+        assert_eq!(id.len(), "rbd-w-".len() + 4);
+    }
+
+    #[test]
+    fn wisp_id_grows_on_collision() {
+        let first = generate_wisp_id("rbd", "t", "now", &[1u8; 16], 0, &|_| Ok(false)).unwrap();
+        let second =
+            generate_wisp_id("rbd", "t", "now", &[1u8; 16], 0, &|id| Ok(id == first)).unwrap();
+        assert_eq!(second.len(), first.len() + 1);
     }
 }
