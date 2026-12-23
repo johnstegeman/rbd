@@ -10,13 +10,13 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, close_issue, close_wisp, create_issue,
     create_wisp, delete_wisp, dep_add, dep_list, dep_remove, forget, git_user_name, init_store,
-    list_comments, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis,
+    list_comments, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, sync_dry_run, sync_store,
     update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config, Digest,
     DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, PromoteOutcome, ResolveRequest, SyncOptions,
-    SyncOutcome, WhereOutput, Wisp, GATE_TYPES,
+    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -232,6 +232,15 @@ enum Command {
     Forget {
         /// The memory key.
         key: String,
+    },
+    /// Print the session context: workspace, counts, claims, ready work, memories and rules.
+    Prime {
+        /// Compact output capped at 700 characters; ignores --budget.
+        #[arg(long)]
+        lean: bool,
+        /// Maximum characters of full-mode output (default 6000).
+        #[arg(long, value_name = "N")]
+        budget: Option<usize>,
     },
     /// Sync the store with its remote.
     Sync {
@@ -552,6 +561,7 @@ fn run() -> Result<(), Error> {
         Some(Command::Recall { key }) => cmd_recall(&cli, key),
         Some(Command::Memories { query }) => cmd_memories(&cli, query.as_deref()),
         Some(Command::Forget { key }) => cmd_forget(&cli, key),
+        Some(Command::Prime { lean, budget }) => cmd_prime(&cli, *lean, *budget),
         Some(Command::MergeDriver {
             base,
             ours,
@@ -977,6 +987,32 @@ fn cmd_forget(cli: &Cli, key: &str) -> Result<(), Error> {
         println!("{}", Envelope::success(&()).to_json());
     } else {
         println!("forgot {key}");
+    }
+    Ok(())
+}
+
+/// `rbd prime`: the session context, read-only under the shared lock. The
+/// workspace line carries `where`'s `kind` string; `--json` data is the whole
+/// `PrimeOutput` and its `text` is the exact text output.
+fn cmd_prime(cli: &Cli, lean: bool, budget: Option<usize>) -> Result<(), Error> {
+    let where_out = resolved(cli)?;
+    let workspace = PrimeWorkspace {
+        store: where_out.store.display().to_string(),
+        prefix: where_out.prefix,
+        kind: where_out.kind.as_str().to_string(),
+    };
+    let opts = PrimeOptions {
+        lean,
+        budget: budget.unwrap_or(DEFAULT_PRIME_BUDGET),
+    };
+    let actor = actor(cli);
+    let output = with_store_read(&where_out.data, |conn| {
+        prime(conn, &opts, &workspace, &actor)
+    })?;
+    if cli.json {
+        println!("{}", Envelope::success(&output).to_json());
+    } else {
+        print!("{}", output.text);
     }
     Ok(())
 }

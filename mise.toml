@@ -73,6 +73,10 @@ run = "cargo test --release -p rbd-cli --test deps -- --ignored --nocapture perf
 description = "Step 6 acceptance: `rbd sync` at 2,000 issues after one remote change (release build) stays under 10 s. Seeds the graph, publishes it through a clone and prints the measured time."
 run = "cargo test --release -p rbd-cli --test sync_perf -- --ignored --nocapture perf_sync_2000"
 
+[tasks.perf-prime]
+description = "Step 7a acceptance: `rbd prime` at 2,000 issues (release build) stays within the 6,000-character budget and under 500 ms. Seeds the graph and prints the measured time."
+run = "cargo test --release -p rbd-cli --test prime -- --ignored --nocapture perf_prime"
+
 [tasks.lint]
 description = "Format and lint the workspace. This is what CI runs on all three platforms."
 run = "cargo fmt --check --all && cargo clippy --workspace --all-targets --release -- -D warnings"

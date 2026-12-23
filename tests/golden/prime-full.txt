@@ -1,0 +1,19 @@
+# rbd active
+workspace: rbd in primary (store <store>)
+counts: 5 open (3 ready, 2 blocked), 3 in progress, 1 pending gates
+
+## Your claims
+rbd-iiii P1 bug Second ada claim
+rbd-aaaa P2 task Wire the sync retry
+
+## Ready
+rbd-dddd P1 bug Ready bug two
+rbd-cccc P2 task Ready task one
+rbd-gggg P2 task Another ready task
+
+## Memories
+zebra-notes: Prefer small modules. Keep tests fast.
+alpha-fact: The store lives in .rbd.
+
+## Rules
+track work in rbd; claim an issue before starting it (rbd claim <id>); close it with a reason (rbd close <id> --reason ...); record durable facts with rbd remember; do not edit files under .rbd/.

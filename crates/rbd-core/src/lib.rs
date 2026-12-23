@@ -17,6 +17,7 @@ pub mod issues;
 pub mod lock;
 pub mod memories;
 pub mod merge;
+pub mod prime;
 pub mod readiness;
 pub mod resolve;
 pub mod store;
@@ -67,6 +68,10 @@ pub use memories::{
     MAX_KEY_LEN, MAX_MEMORY_BYTES,
 };
 pub use merge::{canonical_text, merge_notes, Note, Prop};
+pub use prime::{
+    prime, PrimeCounts, PrimeMemories, PrimeMemory, PrimeOmitted, PrimeOptions, PrimeOutput,
+    PrimeWorkspace, DEFAULT_PRIME_BUDGET, LEAN_CAP, RULES_FULL, RULES_LEAN,
+};
 pub use readiness::{blocked_issues, ready_issues, BlockedIssue, Reason};
 pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,

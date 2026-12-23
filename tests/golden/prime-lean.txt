@@ -1,0 +1,7 @@
+workspace: rbd in primary (store <store>)
+counts: 5 open (3 ready, 2 blocked), 3 in progress, 1 pending gates
+claims: rbd-iiii, rbd-aaaa
+ready: rbd-dddd P1 bug Ready bug two
+ready: rbd-cccc P2 task Ready task one
+ready: rbd-gggg P2 task Another ready task
+rules: track work in rbd; claim an issue before starting it (rbd claim <id>); close it with a reason (rbd close <id> --reason ...); record durable facts with rbd remember; do not edit files under .rbd/.

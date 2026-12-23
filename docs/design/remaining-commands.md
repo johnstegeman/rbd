@@ -99,9 +99,9 @@ The spec's old `recall [<key>]` form is replaced by `memories`.
 
 `rbd prime [--lean] [--json] [--budget n]` prints the context an agent loads once per session. It is read-only, deterministic (no timestamps, no clock-dependent text), and states the checkout kind.
 
-Full mode, in order, as plain text; `--budget` (default 6,000 characters) trims later sections first by dropping rows and appending `(N more: rbd <command>)`:
+Full mode, in order, as plain text; `--budget` (default 6,000 characters) trims later sections first by dropping rows and appending `(N more: rbd <command>)` (memories, then ready, then your claims; the marker for your claims is `(N more: rbd list --status in_progress)`), measured over the whole text including the markers:
 
-1. `# rbd active` then one line `workspace: <prefix> in <kind> (store <path>)` (`kind` from `where`: `primary` or `linked worktree`).
+1. `# rbd active` then one line `workspace: <prefix> in <kind> (store <path>)` (`kind` is the exact string `where` reports: `primary`, `linked_worktree`, `bare_repository`, `jj_workspace` or `outside_repo`).
 2. `counts: <open> open (<ready> ready, <blocked> blocked), <in_progress> in progress, <gates> pending gates` (`<gates>` counts only pending gates whose issue is not closed: the `gate list` rule).
 3. `## Your claims`: in_progress issues whose `claimed_by` is the actor, one digest line each (`<id> P<n> <type> <title>`), ordered as `list`. Omitted when none.
 4. `## Ready`: up to 10 ready digests in `ready` order, then `(N more: rbd ready)`.
