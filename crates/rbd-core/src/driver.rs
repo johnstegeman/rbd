@@ -15,7 +15,7 @@ use relate::{Value, ValueMap};
 use crate::conflicts::append_conflict;
 use crate::error::{Error, Result};
 use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
-use crate::merge::{merge_notes, Note, Prop};
+use crate::merge::{id_collision_detail, merge_notes, Note, Prop};
 use crate::store::{open_store, OpenMode};
 use crate::time::now_rfc3339_millis;
 
@@ -314,9 +314,12 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
 /// rendered back into relate's canonical form. Each conflict record the merge
 /// produced is appended to `<store>/conflicts.jsonl`, where the store is the
 /// parent of the working directory: git runs the driver from the worktree
-/// root (design section 5). The driver takes no lock — sync already holds it
-/// and a one-line append is atomic enough. Only when every record is in is
-/// `%A` written, in one write and never with conflict markers.
+/// root (design section 5). An `id_collision` record (2.4) carries both
+/// original notes in full under its `detail`, read from `%A` and `%B` before
+/// `%A` is overwritten ([`crate::merge::id_collision_detail`]). The driver
+/// takes no lock — sync already holds it and a one-line append is atomic
+/// enough. Only when every record is in is `%A` written, in one write and
+/// never with conflict markers.
 ///
 /// Any failure — a snapshot relate will not read (a parse failure, conflict
 /// markers, an unknown label directory), a render failure, a write or an
@@ -341,6 +344,14 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
     // before anything is written so that a failure here leaves `%A` untouched.
     let store = store_directory(path)?;
 
+    // An `id_collision` record carries both original notes in full (design
+    // 2.4 and section 6): their text is read before `%A` is overwritten.
+    let originals = if records.iter().any(|record| record.kind == "id_collision") {
+        Some((snapshot_text(ours, path)?, snapshot_text(theirs, path)?))
+    } else {
+        None
+    };
+
     // The records go in first: the driver exits 6 on any failure and leaves
     // `%A` byte-identical to what git handed it, so `%A` is written last.
     let at = now_rfc3339_millis();
@@ -350,6 +361,11 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
         filled.at = at.clone();
         filled.actor = actor.clone();
         filled.sync = String::new();
+        if let Some((ours_text, theirs_text)) = &originals {
+            if filled.kind == "id_collision" {
+                filled.detail = id_collision_detail(ours_text, theirs_text);
+            }
+        }
         append_conflict(&store, &filled).map_err(|err| driver_failure(path, &err))?;
     }
 
@@ -370,6 +386,18 @@ pub fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) ->
 /// failure (design 2.6 step 4).
 fn read_snapshot(file: &Path, path: &Path) -> Result<Note> {
     read_note(file, path).map_err(|err| driver_failure(path, &err))
+}
+
+/// One snapshot's bytes as text, for an `id_collision` record's `detail`: the
+/// original note in full (design 2.4 and section 6). A failure is the
+/// driver's exit 6 naming the note.
+fn snapshot_text(file: &Path, path: &Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|err| {
+        driver_failure(
+            path,
+            &Error::Unexpected(format!("cannot read {}: {err}", file.display())),
+        )
+    })
 }
 
 /// The store directory the driver appends `conflicts.jsonl` to: the parent of

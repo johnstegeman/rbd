@@ -648,6 +648,247 @@ fn close_versus_claim_is_last_write_on_status() {
     assert_eq!(records[0].lost, json!("in_progress"));
 }
 
+// --- add/add (design 2.4) --------------------------------------------------
+
+#[test]
+fn add_add_with_the_same_identity_merges_without_a_record() {
+    // A repeated sync of the same created note: both sides carry the same
+    // `created_at` and `created_by`, so this is the same note created twice
+    // and the normal rules merge it.
+    let ours = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("same")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("same")),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(prop(&merged, "title"), Some(&text("same")));
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert!(records.is_empty(), "{records:?}");
+
+    // Differing content still merges by the normal rules (a `field` record
+    // for the title), and never records an id collision.
+    let theirs = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("theirs")),
+        ("updated_at", text(T3)),
+    ]);
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+    assert_eq!(prop(&merged, "title"), Some(&text("theirs")));
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "field");
+    assert_eq!(records[0].field.as_deref(), Some("title"));
+}
+
+#[test]
+fn add_add_with_different_identity_records_an_id_collision() {
+    // Ours was created later but updated earlier; theirs has the earlier
+    // `created_at`, so theirs keeps the identity while ours wins the title on
+    // the later `updated_at`.
+    let ours = note(&[
+        ("created_at", text(T2)),
+        ("created_by", text("grace")),
+        ("title", text("ours")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("theirs")),
+        ("updated_at", text(T1)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(
+        prop(&merged, "created_at"),
+        Some(&text(T1)),
+        "the identity comes from the earlier created_at"
+    );
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert_eq!(
+        prop(&merged, "title"),
+        Some(&text("ours")),
+        "everything else merges by the normal rules with an empty base"
+    );
+    assert_eq!(prop(&merged, "updated_at"), Some(&text(T2)));
+
+    // Only the title is a field conflict: `created_at` and `created_by` are
+    // the identity, never a scalar conflict of their own.
+    let fields: Vec<&str> = records
+        .iter()
+        .filter(|record| record.kind == "field")
+        .filter_map(|record| record.field.as_deref())
+        .collect();
+    assert_eq!(fields, vec!["title"], "{records:?}");
+
+    let collided = records
+        .iter()
+        .find(|record| record.kind == "id_collision")
+        .unwrap_or_else(|| panic!("an id_collision record: {records:?}"));
+    assert_eq!(collided.id, "rbd-abc");
+    assert_eq!(collided.field, None);
+    assert_eq!(collided.kept, json!(null));
+    assert_eq!(collided.lost, json!(null));
+    assert_eq!(collided.detail, json!({}), "the driver fills the originals");
+    assert_eq!(collided.at, "", "the caller fills the timestamp");
+    assert_eq!(collided.sync, "", "the caller fills the sync sha");
+    assert_eq!(collided.actor, "", "the caller fills the actor");
+
+    // Swapped sides settle on the same note and the same identity.
+    let (swapped, records) = merge_notes(None, &theirs, &ours);
+    assert_eq!(prop(&swapped, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&swapped, "created_by"), Some(&text("ada")));
+    assert_eq!(prop(&swapped, "title"), Some(&text("ours")));
+    assert!(
+        records.iter().any(|record| record.kind == "id_collision"),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn id_collision_equal_created_at_keeps_the_larger_created_by() {
+    let ours = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("title", text("same")),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("grace")),
+        ("title", text("same")),
+        ("updated_at", text(T2)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T1)));
+    assert_eq!(
+        prop(&merged, "created_by"),
+        Some(&text("grace")),
+        "an equal created_at tie breaks by the larger created_by"
+    );
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "id_collision");
+
+    // Whichever side is ours, the larger created_by keeps the identity.
+    let (swapped, _) = merge_notes(None, &theirs, &ours);
+    assert_eq!(prop(&swapped, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&swapped, "created_by"), Some(&text("grace")));
+}
+
+#[test]
+fn add_add_of_a_child_id_records_an_id_collision_under_the_child_name() {
+    let ours = labelled_note(
+        "Issue",
+        "rbd-abc.1",
+        &[
+            ("created_at", text(T2)),
+            ("created_by", text("grace")),
+            ("title", text("ours")),
+            ("updated_at", text(T2)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Issue",
+        "rbd-abc.1",
+        &[
+            ("created_at", text(T1)),
+            ("created_by", text("ada")),
+            ("title", text("theirs")),
+            ("updated_at", text(T1)),
+        ],
+    );
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(merged.label, "Issue");
+    assert_eq!(merged.name, "rbd-abc.1");
+    assert_eq!(prop(&merged, "created_at"), Some(&text(T1)));
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    let collided = records
+        .iter()
+        .find(|record| record.kind == "id_collision")
+        .unwrap_or_else(|| panic!("an id_collision record: {records:?}"));
+    assert_eq!(collided.id, "rbd-abc.1");
+}
+
+#[test]
+fn id_collision_takes_the_label_and_name_from_the_identity_side() {
+    let ours = labelled_note(
+        "Wisp",
+        "rbd-w2",
+        &[
+            ("created_at", text(T2)),
+            ("created_by", text("grace")),
+            ("updated_at", text(T2)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Wisp",
+        "rbd-w1",
+        &[
+            ("created_at", text(T1)),
+            ("created_by", text("ada")),
+            ("updated_at", text(T1)),
+        ],
+    );
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(merged.label, "Wisp");
+    assert_eq!(merged.name, "rbd-w1");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].kind, "id_collision");
+    assert_eq!(records[0].id, "rbd-w1");
+}
+
+#[test]
+fn an_add_add_claim_with_no_base_claim_is_kept_without_a_release_record() {
+    // With no base there was no claim to release: the side with no claim did
+    // not release one, so the claiming side wins as the one side that changed
+    // the claim, and no `claim_over_release` record is written.
+    let ours = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("status", text("in_progress")),
+        ("claimed_by", text("ada")),
+        ("claimed_at", text(T2)),
+        ("updated_at", text(T2)),
+    ]);
+    let theirs = note(&[
+        ("created_at", text(T1)),
+        ("created_by", text("ada")),
+        ("status", text("open")),
+        ("updated_at", text(T3)),
+    ]);
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(prop(&merged, "claimed_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "claimed_at"), Some(&text(T2)));
+    // The later side's `open` won the status group, and the kept claim is
+    // normalised back to `in_progress`.
+    assert_eq!(prop(&merged, "status"), Some(&text("in_progress")));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.kind != "claim_over_release"),
+        "no release happened: {records:?}"
+    );
+}
+
 // --- edges (design 2.3) ----------------------------------------------------
 
 /// The three properties every edge in this file carries.

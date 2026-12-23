@@ -82,12 +82,18 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The canonical note relate writes for one Issue with `title` and
-/// `updated_at`, all other properties equal on every side.
-fn issue_note(title: &str, updated_at: &str) -> Vec<u8> {
+/// The canonical note relate writes for one Issue named `name` with the given
+/// identity, `title` and `updated_at`, all other properties equal.
+fn issue_note_with(
+    name: &str,
+    created_at: &str,
+    created_by: &str,
+    title: &str,
+    updated_at: &str,
+) -> Vec<u8> {
     let mut props = BTreeMap::new();
-    props.insert("created_at".to_string(), Prop::Text(CREATED_AT.to_string()));
-    props.insert("created_by".to_string(), Prop::Text("ada".to_string()));
+    props.insert("created_at".to_string(), Prop::Text(created_at.to_string()));
+    props.insert("created_by".to_string(), Prop::Text(created_by.to_string()));
     props.insert("priority".to_string(), Prop::Int(2));
     props.insert("status".to_string(), Prop::Text("open".to_string()));
     props.insert("title".to_string(), Prop::Text(title.to_string()));
@@ -95,11 +101,17 @@ fn issue_note(title: &str, updated_at: &str) -> Vec<u8> {
     props.insert("updated_at".to_string(), Prop::Text(updated_at.to_string()));
     let note = Note {
         label: "Issue".to_string(),
-        name: "rbd-7drv".to_string(),
+        name: name.to_string(),
         props,
         edges: BTreeMap::new(),
     };
     render_note(&note).expect("render the canonical note")
+}
+
+/// The canonical note relate writes for `rbd-7drv` with `title` and
+/// `updated_at`, all other properties equal on every side.
+fn issue_note(title: &str, updated_at: &str) -> Vec<u8> {
+    issue_note_with("rbd-7drv", CREATED_AT, "ada", title, updated_at)
 }
 
 /// Write git's three snapshots into `dir`: base `"T0"`, ours `ours_title`,
@@ -258,5 +270,82 @@ fn a_record_that_cannot_be_appended_exits_6_and_leaves_ours_untouched() {
         std::fs::read(&ours).expect("read our snapshot"),
         before,
         "%A is byte-identical to before the failed merge: records go in first"
+    );
+}
+
+#[test]
+fn an_add_add_merge_puts_both_original_notes_in_the_id_collision_detail() {
+    let store = Store::new("id-collision");
+    let rel = PathBuf::from("Issue/rbd-abc.md");
+    let ours = store.files.join("ours.md");
+    let theirs = store.files.join("theirs.md");
+    // Ours was created first and theirs was updated later: the merged note
+    // keeps ours' identity and takes theirs' title, and the collision record
+    // carries both snapshots as git handed them over.
+    let ours_original = issue_note_with("rbd-abc", CREATED_AT, "ada", "T1", OURS_CLOCK);
+    let theirs_original = issue_note_with(
+        "rbd-abc",
+        "2026-12-23T09:00:00.500Z",
+        "grace",
+        "T2",
+        THEIRS_CLOCK,
+    );
+    std::fs::write(&ours, &ours_original).expect("write our snapshot");
+    std::fs::write(&theirs, &theirs_original).expect("write their snapshot");
+
+    // git passes an empty `%O` for an add/add.
+    let empty = PathBuf::from("");
+    let out = store.merge_driver(&[&empty, &ours, &theirs, &rel], &[("RBD_ACTOR", "bob")]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.is_empty(),
+        "the driver prints nothing on success: {stderr}"
+    );
+
+    assert_eq!(
+        std::fs::read(&ours).expect("read the merged note"),
+        issue_note_with("rbd-abc", CREATED_AT, "ada", "T2", THEIRS_CLOCK),
+        "the merged note keeps the earlier note's identity and the later title"
+    );
+
+    let records = read_conflicts(&store.store_dir()).expect("read the conflict records");
+    let kinds: Vec<&str> = records.iter().map(|record| record.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["field", "id_collision"],
+        "only the title is a field conflict: {records:?}"
+    );
+    let collided = &records[1];
+    assert_eq!(collided.id, "rbd-abc");
+    assert_eq!(collided.field, None);
+    assert_eq!(collided.sync, "");
+    assert_eq!(collided.actor, "bob");
+    assert!(!collided.at.is_empty(), "at is the merge's timestamp");
+    assert_eq!(
+        collided.detail,
+        serde_json::json!({
+            "ours": String::from_utf8_lossy(&ours_original).to_string(),
+            "theirs": String::from_utf8_lossy(&theirs_original).to_string(),
+        }),
+        "the detail holds both original notes in full"
+    );
+
+    // No rename and no other note is touched: the store directory holds only
+    // the worktree the driver ran in and the record file.
+    let mut entries: Vec<String> = std::fs::read_dir(store.store_dir())
+        .expect("list the store directory")
+        .map(|entry| {
+            entry
+                .expect("a store entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["conflicts.jsonl".to_string(), "data".to_string()]
     );
 }

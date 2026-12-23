@@ -54,6 +54,11 @@ const LABELS: &str = "labels";
 /// and a difference between the sides never records a conflict.
 const IMMUTABLE_EDGE_PROPS: [&str; 2] = ["created_at", "created_by"];
 
+/// Design 2.4's identity properties: an add/add (no base) whose sides disagree
+/// on either is an id collision, and the side chosen for the identity keeps
+/// its pair; they are never merged as scalars.
+const IDENTITY_PROPS: [&str; 2] = ["created_at", "created_by"];
+
 /// The `status` property, which decides an Issue's status group and is what
 /// 2.2's normalisation reads.
 const STATUS: &str = "status";
@@ -83,28 +88,93 @@ pub fn canonical_text(prop: Option<&Prop>) -> Option<String> {
 
 /// Merge three snapshots of one note: `base` is `%O` (absent for an add/add,
 /// which design 2.4 settles), `ours` is `%A` and `theirs` is `%B`. The result
-/// carries `ours`'s label and name, and every conflict record the merge
+/// carries `ours`'s label and name — except for an id collision, where the
+/// identity comes from the earlier side — and every conflict record the merge
 /// produced, with `at`, `sync` and `actor` left empty for the caller to fill.
 ///
 /// This runs design 2.1's scalar rules (1, 2, 4, 5 and 7) and its groups
 /// (rule 3: the status group; 2.2: the claim group, with the normalisation
-/// that follows the groups), plus 2.3's edge-entry and `labels` set rules. The
-/// add/add identity rules (2.4) are settled elsewhere.
+/// that follows the groups), plus 2.3's edge-entry and `labels` set rules, and
+/// 2.4's add/add rules: with no base, two sides with the same `created_at` and
+/// `created_by` are the same note created twice and merge by the normal rules;
+/// otherwise it is an id collision, merged by the normal rules with an empty
+/// base, whose identity (`name`, `created_at`, `created_by` and label) comes
+/// from the earlier side, and an `id_collision` record is appended with an
+/// empty `detail` for the caller to fill with both originals
+/// ([`id_collision_detail`]).
 pub fn merge_notes(base: Option<&Note>, ours: &Note, theirs: &Note) -> (Note, Vec<ConflictRecord>) {
     let clock_ours = note_clock(ours);
     let clock_theirs = note_clock(theirs);
     let mut records = Vec::new();
-    let props = merge_props(base, ours, theirs, &clock_ours, &clock_theirs, &mut records);
+    // 2.4: an empty base whose sides disagree on the identity is an id
+    // collision; the earlier side keeps the identity and both originals go
+    // into an `id_collision` record the caller fills.
+    let identity = base
+        .is_none()
+        .then(|| colliding_identity(ours, theirs))
+        .flatten();
+    let props = merge_props(
+        base,
+        ours,
+        theirs,
+        &clock_ours,
+        &clock_theirs,
+        identity,
+        &mut records,
+    );
     let edges = merge_edges(base, ours, theirs, &clock_ours, &clock_theirs, &mut records);
-    (
-        Note {
-            label: ours.label.clone(),
-            name: ours.name.clone(),
-            props,
-            edges,
-        },
-        records,
-    )
+    let (label, name) = match identity {
+        Some(identity) => (identity.label.clone(), identity.name.clone()),
+        None => (ours.label.clone(), ours.name.clone()),
+    };
+    let merged = Note {
+        label,
+        name,
+        props,
+        edges,
+    };
+    if identity.is_some() {
+        records.push(record(
+            &merged,
+            "id_collision",
+            None,
+            None,
+            None,
+            serde_json::json!({}),
+        ));
+    }
+    (merged, records)
+}
+
+/// The `detail` of an `id_collision` record (design 2.4 and section 6): both
+/// original notes in full, as strings, `ours` being `%A` and `theirs` `%B`.
+pub fn id_collision_detail(ours_text: &str, theirs_text: &str) -> serde_json::Value {
+    serde_json::json!({ "ours": ours_text, "theirs": theirs_text })
+}
+
+/// Design 2.4's id collision: with no base, `created_at` and `created_by` are
+/// the note's identity, and sides that disagree on either are two different
+/// notes created under the same id. Returns the side whose identity the merge
+/// keeps — the earlier `created_at`, an absent one being the earliest, and on
+/// equal `created_at` the larger `created_by` (an absent one being the
+/// smallest) — or `None` when both sides carry the same identity: the same
+/// note created twice, which merges by the normal rules.
+fn colliding_identity<'a>(ours: &'a Note, theirs: &'a Note) -> Option<&'a Note> {
+    let created_at =
+        |note: &Note| canonical_text(note.props.get(IDENTITY_PROPS[0])).unwrap_or_default();
+    let created_by =
+        |note: &Note| canonical_text(note.props.get(IDENTITY_PROPS[1])).unwrap_or_default();
+    let (ours_at, theirs_at) = (created_at(ours), created_at(theirs));
+    let (ours_by, theirs_by) = (created_by(ours), created_by(theirs));
+    if ours_at == theirs_at && ours_by == theirs_by {
+        return None;
+    }
+    let ours_keeps = match ours_at.cmp(&theirs_at) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => ours_by >= theirs_by,
+    };
+    Some(if ours_keeps { ours } else { theirs })
 }
 
 /// A side's note clock: its `updated_at` as canonical text, the empty string
@@ -176,13 +246,16 @@ fn merge_scalar(
 ///
 /// The two groups (design 2.1 rule 3 and 2.2) are decided once each, as units,
 /// before every other property goes through the scalar rule; design 2.2's
-/// normalisation runs on the groups' result.
+/// normalisation runs on the groups' result. On an id collision (2.4) the
+/// `created_at` and `created_by` are not scalars of their own: the identity
+/// side's pair is the result and never a conflict record.
 fn merge_props(
     base: Option<&Note>,
     ours: &Note,
     theirs: &Note,
     clock_ours: &str,
     clock_theirs: &str,
+    identity: Option<&Note>,
     records: &mut Vec<ConflictRecord>,
 ) -> BTreeMap<String, Prop> {
     let mut merged = BTreeMap::new();
@@ -213,6 +286,17 @@ fn merge_props(
         if CLAIM_GROUP.contains(&key) || status.is_some_and(|group| group.contains(&key)) {
             // Decided as a unit of its group above.
             continue;
+        }
+
+        if IDENTITY_PROPS.contains(&key) {
+            if let Some(identity) = identity {
+                // 2.4: an id collision keeps the identity side's `created_at`
+                // and `created_by`; they are not scalars and never a record.
+                if let Some(value) = identity.props.get(key) {
+                    merged.insert(key.to_string(), value.clone());
+                }
+                continue;
+            }
         }
 
         let o = base.and_then(|base| base.props.get(key));
@@ -371,7 +455,10 @@ fn merge_status_group(
 /// claim, or a release): that side. Both sides made a new claim: the earlier
 /// `claimed_at`, an equal one broken by the smaller `claimed_by`, and the
 /// loser is recorded as a `claim`. A new claim against a release: the claim,
-/// recorded as `claim_over_release`.
+/// recorded as `claim_over_release` — but a release needs a base claim: with
+/// an empty base (an add/add, 2.4) the side without a claim released nothing,
+/// so the claiming side is simply the one side that changed the claim and no
+/// record is written.
 ///
 /// Both sides changed the claim and neither made a new claim (both released
 /// it, or only the claim's other details differ): rule 2's side order chooses
@@ -433,14 +520,20 @@ fn merge_claim_group(
 
     if ours_new || theirs_new {
         let (kept, released) = if ours_new { (a, t) } else { (t, a) };
-        records.push(record(
-            ours,
-            "claim_over_release",
-            Some(CLAIM_GROUP[1]),
-            kept[1].as_ref(),
-            released[1].as_ref(),
-            detail,
-        ));
+        // `claim_over_release` is a release only when the base had a claim:
+        // with no base claim (an add/add, 2.4) the side without a claim
+        // released nothing, so the claiming side is just the one side that
+        // changed the claim and no record is written (2.2, table row 2).
+        if base_claim[1].is_some() {
+            records.push(record(
+                ours,
+                "claim_over_release",
+                Some(CLAIM_GROUP[1]),
+                kept[1].as_ref(),
+                released[1].as_ref(),
+                detail,
+            ));
+        }
         return kept;
     }
 
@@ -624,7 +717,9 @@ fn merge_edges(
 /// `field` is a bare property name. A `claim` or `claim_over_release` record's
 /// `field` is `claimed_at`, so its `kept` and `lost` are the two claims'
 /// timestamps, and its `detail` carries `clocks` and both sides' `claimed_by`
-/// under `claimed_by` (`{"ours": ..., "theirs": ...}`) as well.
+/// under `claimed_by` (`{"ours": ..., "theirs": ...}`) as well. An
+/// `id_collision` record (2.4) has no `field`, null `kept` and `lost`, and an
+/// empty `detail` the caller fills with both originals ([`id_collision_detail`]).
 fn record(
     note: &Note,
     kind: &str,
