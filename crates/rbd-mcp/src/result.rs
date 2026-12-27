@@ -51,12 +51,19 @@ pub fn panic_unexpected(join: &tokio::task::JoinError) -> CallToolResult {
 }
 
 /// Tokio renders a panic payload as `task N panicked with message "<debug>"`.
-/// Strip that wrapper, unescape the Debug string and take its first line.
+/// Strip that wrapper, unescape the Debug string and take its first line; an
+/// empty first line (an empty payload or one that starts with a newline) falls
+/// back to the Display's first line.
 fn panic_message(display: &str) -> Option<String> {
+    let display_first_line = || display.lines().next().unwrap_or("").to_string();
     let (_, quoted) = display.split_once(" panicked with message ")?;
     let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
     let payload = unescape_debug_str(inner)?;
-    Some(payload.lines().next().unwrap_or("").to_string())
+    let first = payload.lines().next().unwrap_or("");
+    if first.is_empty() {
+        return Some(display_first_line());
+    }
+    Some(first.to_string())
 }
 
 /// Undo the escaping Rust's `{:?}` applies to a string payload.
@@ -166,5 +173,16 @@ mod tests {
         assert_eq!(body["code"], json!("unexpected"));
         assert_eq!(body["message"], json!("first line"));
         assert_eq!(body["retryable"], json!(false));
+    }
+
+    #[test]
+    fn panic_message_falls_back_to_the_display_first_line_when_the_payload_first_line_is_empty() {
+        let newline_payload = r#"task 7 panicked with message "\nsecond line""#;
+        assert_eq!(
+            panic_message(newline_payload).as_deref(),
+            Some(newline_payload)
+        );
+        let empty_payload = r#"task 7 panicked with message """#;
+        assert_eq!(panic_message(empty_payload).as_deref(), Some(empty_payload));
     }
 }

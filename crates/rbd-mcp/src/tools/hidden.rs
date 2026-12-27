@@ -480,6 +480,9 @@ mod tests {
             r#"{"kind":"issue","id":"rbd-0001","title":"plain"}"#.to_string(),
             "{\"kind\":\"issue\",\"title\":\"quote \\\" backslash \\\\ tab \\t ctl \\u0001\"}"
                 .to_string(),
+            // A line with raw control bytes (a literal 0x01 and a tab), not
+            // their already-escaped spelling: escaping happens on serialize.
+            "{\"kind\":\"issue\",\"title\":\"raw ctl \u{0001} tab \t\"}".to_string(),
             "{\"kind\":\"comment\",\"text\":\"héllo — ünïcode ✓\"}".to_string(),
             format!("{{\"kind\":\"memory\",\"text\":\"{}\"}}", "x".repeat(1000)),
         ]

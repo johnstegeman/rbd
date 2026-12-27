@@ -69,6 +69,55 @@ async fn handshake_reports_rbd_and_instructions() {
         instructions.contains("context") && instructions.contains("discover_tools"),
         "{instructions:?}"
     );
+    assert_eq!(instructions, rbd_mcp::server::INSTRUCTIONS);
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn handshake_via_dir_flag() {
+    let f = Fixture::new("mcp-dir-flag").expect("fixture");
+    let store_dir = store(&f).join(".rbd");
+    let empty = f.path("empty");
+    f.mkdir("empty").expect("mkdir empty");
+    let store_dir_str = store_dir.to_str().expect("store dir is UTF-8");
+    let client = connect(&f, &empty, &["--dir", store_dir_str]).await;
+    let info = client.peer_info().expect("handshake info");
+    assert_eq!(info.server_info.as_ref().expect("server info").name, "rbd");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn handshake_via_env_dir() {
+    let f = Fixture::new("mcp-env-dir").expect("fixture");
+    let store_dir = store(&f).join(".rbd");
+    let empty = f.path("empty");
+    f.mkdir("empty").expect("mkdir empty");
+    let store_dir_str = store_dir.to_str().expect("store dir is UTF-8");
+    let client = connect_env(
+        &f,
+        &empty,
+        &[],
+        &[("RBD_DIR", store_dir_str), ("RBD_ACTOR", ACTOR_A)],
+    )
+    .await;
+    let info = client.peer_info().expect("handshake info");
+    assert_eq!(info.server_info.as_ref().expect("server info").name, "rbd");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn actor_flag_wins_over_the_environment() {
+    let f = Fixture::new("mcp-actor-flag").expect("fixture");
+    let cwd = store(&f);
+    // The server starts with `--actor ada` while the environment names grace:
+    // the claim must land for ada.
+    let client = connect_env(&f, &cwd, &["--actor", "ada"], &[("RBD_ACTOR", "grace")]).await;
+    let created = data(&call(&client, "create", json!({"title": "Claimed by the flag"})).await);
+    let id = created["id"].as_str().expect("id").to_string();
+    let claimed = data(&call(&client, "claim", json!({"id": id})).await);
+    assert_eq!(claimed["status"], json!("in_progress"));
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["claimed_by"], json!("ada"), "{shown}");
     client.cancel().await.expect("cancel");
 }
 
@@ -473,9 +522,9 @@ async fn discover_tools_and_get_tool_info() {
 async fn prime_resource_and_prompt() {
     let f = Fixture::new("mcp-prime").expect("fixture");
     let cwd = store(&f);
-    common::create_issue(&f, &cwd, "Ready one", ACTOR_A);
+    let _ready = common::create_issue(&f, &cwd, "Ready one", ACTOR_A);
     let client = connect(&f, &cwd, &[]).await;
-    data(
+    let stored = data(
         &call(
             &client,
             "remember",
@@ -483,6 +532,7 @@ async fn prime_resource_and_prompt() {
         )
         .await,
     );
+    assert_eq!(stored["changed"], json!(true), "{stored}");
 
     let lean_text = data(&call(&client, "context", json!({"mode": "lean"})).await)["text"]
         .as_str()
@@ -711,6 +761,7 @@ async fn busy_conflict_and_unknown_actor_map_as_tool_errors() {
         json!("in_progress")
     );
     let conflict = call(&client, "claim", json!({"id": id})).await;
+    assert_eq!(conflict.is_error, Some(true));
     let body = conflict.structured_content.unwrap();
     assert_eq!(body["code"], json!("conflict"));
     assert_eq!(body["retryable"], json!(false));
@@ -727,10 +778,14 @@ async fn busy_conflict_and_unknown_actor_map_as_tool_errors() {
     let anon = connect_env(&f, &anon_dir, &[], &[("RBD_ACTOR", "")]).await;
     let nope = common::create_issue(&f, &anon_dir, "Unclaimed", ACTOR_A);
     let unknown = call(&anon, "claim", json!({"id": nope})).await;
+    assert_eq!(unknown.is_error, Some(true));
     let body = unknown.structured_content.unwrap();
     assert_eq!(body["code"], json!("validation"));
     assert!(
-        body["message"].as_str().unwrap().contains("actor"),
+        body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("a claim needs a real actor"),
         "{body}"
     );
     anon.cancel().await.expect("cancel");
