@@ -353,10 +353,9 @@ in the same change that builds them.
 3. **`discover_tools` and `get_tool_info`.** `discover_tools` enumerates the 19 hidden tools only
    (the always-loaded ones are already in `tools/list`), in registration order (the order listed in
    contract section 10), as `[{name, summary}]`; `query` filters case-insensitively on a substring
-   of the name or the summary, and no match is
-   `{"value": []}` (success, not an error). `get_tool_info(name)` returns `{name, description,
-   input_schema}` and accepts any registered tool name, hidden or always-loaded; an unknown name
-   is `not_found`.
+   of the name or the summary, and no match is `{"value": []}` (success, not an error).
+   `get_tool_info(name)` returns `{name, description, input_schema}` and accepts any registered
+   tool name, hidden or always-loaded; an unknown name is `not_found`.
 4. **`doctor` modes and combinations.** `conflicts: true` returns the conflict record array;
    `clear_conflicts: true` returns the cleared count; otherwise the `DoctorReport`. The CLI's
    refusals are `usage` errors here too: `conflicts` with `fix` or `stale_days`, and

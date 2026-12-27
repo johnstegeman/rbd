@@ -20,10 +20,10 @@ docs.rs shows `rmcp` as the official SDK, at 3.x, with `server`, `macros`, `tran
 
 - Verified at build (step 7b, slice 1, 2026-12-27): `rmcp = "=3.12.0"` resolves from crates.io and the stdio handshake passes with the `rmcp` client on macOS. crates.io showed 3.17.0 as latest; 3.12.0 is the exact version the design and the builder check were done against. Size delta, Windows and the token count: see the step 7b build notes below.
 - `include_hidden` on `tools/list` (step 7b, slice 4, 2026-12-27): the flag travels in the JSON-RPC `params._meta` object as the design says. In `rmcp` 3.12 the request serde layer (`model/serde_impl.rs`) moves a request's `params._meta` into the request's extensions before the handler runs and strips it from `PaginatedRequestParams`, and the service hands it to the handler as `RequestContext.meta`; `list_tools` therefore reads `context.meta`, not `request.meta`. The wire shape is unchanged.
-- Binary size, release build of `rbd-cli` on macOS arm64: before 37,656,368 bytes (the parent commit, built in the main workspace), after 41,408,800 bytes (this workspace), delta 3,752,432 bytes.
+- Binary size, release build of `rbd-cli` on macOS arm64: before 37,656,368 bytes (main at 8aefdd3, the pre-MCP checkout, so the delta is the whole MCP work), after 41,408,800 bytes (this workspace), delta 3,752,432 bytes.
 - Initial `tools/list`: 14 tools, 6,695 serialized characters (budget 12,000).
 - Linux: `mise run test-linux` green (Docker, rust 1.100.1). Windows: not yet run.
-- `include_hidden`: read from `params._meta.include_hidden` on `tools/list`; in rmcp 3.12 the request's `_meta` reaches `list_tools` as `RequestContext.meta`, not on `request.meta` (slice 4 note above).
+- `include_hidden`: `params._meta.include_hidden` on `tools/list` (mechanism above).
 
 ## Consequences
 
