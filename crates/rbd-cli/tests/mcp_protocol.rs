@@ -1064,3 +1064,80 @@ async fn export_cap_cuts_at_whole_lines() {
     assert!(size < 1_048_576, "serialized result is {size} bytes");
     client.cancel().await.expect("cancel");
 }
+
+#[tokio::test]
+async fn server_holds_no_lock_between_calls() {
+    let f = Fixture::new("mcp-no-lock").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    assert_eq!(
+        data(&call(&client, "ready", json!({})).await)["items"],
+        json!([])
+    );
+    let written = common::create_issue(&f, &cwd, "Written while the server is idle", ACTOR_A);
+    let items = data(&call(&client, "ready", json!({})).await)["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], json!(written));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn cli_writers_and_server_reads_run_together() {
+    let f = Fixture::new("mcp-mixed-load").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let writer = tokio::task::spawn_blocking(move || {
+        for i in 0..10 {
+            let run = common::run_as(&f, &cwd, &["create", &format!("cli {i}")], ACTOR_A);
+            assert_eq!(run.code, 0, "create {i} failed: {}", run.stderr);
+        }
+        (f, cwd) // keep the fixture (and its temp dir) alive until the test ends
+    });
+    for i in 0..10 {
+        let result = call(&client, "ready", json!({})).await;
+        assert_eq!(
+            result.is_error,
+            Some(false),
+            "read {i}: {:?}",
+            result.structured_content
+        );
+    }
+    let (f, cwd) = writer.await.expect("writer thread");
+    let listed = data(&call(&client, "list", json!({"limit": 200})).await)["items"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 10);
+    assert!(f.path("project").exists() && cwd.join(".rbd").is_dir());
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn server_write_waits_for_a_short_lock() {
+    let f = Fixture::new("mcp-lock-wait").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let data_dir = cwd.join(".rbd").join("data");
+    let guard = rbd_core::lock_exclusive(&data_dir).expect("hold the lock");
+    let pending = tokio::spawn(async move {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("create").with_arguments(
+                    serde_json::json!({"title": "Queued behind the lock"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("tools/call");
+        (client, result)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(guard);
+    let (client, result) = pending.await.expect("pending call");
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "{:?}",
+        result.structured_content
+    );
+    client.cancel().await.expect("cancel");
+}

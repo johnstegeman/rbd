@@ -351,8 +351,9 @@ in the same change that builds them.
    operations only. Each call releases its lock before it returns, so the no-lock-between-calls
    property holds for these too.
 3. **`discover_tools` and `get_tool_info`.** `discover_tools` enumerates the 19 hidden tools only
-   (the always-loaded ones are already in `tools/list`), ordered by name, as `[{name, summary}]`;
-   `query` filters case-insensitively on a substring of the name or the summary, and no match is
+   (the always-loaded ones are already in `tools/list`), in registration order (the order listed in
+   contract section 10), as `[{name, summary}]`; `query` filters case-insensitively on a substring
+   of the name or the summary, and no match is
    `{"value": []}` (success, not an error). `get_tool_info(name)` returns `{name, description,
    input_schema}` and accepts any registered tool name, hidden or always-loaded; an unknown name
    is `not_found`.

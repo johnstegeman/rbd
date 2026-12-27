@@ -6,7 +6,7 @@ rbd keeps the core of what [beads](https://github.com/steveyegge/beads) offers f
 
 ## Status
 
-The command set of step 7a is built: issues, dependencies, claims, comments, human gates, wisps, memories, `prime`, `stats`, `doctor`, `export` and `sync`. There is no installable archive yet; build from source with `mise run build` (the binary lands at `target/release/rbd`). The MCP server and release packaging arrive in the next steps.
+The command set of step 7a is built: issues, dependencies, claims, comments, human gates, wisps, memories, `prime`, `stats`, `doctor`, `export` and `sync`. The MCP server (`rbd mcp`) is built in step 7b. There is no installable archive yet; build from source with `mise run build` (the binary lands at `target/release/rbd`). Release packaging arrives in the next step.
 
 ## Quickstart
 
@@ -133,6 +133,33 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 | 5 | busy (could not take the store lock within the wait) |
 | 6 | validation failed (bad id, invalid input, merge conflict needing a person; also `doctor` with an error check) |
 | 7 | remote unavailable (retryable) |
+
+### MCP server
+
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 6,695 characters of JSON (the budget is 12,000).
+
+```json
+{
+  "mcpServers": {
+    "rbd": {
+      "command": "/absolute/path/to/rbd",
+      "env": {
+        "RBD_DIR": "/absolute/path/to/project/.rbd",
+        "RBD_ACTOR": "ada"
+      }
+    }
+  }
+}
+```
+
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+
+Manual check:
+
+1. Register the server in Claude Desktop and restart it.
+2. Confirm the 14 tools are listed (no others until you call `discover_tools`).
+3. Call `context` and check the briefing carries the store's counts.
+4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
 
 ## Documentation
 
