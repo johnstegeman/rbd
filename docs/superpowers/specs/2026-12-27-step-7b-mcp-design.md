@@ -109,10 +109,15 @@ The owner can overturn any of these while reading.
   carries the exact prime text in its `text` field (`PrimeOutput`), so the text and the data are
   one object and cannot drift. The message text item is the same compact JSON (not the raw prime
   text), keeping the one result rule of contract section 10. `mode: lean` is `prime --lean`.
-- **`export` shape.** `export` takes `include_wisps` (bool, default false) and returns
+- **`export` shape and cap.** `export` takes `include_wisps` (bool, default false) and returns
   `structuredContent` = `{"format": "jsonl", "text": "<JSONL, newline after each line>",
-  "truncated": <bool>}`. `text` is cut at the last complete line that keeps the object under
-  1 MiB (1,048,576 bytes); `truncated` is true when lines were dropped. The same object is the
+  "truncated": <bool>}`. The cap is on the **whole serialized result as the client receives it** —
+  `structuredContent` plus the duplicate compact-JSON text item, JSON escaping included (the text
+  travels twice: plain in `structuredContent` and escaped once as a JSON string in the text item).
+  `text` is cut at the last whole line that keeps that whole result under 1 MiB (1,048,576 bytes);
+  `truncated` is true when lines were dropped. The test uses a store whose issues carry long,
+  heavily escaped descriptions (quotes, backslashes, control characters) so the escaping is real,
+  and asserts the whole result's byte length stays under the cap. The same object is the
   compact-JSON text item.
 - **`include_hidden` on `tools/list`.** Carried in the JSON-RPC `params._meta` object as
   `{"include_hidden": true}`, the protocol's place for request metadata; absent or false gives the
@@ -142,19 +147,23 @@ The owner can overturn any of these while reading.
   runs before any work: missing or false `confirm` is a `usage` error and nothing is written.
 - **`wisp_gc`**: `force` false (dry run) needs no `confirm`; `force: true` needs `confirm: true`.
   `wisp_delete` and `forget` always need `confirm: true`.
-- **Annotations by tool.** `readOnlyHint: true` for `ready`, `blocked`, `list`, `show`, `context`,
-- **Annotations by tool.** `readOnlyHint: true` for `ready`, `blocked`, `list`, `show`, `context`,
-  `stats`, `discover_tools`, `get_tool_info`, `gate_list`, `wisp_list`, `wisp_show`, `recall`,
-  `memories`, `export`. `openWorldHint: true` for `sync` only. `destructiveHint: true` for `forget`,
-  `wisp_delete`, `wisp_gc`, `doctor` (it can write with `fix`/`clear_conflicts`; an annotation is per
-  tool, so `doctor` is not marked read-only). Every other tool carries neither hint set. The
-  per-tool table is in the test, and it is checked against the server's own list output.
+- **Annotations by tool — always stated, never defaulted.** MCP defaults `destructiveHint` and
+  `openWorldHint` to true, so every tool sets all three hints explicitly: `readOnlyHint: true` for
+  `ready`, `blocked`, `list`, `show`, `context`, `stats`, `discover_tools`, `get_tool_info`,
+  `gate_list`, `wisp_list`, `wisp_show`, `recall`, `memories`, `export` (with `destructiveHint:
+  false`, `openWorldHint: false`); `openWorldHint: true` for `sync` only (the one tool with it, the
+  rest state `openWorldHint: false`); `destructiveHint: true` for `forget`, `wisp_delete`,
+  `wisp_gc`, `doctor` (it can write with `fix`/`clear_conflicts`; an annotation is per tool, so
+  `doctor` is not marked read-only, `openWorldHint: false`); every other tool is `readOnlyHint:
+  false`, `destructiveHint: false`, `openWorldHint: false`. `idempotentHint` is the builder's call.
+  The per-tool table is in the test and is checked against the server's own list output.
 - **Outcome unknown.** If the `spawn_blocking` task for a write panics or is cancelled after the
   call started, the handler answers `isError` with code `unexpected`, `retryable: false` and the
   message `outcome unknown: read the issue before retrying` (contract section 10). A panic before
   any write is impossible to distinguish inside the handler, so the message is the same for every
   panicking write tool; read tools map a panic to `unexpected` with the panic text summarised to
-  one line. The README's limits note says the same in one sentence.
+  one line. The README's limits note says the same in one sentence, and adds that `doctor` carries
+  `destructiveHint` for all calls, so a host may ask for confirmation even for a plain check.
 - **No lock between calls.** Each handler opens the store exactly like the CLI (`with_store_read`
   or `with_store_write`), and the handle is dropped before the handler returns. The server keeps
   the resolved `where` output and the actor in its state and nothing else — no `Connection`, no
@@ -264,7 +273,8 @@ Each slice is a self-contained change with green `mise run ci` on macOS and Linu
   while it serves reads; a CLI writer and the server writing in turn leave the store consistent;
   the step 5 lock is the only serialisation point (the server never exits 5 under normal load).
 - README: the Claude Desktop snippet, the limits sentence (outcome unknown; a missing store exits
-  3 before the handshake), and the manual checklist reference.
+  3 before the handshake; `doctor` carries `destructiveHint` for all calls, so a host may confirm
+  even a plain check), and the manual checklist reference.
 - ADR 0012 Evidence: verified `rmcp` version, binary size delta (before/after `rbd mcp`),
   `Windows: not yet run` unless the Windows CI leg has run, the measured initial `tools/list`
   size, and any mechanism deviation for `include_hidden`.
@@ -299,10 +309,10 @@ makes the count meaningless on its own, the measurement says what it counted.
 - Every write goes through `with_store_write`, so it inherits the `MERGE_HEAD` refusal (exit 6) and
   the exclusive lock; every read through `with_store_read`. The lock wait is the core's
   (`RBD_LOCK_WAIT_MS`), so `busy` comes out as exit-5's error code `busy`, retryable.
-- Tests drive the **built** `rbd` binary (`env!("CARGO_BIN_EXE_rbd")` is not available from
-  `rbd-mcp`; resolve the binary the way the existing `rbd-cli` tests do, or add the test binary to
-  `rbd-mcp/tests` with the workspace target dir — the builder picks the simplest portable way and
-  the harness stays the same as `crates/rbd-cli/tests/common/mod.rs`).
+- Tests: the protocol tests (the `rmcp` client over `transport-child-process` driving the built
+  binary) live in `crates/rbd-cli/tests/`, where `env!("CARGO_BIN_EXE_rbd")` and `common/mod.rs`
+  already are; `crates/rbd-mcp` keeps unit tests only (tool schemas, paging helper, cursor
+  encoding, the `{"value": ...}` wrapper, description lengths).
 - `crates/rbd-mcp` is the only new code; `rbd-core` changes only if a needed call has no core
   function, and then it is a small `pub` addition, not a new shape.
 
@@ -320,6 +330,44 @@ makes the count meaningless on its own, the measurement says what it counted.
 - Commit size inside each slice.
 
 ## Settled by the builder check
+A fresh builder read this document and the contract and asked five questions. None needs the
+owner: each is settled here, and the ones that touch the wire are recorded in contract section 10
+in the same change that builds them.
 
-A fresh builder read this document and the contract and asked its questions. They are settled
-below; the ones the owner ruled on are in the next section.
+1. **`structuredContent` when the CLI's `data` is not a JSON object.** MCP requires
+   `structuredContent` to be an object, and `rmcp` 3.12 strips a non-object value for peers on an
+   older protocol (Claude Desktop among them), leaving only the text. So the one rule is: when
+   the CLI's `data` is an object, `structuredContent` is that object unchanged; when it is an
+   array, `null` or a number (`comment list`, `gate_list`, `wisp_list`, `memories`,
+   `discover_tools`, `doctor` `conflicts`, `doctor` `clear_conflicts`, `forget`), it is
+   `{"value": <data>}` — one wrapper for every such result, so the value cannot drift from the
+   CLI's data. The text item is always the compact JSON of `structuredContent`. This is a
+   contract deviation and goes into section 10. Paging's `{"items", "next_cursor"}` is already a
+   wrapper and is unchanged.
+2. **`doctor`, `doctor conflicts`, `clear_conflicts` and `sync` lock internally.** Those core
+   functions take the store path and take their own lock (sync's is phased and released across
+   fetch and push), so their handlers call them directly with the resolved store and do not wrap
+   them in `with_store_read`/`with_store_write`; that reminder covers the `Connection`-based
+   operations only. Each call releases its lock before it returns, so the no-lock-between-calls
+   property holds for these too.
+3. **`discover_tools` and `get_tool_info`.** `discover_tools` enumerates the 19 hidden tools only
+   (the always-loaded ones are already in `tools/list`), ordered by name, as `[{name, summary}]`;
+   `query` filters case-insensitively on a substring of the name or the summary, and no match is
+   `{"value": []}` (success, not an error). `get_tool_info(name)` returns `{name, description,
+   input_schema}` and accepts any registered tool name, hidden or always-loaded; an unknown name
+   is `not_found`.
+4. **`doctor` modes and combinations.** `conflicts: true` returns the conflict record array;
+   `clear_conflicts: true` returns the cleared count; otherwise the `DoctorReport`. The CLI's
+   refusals are `usage` errors here too: `conflicts` with `fix` or `stale_days`, and
+   `clear_conflicts` with `fix`, `stale_days` or `conflicts`. `clear_conflicts` needs
+   `confirm: true` (it plays the role of `--yes`), `fix: true` needs `confirm: true`. A report
+   whose checks carry errors is a **successful** call (`isError: false`) carrying the report; the
+   CLI's exit 6 is a CLI convention and is not the MCP outcome.
+5. **Hint flags are stated explicitly.** `destructiveHint` and `openWorldHint` default to true in
+   MCP, so "neither hint set" would have advertised every write tool as destructive and
+   open-world. Every tool states all three hints as in the annotation table above.
+
+One correction to the contract follows from these: contract section 10's "No tool returns a bare
+string" stays, and its `structuredContent` sentence gains the `{"value": ...}` rule for
+non-object results; the `discover_tools` shape and the annotation defaults are spelled out there
+too.
