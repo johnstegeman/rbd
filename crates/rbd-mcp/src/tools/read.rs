@@ -2,7 +2,9 @@
 //! Each handler parses its arguments, calls `rbd-core` under the shared lock
 //! and returns the CLI's `--json` `data`.
 
-use rbd_core::{Error, ListFilter, PrimeOptions, PrimeWorkspace, Result, DEFAULT_PRIME_BUDGET};
+use rbd_core::{
+    Error, ListFilter, PrimeOptions, PrimeOutput, PrimeWorkspace, Result, DEFAULT_PRIME_BUDGET,
+};
 use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -11,18 +13,21 @@ use crate::tools::serialize;
 use crate::{args, paging, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadyArgs {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BlockedArgs {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListArgs {
     pub status: Option<String>,
     #[serde(rename = "type")]
@@ -36,17 +41,20 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShowArgs {
     pub id: String,
     pub comments: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ContextArgs {
     pub mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StatsArgs {}
 
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
@@ -99,12 +107,20 @@ pub fn context(state: &ServerState, value: serde_json::Value) -> Result<serde_js
             )))
         }
     };
+    let output = prime_output(state, lean)?;
+    serialize(&output)
+}
+
+/// The prime output for this server's workspace and actor under the shared
+/// lock: `context` serializes it and the `rbd://prime` resource takes its
+/// text.
+pub(crate) fn prime_output(state: &ServerState, lean: bool) -> Result<PrimeOutput> {
     let workspace = PrimeWorkspace {
         store: state.workspace.store.display().to_string(),
         prefix: state.workspace.prefix.clone(),
         kind: state.workspace.kind.as_str().to_string(),
     };
-    let output = rbd_core::with_store_read(&state.workspace.data, |conn| {
+    rbd_core::with_store_read(&state.workspace.data, |conn| {
         rbd_core::prime(
             conn,
             &PrimeOptions {
@@ -114,12 +130,12 @@ pub fn context(state: &ServerState, value: serde_json::Value) -> Result<serde_js
             &workspace,
             &state.actor,
         )
-    })?;
-    serialize(&output)
+    })
 }
 
 pub fn stats(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
-    let _args: StatsArgs = args::parse(value.as_object())?;
+    // `StatsArgs` has no fields; parsing still rejects unknown keys.
+    args::parse::<StatsArgs>(value.as_object())?;
     let report = rbd_core::with_store_read(&state.workspace.data, rbd_core::stats)?;
     serialize(&report)
 }

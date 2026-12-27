@@ -114,7 +114,7 @@ fn data(result: &CallToolResult) -> Value {
         .expect("structuredContent")
 }
 
-fn seed_issues(_f: &Fixture, cwd: &Path, count: usize) {
+fn seed_issues(cwd: &Path, count: usize) {
     let data_dir = cwd.join(".rbd").join("data");
     rbd_core::with_store_write(&data_dir, |conn| {
         for i in 0..count {
@@ -203,7 +203,7 @@ async fn read_tools_return_cli_shapes() {
 async fn read_tools_page_across_120_issues() {
     let f = Fixture::new("mcp-paging").expect("fixture");
     let cwd = store(&f);
-    seed_issues(&f, &cwd, 120);
+    seed_issues(&cwd, 120);
     let client = connect(&f, &cwd, &[]).await;
 
     let mut seen = std::collections::HashSet::new();
@@ -569,6 +569,29 @@ async fn unknown_tool_and_bad_arguments_are_tool_errors() {
     assert_eq!(wrong.is_error, Some(true));
     assert_eq!(
         wrong.structured_content.clone().expect("body")["code"],
+        json!("usage")
+    );
+    let unknown_key = call(
+        &client,
+        "update",
+        json!({"id": "rbd-dddd", "add_labels": ["x"]}),
+    )
+    .await;
+    assert_eq!(unknown_key.is_error, Some(true));
+    let body = unknown_key.structured_content.clone().expect("body");
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("add_labels"),
+        "{body}"
+    );
+
+    let stats_key = call(&client, "stats", json!({"bogus": true})).await;
+    assert_eq!(stats_key.is_error, Some(true));
+    assert_eq!(
+        stats_key.structured_content.clone().expect("body")["code"],
         json!("usage")
     );
     client.cancel().await.expect("cancel");
@@ -986,6 +1009,50 @@ async fn destructive_tools_require_confirm() {
         "wisp_gc without force needs no confirm"
     );
 
+    // A confirm-gated `wisp_gc` with force actually deletes: close a wisp,
+    // backdate its `closed_at` straight in the graph, then collect it.
+    let old = data(&call(&client, "wisp_create", json!({"title": "Old closed wisp"})).await);
+    let old_id = old["id"].as_str().expect("old wisp id").to_string();
+    data(&call(&client, "wisp_close", json!({"id": old_id})).await);
+    let data_dir = cwd.join(".rbd").join("data");
+    rbd_core::with_store_write(&data_dir, |conn| {
+        conn.query_with_params(
+            "MATCH (w:Wisp {name: $id}) SET w.closed_at = $closed_at",
+            common::params(&[
+                ("id", common::text_param(&old_id)),
+                ("closed_at", common::text_param("2020-01-01T00:00:00.000Z")),
+            ]),
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("backdate the closed wisp");
+    let collected = data(
+        &call(
+            &client,
+            "wisp_gc",
+            json!({"age": "1m", "force": true, "confirm": true}),
+        )
+        .await,
+    );
+    assert_eq!(collected["dry_run"], json!(false), "{collected}");
+    assert_eq!(collected["deleted"], json!([old_id]), "{collected}");
+    let wisps = data(&call(&client, "wisp_list", json!({"all": true})).await);
+    let wisp_ids: Vec<&str> = wisps["value"]
+        .as_array()
+        .expect("wisp list")
+        .iter()
+        .map(|wisp| wisp["id"].as_str().expect("wisp id"))
+        .collect();
+    assert!(
+        !wisp_ids.contains(&old_id.as_str()),
+        "the collected wisp is gone: {wisp_ids:?}"
+    );
+    assert!(
+        wisp_ids.contains(&wisp_id.as_str()),
+        "the open wisp stays: {wisp_ids:?}"
+    );
+
     let before = common::read_tree(&cwd.join(".rbd").join("data"));
     let denied = call(&client, "doctor", json!({"fix": true})).await;
     assert_eq!(denied.is_error, Some(true));
@@ -1024,6 +1091,49 @@ async fn destructive_tools_require_confirm() {
     let report = data(&call(&client, "doctor", json!({})).await);
     assert!(report["checks"].is_array(), "{report}");
     assert!(report["summary"].is_object(), "{report}");
+    let fixed = data(&call(&client, "doctor", json!({"fix": true, "confirm": true})).await);
+    assert_eq!(fixed["summary"]["fixed"], json!(0), "{fixed}");
+    let negative = call(&client, "doctor", json!({"stale_days": -1})).await;
+    assert_eq!(negative.is_error, Some(true));
+    let body = negative.structured_content.unwrap();
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"].as_str().expect("message").contains("-1"),
+        "{body}"
+    );
+
+    // The export fast path: the whole store fits, so nothing is truncated,
+    // and wisps appear only when asked for.
+    data(&call(&client, "create", json!({"title": "Exportable issue"})).await);
+    let plain = data(&call(&client, "export", json!({})).await);
+    assert_eq!(plain["truncated"], json!(false), "{plain}");
+    let text = plain["text"].as_str().expect("export text");
+    assert!(text.ends_with('\n'), "text must end with a newline");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("every exported line is JSON"))
+        .collect();
+    assert!(
+        lines.iter().any(|line| line["kind"] == json!("issue")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line["kind"] == json!("wisp")),
+        "wisps are omitted unless include_wisps is set: {lines:?}"
+    );
+    let with_wisps = data(&call(&client, "export", json!({"include_wisps": true})).await);
+    assert_eq!(with_wisps["truncated"], json!(false), "{with_wisps}");
+    let wisp_lines: Vec<Value> = with_wisps["text"]
+        .as_str()
+        .expect("export text")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .filter(|line| line["kind"] == json!("wisp"))
+        .collect();
+    assert!(
+        wisp_lines.iter().any(|line| line["id"] == json!(wisp_id)),
+        "{wisp_lines:?}"
+    );
     client.cancel().await.expect("cancel");
 }
 

@@ -717,7 +717,11 @@ fn wisp_gc_rejects_a_bad_age_with_exit_2() {
         let envelope = run.json();
         assert_eq!(envelope["error"]["code"], "usage", "bad age {bad:?}");
         let message = envelope["error"]["message"].as_str().expect("message");
-        assert!(message.contains("--age"), "{bad:?}: {message}");
+        assert_eq!(
+            message,
+            format!("invalid age {bad:?}; expected <n>m, <n>h or <n>d"),
+            "bad age {bad:?}"
+        );
     }
     // A negative age reaches our parser through `--age=`.
     let run = run_as(&f, &cwd, &["--json", "wisp", "gc", "--age=-1h"], "ada");
@@ -726,7 +730,7 @@ fn wisp_gc_rejects_a_bad_age_with_exit_2() {
         .as_str()
         .expect("message")
         .to_string();
-    assert!(message.contains("--age"), "{message}");
+    assert_eq!(message, "invalid age \"-1h\"; expected <n>m, <n>h or <n>d");
 }
 
 #[test]

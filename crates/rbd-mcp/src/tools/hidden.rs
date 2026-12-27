@@ -5,7 +5,9 @@
 //! the shared or exclusive lock, or directly for the store-taking operations
 //! that lock internally) and returns the CLI's `--json` `data`.
 
-use rbd_core::{DoctorOptions, Error, NewIssue, Result, SyncOptions, DEFAULT_STALE_DAYS};
+use rbd_core::{
+    DoctorOptions, Error, NewIssue, Result, SyncOptions, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
+};
 use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -18,17 +20,20 @@ use crate::{args, result, ServerState};
 const EXPORT_CAP: usize = 1_048_576;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReopenArgs {
     pub id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseArgs {
     pub id: String,
     pub force: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GateAddArgs {
     pub issue: String,
     pub reason: Option<String>,
@@ -37,17 +42,20 @@ pub struct GateAddArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GateListArgs {
     pub issue: Option<String>,
     pub all: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GateResolveArgs {
     pub gate_id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispCreateArgs {
     pub title: String,
     #[serde(rename = "type")]
@@ -61,33 +69,39 @@ pub struct WispCreateArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispListArgs {
     pub all: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispShowArgs {
     pub id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispCloseArgs {
     pub id: String,
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispPromoteArgs {
     pub id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispDeleteArgs {
     pub id: String,
     pub confirm: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WispGcArgs {
     pub age: Option<String>,
     pub abandoned: Option<bool>,
@@ -96,33 +110,39 @@ pub struct WispGcArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RememberArgs {
     pub text: String,
     pub key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RecallArgs {
     pub key: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MemoriesArgs {
     pub query: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ForgetArgs {
     pub key: String,
     pub confirm: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SyncArgs {
     pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DoctorArgs {
     pub fix: Option<bool>,
     pub stale_days: Option<i64>,
@@ -132,6 +152,7 @@ pub struct DoctorArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExportArgs {
     pub include_wisps: Option<bool>,
 }
@@ -265,7 +286,7 @@ pub fn wisp_delete(state: &ServerState, value: Value) -> Result<Value> {
 
 pub fn wisp_gc(state: &ServerState, value: Value) -> Result<Value> {
     let args: WispGcArgs = args::parse(value.as_object())?;
-    let age_text = args.age.unwrap_or_else(|| "24h".to_string());
+    let age_text = args.age.unwrap_or_else(|| DEFAULT_WISP_GC_AGE.to_string());
     let age = rbd_core::parse_wisp_age(&age_text)?;
     let abandoned = args.abandoned.unwrap_or(false);
     let force = args.force.unwrap_or(false);
@@ -321,13 +342,8 @@ pub fn forget(state: &ServerState, value: Value) -> Result<Value> {
 
 pub fn sync(state: &ServerState, value: Value) -> Result<Value> {
     let args: SyncArgs = args::parse(value.as_object())?;
-    let config = rbd_core::Config::load(&state.workspace.store)?;
-    let options = SyncOptions {
-        store: state.workspace.store.clone(),
-        data: state.workspace.data.clone(),
-        remote: (!config.remote.is_empty()).then(|| config.remote.clone()),
-        actor: state.actor.clone(),
-    };
+    let options =
+        SyncOptions::from_store(&state.workspace.store, &state.workspace.data, &state.actor)?;
     if args.dry_run.unwrap_or(false) {
         let outcome = rbd_core::sync_dry_run(&options)?;
         return serialize(&outcome);
@@ -351,6 +367,13 @@ pub fn doctor(state: &ServerState, value: Value) -> Result<Value> {
             "doctor clear_conflicts cannot be combined with fix, stale_days or conflicts"
                 .to_string(),
         ));
+    }
+    if let Some(stale_days) = args.stale_days {
+        if stale_days < 0 {
+            return Err(Error::Usage(format!(
+                "doctor stale_days must not be negative (got {stale_days})"
+            )));
+        }
     }
     if fix || clear {
         require_confirm(args.confirm, "doctor with fix or clear_conflicts")?;
@@ -381,22 +404,8 @@ pub fn export(state: &ServerState, value: Value) -> Result<Value> {
     let lines = rbd_core::with_store_read(&state.workspace.data, |conn| {
         rbd_core::export_lines(conn, args.include_wisps.unwrap_or(false))
     })?;
-    if export_size(&lines) <= EXPORT_CAP {
-        return Ok(export_value(&lines, false));
-    }
-    // The largest prefix whose whole result fits the cap; the empty prefix
-    // always fits, and the full list does not.
-    let mut lo = 0usize;
-    let mut hi = lines.len();
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if export_size(&lines[..mid]) <= EXPORT_CAP {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(export_value(&lines[..lo], true))
+    let (keep, truncated) = cap_prefix(&lines);
+    Ok(export_value(&lines[..keep], truncated))
 }
 
 fn export_value(lines: &[String], truncated: bool) -> Value {
@@ -408,13 +417,48 @@ fn export_value(lines: &[String], truncated: bool) -> Value {
 }
 
 /// The bytes of the whole serialized `CallToolResult` for these lines. Measured
-/// with `truncated: false` (one byte longer than `true`), so a prefix that fits
-/// here fits with either flag.
+/// with `truncated: false` (two bytes longer than `true`: one in
+/// `structuredContent` and one in the text item), so a prefix that fits here
+/// fits with either flag.
 fn export_size(lines: &[String]) -> usize {
-    let result = result::ok_value(export_value(lines, false));
+    export_size_with(lines, false)
+}
+
+/// [`export_size`] with an explicit `truncated` flag (the test measure).
+fn export_size_with(lines: &[String], truncated: bool) -> usize {
+    let result = result::ok_value(export_value(lines, truncated));
     serde_json::to_string(&result)
         .expect("an export result serializes")
         .len()
+}
+
+/// The bytes one line adds to the serialized `CallToolResult`: its text
+/// JSON-escaped once inside `structuredContent` and escaped again inside the
+/// duplicate text item, plus the newline joining it to the next line. JSON
+/// string escaping is per character, so the per-line costs add up to the
+/// whole.
+fn line_cost(line: &str) -> usize {
+    let chunk = format!("{line}\n");
+    let once = serde_json::to_string(&chunk).expect("a line serializes");
+    let once_body = &once[1..once.len() - 1];
+    let twice = serde_json::to_string(once_body).expect("an escaped line serializes");
+    (once.len() - 2) + (twice.len() - 2)
+}
+
+/// The lines the cap admits and whether anything was cut: the whole list
+/// while it fits, else the largest prefix whose serialized result fits. The
+/// fixed overhead is measured once and each line costs [`line_cost`], so one
+/// `export` call is linear in the size of the text rather than a binary
+/// search that re-serializes growing prefixes.
+fn cap_prefix(lines: &[String]) -> (usize, bool) {
+    let mut size = export_size(&[]);
+    for (index, line) in lines.iter().enumerate() {
+        size += line_cost(line);
+        if size > EXPORT_CAP {
+            return (index, true);
+        }
+    }
+    (lines.len(), false)
 }
 
 fn join_lines(lines: &[String]) -> String {
@@ -425,4 +469,73 @@ fn join_lines(lines: &[String]) -> String {
         text.push('\n');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_lines() -> Vec<String> {
+        vec![
+            r#"{"kind":"issue","id":"rbd-0001","title":"plain"}"#.to_string(),
+            "{\"kind\":\"issue\",\"title\":\"quote \\\" backslash \\\\ tab \\t ctl \\u0001\"}"
+                .to_string(),
+            "{\"kind\":\"comment\",\"text\":\"héllo — ünïcode ✓\"}".to_string(),
+            format!("{{\"kind\":\"memory\",\"text\":\"{}\"}}", "x".repeat(1000)),
+        ]
+    }
+
+    #[test]
+    fn linear_export_size_matches_the_serialized_size() {
+        let lines = sample_lines();
+        let mut size = export_size(&[]);
+        for (index, line) in lines.iter().enumerate() {
+            size += line_cost(line);
+            let prefix = &lines[..=index];
+            assert_eq!(size, export_size(prefix), "prefix of {}", index + 1);
+            // `truncated: false` is two bytes longer than `true`: one in
+            // `structuredContent` and one in the duplicate text item.
+            assert_eq!(
+                size,
+                export_size_with(prefix, true) + 2,
+                "truncated prefix of {}",
+                index + 1
+            );
+        }
+    }
+
+    #[test]
+    fn cap_prefix_picks_the_largest_prefix_that_fits() {
+        let lines: Vec<String> = (0..6)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"issue\",\"id\":\"rbd-{i}\",\"text\":\"{}\"}}",
+                    "a\\\"\u{0001}".repeat(12_000)
+                )
+            })
+            .collect();
+        let (keep, truncated) = cap_prefix(&lines);
+        assert!(truncated);
+        assert!(keep > 0 && keep < lines.len(), "keep {keep}");
+        let overhead = export_size(&[]);
+        let fitted = overhead
+            + lines[..keep]
+                .iter()
+                .map(|line| line_cost(line))
+                .sum::<usize>();
+        assert!(fitted <= EXPORT_CAP, "fitted {fitted}");
+        let result = result::ok_value(export_value(&lines[..keep], true));
+        let size = serde_json::to_string(&result)
+            .expect("an export result serializes")
+            .len();
+        assert!(size <= EXPORT_CAP, "serialized {size}");
+        let next = fitted + line_cost(&lines[keep]);
+        assert!(next > EXPORT_CAP, "the next line would still fit: {next}");
+    }
+
+    #[test]
+    fn cap_prefix_keeps_everything_when_it_fits() {
+        let lines = sample_lines();
+        assert_eq!(cap_prefix(&lines), (lines.len(), false));
+    }
 }

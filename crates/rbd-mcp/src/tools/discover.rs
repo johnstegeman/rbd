@@ -15,11 +15,13 @@ use crate::tools;
 use crate::ServerState;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoverToolsArgs {
     pub query: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetToolInfoArgs {
     pub name: String,
 }

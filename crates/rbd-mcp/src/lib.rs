@@ -13,11 +13,14 @@ use rbd_core::{
 
 pub use server::RbdServer;
 
-/// What the server knows at startup and nothing else: the resolved workspace and the actor.
+/// What the server knows at startup and nothing else: the resolved workspace,
+/// the actor, and the tool name whose handler should panic (the test seam read
+/// once from `tools::PANIC_ENV`; `None` normally).
 #[derive(Debug, Clone)]
 pub struct ServerState {
     pub workspace: WhereOutput,
     pub actor: String,
+    pub panic_tool: Option<String>,
 }
 
 /// The flags `rbd mcp` accepts from the CLI (`--dir`, `--actor`).
@@ -41,7 +44,14 @@ pub fn start(options: &StartOptions) -> Result<ServerState> {
     let actor = resolve_actor(options.actor.as_deref(), env_actor.as_deref(), || {
         git_user_name(&cwd)
     });
-    Ok(ServerState { workspace, actor })
+    let panic_tool = std::env::var(tools::PANIC_ENV)
+        .ok()
+        .filter(|name| !name.is_empty());
+    Ok(ServerState {
+        workspace,
+        actor,
+        panic_tool,
+    })
 }
 
 /// Resolve, then serve MCP on stdio until the client closes it. Exit code 0.

@@ -12,6 +12,7 @@ use crate::tools::serialize;
 use crate::{args, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateArgs {
     pub title: String,
     #[serde(rename = "type")]
@@ -27,6 +28,7 @@ pub struct CreateArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateArgs {
     pub id: String,
     pub title: Option<String>,
@@ -45,17 +47,20 @@ pub struct UpdateArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CloseArgs {
     pub id: String,
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimArgs {
     pub id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DepArgs {
     pub action: String,
     pub from: Option<String>,
@@ -66,6 +71,7 @@ pub struct DepArgs {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CommentArgs {
     pub action: String,
     pub issue: Option<String>,

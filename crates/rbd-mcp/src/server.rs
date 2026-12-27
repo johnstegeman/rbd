@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rbd_core::{Error, PrimeOptions, PrimeWorkspace, Result, DEFAULT_PRIME_BUDGET};
+use rbd_core::{Error, Result};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams,
@@ -158,7 +158,7 @@ async fn dispatch(
     let args = serde_json::Value::Object(arguments.unwrap_or_default());
     let seam = name.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        tools::check_panic_seam(&seam);
+        tools::check_panic_seam(state.panic_tool.as_deref(), &seam);
         (spec.run)(&state, args)
     })
     .await;
@@ -180,23 +180,7 @@ async fn dispatch(
 /// `lean` for the `rbd://prime` resource and full for the `prime` prompt.
 async fn prime_text(state: Arc<ServerState>, lean: bool) -> std::result::Result<String, McpError> {
     let outcome = tokio::task::spawn_blocking(move || -> Result<String> {
-        let workspace = PrimeWorkspace {
-            store: state.workspace.store.display().to_string(),
-            prefix: state.workspace.prefix.clone(),
-            kind: state.workspace.kind.as_str().to_string(),
-        };
-        let output = rbd_core::with_store_read(&state.workspace.data, |conn| {
-            rbd_core::prime(
-                conn,
-                &PrimeOptions {
-                    lean,
-                    budget: DEFAULT_PRIME_BUDGET,
-                },
-                &workspace,
-                &state.actor,
-            )
-        })?;
-        Ok(output.text)
+        Ok(tools::read::prime_output(&state, lean)?.text)
     })
     .await;
     match outcome {

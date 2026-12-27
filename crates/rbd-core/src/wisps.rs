@@ -303,14 +303,13 @@ pub fn delete_wisp(conn: &mut Connection, input: &str, prefix: &str) -> Result<(
     Ok(())
 }
 
-/// Parse a `wisp gc --age` value: `<n>m`, `<n>h` or `<n>d`; anything else is
-/// a usage error (exit 2).
+/// The default `wisp gc` age: `"24h"`.
+pub const DEFAULT_WISP_GC_AGE: &str = "24h";
+
+/// Parse a `wisp gc` age value: `<n>m`, `<n>h` or `<n>d`; anything else is a
+/// usage error naming the value.
 pub fn parse_wisp_age(text: &str) -> Result<Duration> {
-    let invalid = || {
-        Error::Usage(format!(
-            "invalid --age {text:?}; expected <n>m, <n>h or <n>d"
-        ))
-    };
+    let invalid = || Error::Usage(format!("invalid age {text:?}; expected <n>m, <n>h or <n>d"));
     let bytes = text.as_bytes();
     if bytes.len() < 2 || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
         return Err(invalid());

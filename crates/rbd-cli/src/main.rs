@@ -14,11 +14,11 @@ use rbd_core::{
     list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config,
-    ConflictRecord, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
-    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
-    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
-    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, GATE_TYPES,
+    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
+    Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue,
+    Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions,
+    PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput,
+    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -431,7 +431,7 @@ enum WispCommand {
     /// Delete old wisps (a dry run unless --force).
     Gc {
         /// How old a wisp must be to qualify: `<n>m`, `<n>h` or `<n>d`.
-        #[arg(long, value_name = "AGE", default_value = "24h")]
+        #[arg(long, value_name = "AGE", default_value = DEFAULT_WISP_GC_AGE)]
         age: String,
         /// Also consider open wisps old enough by `updated_at`.
         #[arg(long)]
@@ -1407,17 +1407,7 @@ fn cmd_merge_driver(base: &Path, ours: &Path, theirs: &Path, path: &Path) -> Res
 /// nothing in `data/`.
 fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let config = Config::load(&where_out.store)?;
-    let options = SyncOptions {
-        store: where_out.store,
-        data: where_out.data,
-        remote: if config.remote.is_empty() {
-            None
-        } else {
-            Some(config.remote)
-        },
-        actor: actor(cli),
-    };
+    let options = SyncOptions::from_store(&where_out.store, &where_out.data, &actor(cli))?;
     if dry_run {
         let outcome = sync_dry_run(&options)?;
         if cli.json {

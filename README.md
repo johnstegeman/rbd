@@ -136,7 +136,7 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 
 ### MCP server
 
-`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 6,695 characters of JSON (the budget is 12,000).
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 7,101 characters of JSON (the budget is 12,000).
 
 ```json
 {
@@ -152,12 +152,12 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 }
 ```
 
-`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. A host that sets `RBD_MCP_PANIC_TOOL=<tool name>` makes that tool's handler panic (the test seam for the outcome-unknown message). Nothing but protocol frames goes to stdout; diagnostics go to stderr.
 
 Manual check:
 
 1. Register the server in Claude Desktop and restart it.
-2. Confirm the 14 tools are listed (no others until you call `discover_tools`).
+2. Confirm the 14 always-loaded tools are listed; the 19 hidden tools are not (call `discover_tools` to find them, or call one by name).
 3. Call `context` and check the briefing carries the store's counts.
 4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
 

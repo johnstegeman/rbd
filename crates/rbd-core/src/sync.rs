@@ -69,6 +69,21 @@ pub struct SyncOptions {
     pub actor: String,
 }
 
+impl SyncOptions {
+    /// The options for a store: its `config.yaml` names the remote (`None`
+    /// when the store is local-only), and `actor` is the acting user.
+    pub fn from_store(store: &Path, data: &Path, actor: &str) -> Result<SyncOptions> {
+        let config = Config::load(store)?;
+        let remote = (!config.remote.is_empty()).then_some(config.remote);
+        Ok(SyncOptions {
+            store: store.to_path_buf(),
+            data: data.to_path_buf(),
+            remote,
+            actor: actor.to_string(),
+        })
+    }
+}
+
 /// The summary of one `rbd sync` (`--json` carries the same counts).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SyncOutcome {

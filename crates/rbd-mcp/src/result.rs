@@ -21,16 +21,6 @@ pub fn structured(value: Value) -> Value {
     }
 }
 
-/// A successful result from a serializable CLI `data` value.
-pub fn ok<T: serde::Serialize>(data: &T) -> CallToolResult {
-    match serde_json::to_value(data) {
-        Ok(value) => ok_value(value),
-        Err(err) => error(&Error::Unexpected(format!(
-            "cannot serialize the tool result: {err}"
-        ))),
-    }
-}
-
 /// A successful result from an already-built JSON value.
 pub fn ok_value(value: Value) -> CallToolResult {
     CallToolResult::structured(structured(value))
@@ -134,10 +124,6 @@ mod tests {
         assert_eq!(
             ok_value(json!({"a": 1})).structured_content,
             Some(json!({"a": 1}))
-        );
-        assert_eq!(
-            ok(&vec![1, 2]).structured_content,
-            Some(json!({"value": [1, 2]}))
         );
     }
 
