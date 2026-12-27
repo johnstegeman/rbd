@@ -21,3 +21,7 @@ rbd-core = { path = "crates/rbd-core" }
 sha2 = "0.10"
 # Serialising/parsing the readiness corpora in tests.
 serde_norway = "0.9"
+# ADR 0012: the MCP SDK. default-features = false keeps HTTP, auth and TLS out.
+rmcp = { version = "=3.12.0", default-features = false }
+tokio = { version = "1", default-features = false }
+rbd-mcp = { path = "crates/rbd-mcp" }

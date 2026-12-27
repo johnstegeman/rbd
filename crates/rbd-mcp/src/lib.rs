@@ -1,4 +1,52 @@
 //! rbd-mcp: the MCP server over stdio, a thin front end over `rbd-core`.
-//!
-//! The MCP SDK crate (rmcp or equivalent) is chosen in the MCP milestone, so
-//! this crate is a stub until then.
+pub mod server;
+
+use std::path::PathBuf;
+
+use rbd_core::{
+    git_user_name, resolve_actor, resolve_store, Error, ResolveRequest, Result, WhereOutput,
+};
+
+pub use server::RbdServer;
+
+/// What the server knows at startup and nothing else: the resolved workspace and the actor.
+#[derive(Debug, Clone)]
+pub struct ServerState {
+    pub workspace: WhereOutput,
+    pub actor: String,
+}
+
+/// The flags `rbd mcp` accepts from the CLI (`--dir`, `--actor`).
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    pub dir: Option<PathBuf>,
+    pub actor: Option<String>,
+}
+
+/// Resolve the workspace and the actor exactly as the CLI does (spec section 5).
+pub fn start(options: &StartOptions) -> Result<ServerState> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| Error::Unexpected(format!("cannot read the current directory: {err}")))?;
+    let request = ResolveRequest::new(
+        cwd.clone(),
+        options.dir.clone(),
+        std::env::var_os("RBD_DIR"),
+    );
+    let workspace = resolve_store(&request)?;
+    let env_actor = std::env::var("RBD_ACTOR").ok();
+    let actor = resolve_actor(options.actor.as_deref(), env_actor.as_deref(), || {
+        git_user_name(&cwd)
+    });
+    Ok(ServerState { workspace, actor })
+}
+
+/// Resolve, then serve MCP on stdio until the client closes it. Exit code 0.
+pub fn run(options: &StartOptions) -> Result<u8> {
+    let state = start(options)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| Error::Unexpected(format!("cannot start the MCP runtime: {err}")))?;
+    runtime.block_on(server::serve(state))?;
+    Ok(0)
+}

@@ -18,6 +18,8 @@ Status: accepted (step 7 design).
 
 docs.rs shows `rmcp` as the official SDK, at 3.x, with `server`, `macros`, `transport-io` and `schemars` features and HTTP/auth behind separate features. Owner chose it over a hand-rolled server. To fill in at build: verified version, binary size delta, Windows build result.
 
+- Verified at build (step 7b, slice 1, 2026-12-27): `rmcp = "=3.12.0"` resolves from crates.io and the stdio handshake passes with the `rmcp` client on macOS. crates.io showed 3.17.0 as latest; 3.12.0 is the exact version the design and the builder check were done against. Size delta, Windows and the token count: see the step 7b build notes below.
+
 ## Consequences
 
 - Protocol drift (spec revisions, resources, prompts) is the SDK's job.

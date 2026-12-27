@@ -281,6 +281,8 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Serve the Model Context Protocol over stdio.
+    Mcp,
     /// Run the git merge driver (git calls: rbd merge-driver %O %A %B %P).
     MergeDriver {
         /// git's %O: the base note (empty for an add/add).
@@ -636,6 +638,7 @@ fn run() -> Result<u8, Error> {
             path,
         }) => cmd_merge_driver(base, ours, theirs, path),
         Some(Command::Sync { dry_run }) => cmd_sync(&cli, *dry_run),
+        Some(Command::Mcp) => cmd_mcp(&cli),
         Some(Command::Export {
             format,
             output,
@@ -1448,6 +1451,21 @@ fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<u8, Error> {
         print_sync(&outcome);
     }
     Ok(0)
+}
+
+/// `rbd mcp`: serve MCP on stdout, so `--json` has no meaning here and is
+/// refused before the store is resolved (exit 2). A missing store exits 3
+/// with the message on stderr and stdout still empty.
+fn cmd_mcp(cli: &Cli) -> Result<u8, Error> {
+    if cli.json {
+        return Err(Error::Usage(
+            "`rbd mcp` speaks MCP on stdout; --json does not apply".to_string(),
+        ));
+    }
+    rbd_mcp::run(&rbd_mcp::StartOptions {
+        dir: cli.dir.clone(),
+        actor: cli.actor.clone(),
+    })
 }
 
 /// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
