@@ -1,9 +1,11 @@
 mod common;
 
 use common::{Fixture, ACTOR_A};
+use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::ServiceExt;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn mcp_command(
@@ -78,9 +80,6 @@ fn json_flag_is_refused_with_exit_2() {
     let cwd = store(&f);
     common::run_as(&f, &cwd, &["--json", "mcp"], ACTOR_A).failed(2);
 }
-
-use rmcp::model::{CallToolRequestParams, CallToolResult};
-use serde_json::{json, Value};
 
 async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
     let mut params = CallToolRequestParams::new(name.to_string());
@@ -260,5 +259,25 @@ async fn initial_tools_list_size_is_measured() {
     );
     let size = serde_json::to_string(&list.tools).unwrap().len();
     println!("initial tools/list serialized characters: {size}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn read_tool_panic_maps_to_unexpected_with_the_panic_first_line() {
+    let f = Fixture::new("mcp-panic-read").expect("fixture");
+    let cwd = store(&f);
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_MCP_PANIC_TOOL", "ready")],
+    )
+    .await;
+    let result = call(&client, "ready", json!({})).await;
+    assert_eq!(result.is_error, Some(true));
+    let body = result.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("unexpected"));
+    assert_eq!(body["message"], json!("panic seam triggered for ready"));
+    assert_eq!(body["retryable"], json!(false));
     client.cancel().await.expect("cancel");
 }

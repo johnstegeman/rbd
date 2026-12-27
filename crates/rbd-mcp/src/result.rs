@@ -48,14 +48,63 @@ pub fn outcome_unknown() -> CallToolResult {
 }
 
 /// A read handler panicked or was cancelled: `unexpected` with the first line
-/// of the join error's panic text.
+/// of the panic payload (or of the join error text when there is no payload).
 pub fn panic_unexpected(join: &tokio::task::JoinError) -> CallToolResult {
     let text = join.to_string();
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or("the tool handler did not finish");
-    error(&Error::Unexpected(first.to_string()))
+    let message = panic_message(&text).unwrap_or_else(|| {
+        text.lines()
+            .next()
+            .unwrap_or("the tool handler did not finish")
+            .to_string()
+    });
+    error(&Error::Unexpected(message))
+}
+
+/// Tokio renders a panic payload as `task N panicked with message "<debug>"`.
+/// Strip that wrapper, unescape the Debug string and take its first line.
+fn panic_message(display: &str) -> Option<String> {
+    let (_, quoted) = display.split_once(" panicked with message ")?;
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let payload = unescape_debug_str(inner)?;
+    Some(payload.lines().next().unwrap_or("").to_string())
+}
+
+/// Undo the escaping Rust's `{:?}` applies to a string payload.
+fn unescape_debug_str(input: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut hex = String::new();
+                loop {
+                    let c = chars.next()?;
+                    if c == '}' {
+                        break;
+                    }
+                    hex.push(c);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -113,6 +162,23 @@ mod tests {
         let body = unknown.structured_content.clone().expect("error body");
         assert_eq!(body["code"], json!("unexpected"));
         assert_eq!(body["message"], json!(OUTCOME_UNKNOWN));
+        assert_eq!(body["retryable"], json!(false));
+    }
+    #[test]
+    fn panic_unexpected_uses_the_panic_payload_first_line() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let join = runtime.block_on(async {
+            tokio::spawn(async { panic!("first line\nsecond line") })
+                .await
+                .expect_err("task panicked")
+        });
+        let result = panic_unexpected(&join);
+        assert_eq!(result.is_error, Some(true));
+        let body = result.structured_content.clone().expect("error body");
+        assert_eq!(body["code"], json!("unexpected"));
+        assert_eq!(body["message"], json!("first line"));
         assert_eq!(body["retryable"], json!(false));
     }
 }

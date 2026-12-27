@@ -34,7 +34,7 @@ pub struct ListArgs {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ShowArgs {
     pub id: String,
     pub comments: Option<bool>,

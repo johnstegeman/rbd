@@ -69,7 +69,11 @@ pub fn decode_cursor(cursor: &str) -> Result<usize> {
     if !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid());
     }
-    text.parse::<usize>().map_err(|_| invalid())
+    let value = text.parse::<usize>().map_err(|_| invalid())?;
+    if encode_cursor(value) != cursor {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 /// Take one page from `items`: `{"items": [...], "next_cursor": <string|null>}`.
@@ -116,7 +120,7 @@ mod tests {
             let err = page(items.clone(), Some(limit), None).unwrap_err();
             assert_eq!(err.code(), "usage");
         }
-        for cursor in ["not base64!", "", "YQ", "===="] {
+        for cursor in ["not base64!", "", "YQ", "====", "NTB", "MAB"] {
             let err = page(items.clone(), None, Some(cursor)).unwrap_err();
             assert_eq!(err.code(), "usage", "cursor {cursor:?}");
         }
