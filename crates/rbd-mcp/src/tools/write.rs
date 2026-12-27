@@ -8,6 +8,7 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::tools::serialize;
 use crate::{args, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -69,11 +70,6 @@ pub struct CommentArgs {
     pub action: String,
     pub issue: Option<String>,
     pub text: Option<String>,
-}
-
-fn serialize<T: serde::Serialize>(value: &T) -> Result<serde_json::Value> {
-    serde_json::to_value(value)
-        .map_err(|err| Error::Unexpected(format!("cannot serialize the tool result: {err}")))
 }
 
 pub fn create(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
@@ -187,12 +183,14 @@ pub fn comment(state: &ServerState, value: serde_json::Value) -> Result<serde_js
     let now = rbd_core::now_rfc3339_millis();
     match args.action.as_str() {
         "add" => {
-            let issue = args.issue.as_deref().ok_or_else(|| {
-                Error::Usage("comment action \"add\" needs issue and text".to_string())
-            })?;
-            let text = args.text.as_deref().ok_or_else(|| {
-                Error::Usage("comment action \"add\" needs issue and text".to_string())
-            })?;
+            let issue = args
+                .issue
+                .as_deref()
+                .ok_or_else(|| Error::Usage("comment action \"add\" needs issue".to_string()))?;
+            let text = args
+                .text
+                .as_deref()
+                .ok_or_else(|| Error::Usage("comment action \"add\" needs text".to_string()))?;
             let comment = rbd_core::with_store_write(&state.workspace.data, |conn| {
                 rbd_core::add_comment(conn, issue, text, &state.actor, &now)
             })?;

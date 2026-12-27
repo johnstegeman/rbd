@@ -7,6 +7,7 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::tools::serialize;
 use crate::{args, paging, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -47,11 +48,6 @@ pub struct ContextArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct StatsArgs {}
-
-fn serialize<T: serde::Serialize>(value: &T) -> Result<serde_json::Value> {
-    serde_json::to_value(value)
-        .map_err(|err| Error::Unexpected(format!("cannot serialize the tool result: {err}")))
-}
 
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;

@@ -303,6 +303,29 @@ pub fn delete_wisp(conn: &mut Connection, input: &str, prefix: &str) -> Result<(
     Ok(())
 }
 
+/// Parse a `wisp gc --age` value: `<n>m`, `<n>h` or `<n>d`; anything else is
+/// a usage error (exit 2).
+pub fn parse_wisp_age(text: &str) -> Result<Duration> {
+    let invalid = || {
+        Error::Usage(format!(
+            "invalid --age {text:?}; expected <n>m, <n>h or <n>d"
+        ))
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let per_second: u64 = match bytes[bytes.len() - 1] {
+        b'm' => 60,
+        b'h' => 3_600,
+        b'd' => 86_400,
+        _ => return Err(invalid()),
+    };
+    let count: u64 = text[..bytes.len() - 1].parse().map_err(|_| invalid())?;
+    let seconds = count.checked_mul(per_second).ok_or_else(invalid)?;
+    Ok(Duration::from_secs(seconds))
+}
+
 /// Garbage-collect old wisps. Candidates are closed wisps whose `closed_at`
 /// is older than `age`, plus (with `abandoned`) open wisps whose `updated_at`
 /// is older than `age`. `in_progress` and `deferred` wisps are never

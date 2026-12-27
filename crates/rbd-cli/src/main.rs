@@ -11,14 +11,14 @@ use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
     create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, export_lines, forget, git_user_name, init_store, list_comments, list_gates,
-    list_issues, list_memories, list_wisps, now_rfc3339_millis, prime, promote_wisp, ready_issues,
-    recall, release_issue, remember, reopen_issue, resolve_actor, resolve_gate, resolve_store,
-    run_merge_driver, show_issue, show_wisp, stats, sync_dry_run, sync_store, update_issue,
-    wisp_gc, with_store_read, with_store_write, Comment, Config, ConflictRecord, Digest,
-    DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
-    GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions,
-    PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput,
-    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, GATE_TYPES,
+    list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
+    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
+    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
+    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, Config,
+    ConflictRecord, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
+    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
+    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
+    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -1359,24 +1359,7 @@ fn cmd_wisp_gc(cli: &Cli, age_text: &str, abandoned: bool, force: bool) -> Resul
 /// Parse a `wisp gc --age` value: `<n>m`, `<n>h` or `<n>d`; anything else is
 /// a usage error (exit 2).
 fn parse_age(text: &str) -> Result<std::time::Duration, Error> {
-    let invalid = || {
-        Error::Usage(format!(
-            "invalid --age {text:?}; expected <n>m, <n>h or <n>d"
-        ))
-    };
-    let bytes = text.as_bytes();
-    if bytes.len() < 2 || !bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
-        return Err(invalid());
-    }
-    let per_second: u64 = match bytes[bytes.len() - 1] {
-        b'm' => 60,
-        b'h' => 3_600,
-        b'd' => 86_400,
-        _ => return Err(invalid()),
-    };
-    let count: u64 = text[..bytes.len() - 1].parse().map_err(|_| invalid())?;
-    let seconds = count.checked_mul(per_second).ok_or_else(invalid)?;
-    Ok(std::time::Duration::from_secs(seconds))
+    parse_wisp_age(text)
 }
 
 /// The free-text argument helper for an optional flag: `-` reads stdin.

@@ -343,6 +343,20 @@ async fn create_claim_comment_close_round_trip() {
     );
     let bad = call(&client, "comment", json!({"action": "list"})).await;
     assert_eq!(bad.structured_content.unwrap()["code"], json!("usage"));
+    let no_text = call(&client, "comment", json!({"action": "add", "issue": id})).await;
+    let body = no_text.structured_content.unwrap();
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"].as_str().unwrap().contains("needs text"),
+        "{body}"
+    );
+    let no_issue = call(&client, "comment", json!({"action": "add", "text": "hi"})).await;
+    let body = no_issue.structured_content.unwrap();
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"].as_str().unwrap().contains("needs issue"),
+        "{body}"
+    );
     client.cancel().await.expect("cancel");
 }
 
@@ -494,5 +508,259 @@ async fn update_and_dep_round_trip() {
     let bad = call(&client, "comment", json!({"action": "nope"})).await;
     assert_eq!(bad.is_error, Some(true));
     assert_eq!(bad.structured_content.unwrap()["code"], json!("usage"));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn gate_wisp_and_memory_tools_work_over_mcp() {
+    let f = Fixture::new("mcp-hidden-tools").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Gated", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let gate = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "reason": "Owner review"}),
+        )
+        .await,
+    );
+    let gate_id = gate["id"].as_str().expect("gate id").to_string();
+    assert!(gate_id.starts_with("gate-"));
+    assert_eq!(
+        data(&call(&client, "gate_list", json!({})).await)["value"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let passed = data(&call(&client, "gate_resolve", json!({"gate_id": gate_id})).await);
+    assert_eq!(passed["state"], json!("passed"));
+    assert_eq!(passed["changed"], json!(true));
+
+    let wisp = data(&call(&client, "wisp_create", json!({"title": "Scratch"})).await);
+    let wisp_id = wisp["id"].as_str().expect("wisp id").to_string();
+    assert!(wisp_id.contains("-w-"));
+    assert_eq!(
+        data(&call(&client, "wisp_show", json!({"id": wisp_id})).await)["id"],
+        json!(wisp_id)
+    );
+    let promoted = data(&call(&client, "wisp_promote", json!({"id": wisp_id})).await);
+    let promoted_id = promoted["issue"].as_str().expect("issue id").to_string();
+    assert!(promoted_id.starts_with("rbd-") && !promoted_id.contains("-w-"));
+    let second = data(&call(&client, "wisp_create", json!({"title": "Disposable"})).await);
+    let second_id = second["id"].as_str().expect("id").to_string();
+    let listed = data(&call(&client, "wisp_list", json!({})).await);
+    assert!(
+        listed["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|wisp| wisp["id"] == json!(second_id)),
+        "wisp_list lists open wisps: {listed}"
+    );
+    let closable = data(&call(&client, "wisp_create", json!({"title": "Closable"})).await);
+    let closable_id = closable["id"].as_str().expect("id").to_string();
+    let closed_wisp = data(
+        &call(
+            &client,
+            "wisp_close",
+            json!({"id": closable_id, "reason": "done"}),
+        )
+        .await,
+    );
+    assert_eq!(closed_wisp["status"], json!("closed"));
+    assert_eq!(
+        data(
+            &call(
+                &client,
+                "wisp_delete",
+                json!({"id": second_id, "confirm": true})
+            )
+            .await
+        ),
+        json!({"value": null})
+    );
+    let gc = data(&call(&client, "wisp_gc", json!({"age": "1m"})).await);
+    assert_eq!(gc["dry_run"], json!(true));
+
+    let stored = data(
+        &call(
+            &client,
+            "remember",
+            json!({"text": "Always run tests through mise"}),
+        )
+        .await,
+    );
+    let key = stored["key"].as_str().expect("key").to_string();
+    assert_eq!(stored["changed"], json!(true));
+    assert_eq!(
+        data(&call(&client, "recall", json!({"key": key})).await)["key"],
+        json!(key)
+    );
+    assert_eq!(
+        data(&call(&client, "memories", json!({"query": "mise"})).await)["value"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        data(&call(&client, "forget", json!({"key": key, "confirm": true})).await),
+        json!({"value": null})
+    );
+    assert_eq!(
+        data(&call(&client, "memories", json!({})).await)["value"],
+        json!([])
+    );
+
+    let closed = common::run_as(&f, &cwd, &["close", &id], ACTOR_A);
+    closed.ok();
+    assert_eq!(
+        data(&call(&client, "reopen", json!({"id": id})).await)["status"],
+        json!("open")
+    );
+    assert_eq!(
+        data(&call(&client, "claim", json!({"id": id})).await)["status"],
+        json!("in_progress")
+    );
+    assert_eq!(
+        data(&call(&client, "release", json!({"id": id})).await)["status"],
+        json!("open")
+    );
+
+    let no_remote = call(&client, "sync", json!({"dry_run": true})).await;
+    let body = no_remote.structured_content.unwrap();
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"].as_str().unwrap().contains("no remote"),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn destructive_tools_require_confirm() {
+    let f = Fixture::new("mcp-confirm").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let stored = data(&call(&client, "remember", json!({"text": "Guarded memory"})).await);
+    let key = stored["key"].as_str().expect("key").to_string();
+    let denied = call(&client, "forget", json!({"key": key})).await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(denied.structured_content.unwrap()["code"], json!("usage"));
+    assert_eq!(
+        data(&call(&client, "memories", json!({})).await)["value"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "the refused forget wrote nothing"
+    );
+
+    let wisp = data(&call(&client, "wisp_create", json!({"title": "Guarded wisp"})).await);
+    let wisp_id = wisp["id"].as_str().expect("wisp id").to_string();
+    let denied = call(&client, "wisp_delete", json!({"id": wisp_id})).await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(denied.structured_content.unwrap()["code"], json!("usage"));
+    assert_eq!(
+        data(&call(&client, "wisp_show", json!({"id": wisp_id})).await)["id"],
+        json!(wisp_id),
+        "the refused wisp_delete wrote nothing"
+    );
+
+    let denied = call(&client, "wisp_gc", json!({"age": "1m", "force": true})).await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(denied.structured_content.unwrap()["code"], json!("usage"));
+    assert_eq!(
+        data(&call(&client, "wisp_show", json!({"id": wisp_id})).await)["id"],
+        json!(wisp_id),
+        "the refused wisp_gc wrote nothing"
+    );
+    let dry = data(&call(&client, "wisp_gc", json!({"age": "1m"})).await);
+    assert_eq!(
+        dry["dry_run"],
+        json!(true),
+        "wisp_gc without force needs no confirm"
+    );
+
+    let before = common::read_tree(&cwd.join(".rbd").join("data"));
+    let denied = call(&client, "doctor", json!({"fix": true})).await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(denied.structured_content.unwrap()["code"], json!("usage"));
+    let report = data(&call(&client, "doctor", json!({})).await);
+    assert_eq!(report["summary"]["fixed"], json!(0), "{report}");
+    assert_eq!(
+        common::read_tree(&cwd.join(".rbd").join("data")),
+        before,
+        "the refused doctor --fix wrote nothing"
+    );
+
+    for refused in [
+        json!({"conflicts": true, "fix": true}),
+        json!({"clear_conflicts": true, "conflicts": true, "confirm": true}),
+    ] {
+        let denied = call(&client, "doctor", refused).await;
+        assert_eq!(denied.is_error, Some(true));
+        assert_eq!(denied.structured_content.unwrap()["code"], json!("usage"));
+    }
+    assert_eq!(
+        data(&call(&client, "doctor", json!({"conflicts": true})).await),
+        json!({"value": []})
+    );
+    assert_eq!(
+        data(
+            &call(
+                &client,
+                "doctor",
+                json!({"clear_conflicts": true, "confirm": true})
+            )
+            .await
+        ),
+        json!({"value": 0})
+    );
+    let report = data(&call(&client, "doctor", json!({})).await);
+    assert!(report["checks"].is_array(), "{report}");
+    assert!(report["summary"].is_object(), "{report}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn export_cap_cuts_at_whole_lines() {
+    let f = Fixture::new("mcp-export-cap").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    for i in 0..12 {
+        let description = format!(
+            "line {i} \"quoted\" \\ backslash \t tab {} {}",
+            '\u{0001}',
+            "x".repeat(100_000)
+        );
+        data(
+            &call(
+                &client,
+                "create",
+                json!({"title": format!("Big {i}"), "description": description}),
+            )
+            .await,
+        );
+    }
+    let result = call(&client, "export", json!({})).await;
+    assert_eq!(result.is_error, Some(false));
+    let body = result.structured_content.clone().expect("export body");
+    assert_eq!(body["format"], json!("jsonl"));
+    assert_eq!(body["truncated"], json!(true));
+    let text = body["text"].as_str().expect("export text");
+    assert!(text.ends_with('\n'), "text must end with a newline");
+    assert!(!text.is_empty());
+    for line in text.lines() {
+        serde_json::from_str::<Value>(line).expect("every exported line is JSON");
+    }
+    let size = serde_json::to_string(&result)
+        .expect("serialize result")
+        .len();
+    assert!(size < 1_048_576, "serialized result is {size} bytes");
     client.cancel().await.expect("cancel");
 }

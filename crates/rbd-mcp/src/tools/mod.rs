@@ -12,6 +12,8 @@ use crate::ServerState;
 pub mod read;
 
 pub mod write;
+
+pub mod hidden;
 /// One tool's static description and handler. Hidden tools stay registered
 /// and callable by name; only the initial `tools/list` leaves them out.
 pub struct ToolSpec {
@@ -146,6 +148,196 @@ pub const TOOLS: &[ToolSpec] = &[
         schema: schema_of::<read::StatsArgs>,
         run: read::stats,
     },
+    ToolSpec {
+        name: "reopen",
+        summary: "Reopen a closed issue and return its digest.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::ReopenArgs>,
+        run: hidden::reopen,
+    },
+    ToolSpec {
+        name: "release",
+        summary: "Release a claim on an issue (force releases another actor's claim) and return its digest.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::ReleaseArgs>,
+        run: hidden::release,
+    },
+    ToolSpec {
+        name: "gate_add",
+        summary: "Add a pending human gate to an open issue and return the gate.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::GateAddArgs>,
+        run: hidden::gate_add,
+    },
+    ToolSpec {
+        name: "gate_list",
+        summary: "List gates, optionally for one issue (all includes passed gates and closed issues).",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::GateListArgs>,
+        run: hidden::gate_list,
+    },
+    ToolSpec {
+        name: "gate_resolve",
+        summary: "Mark a gate passed and return it with changed and issue_ready.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::GateResolveArgs>,
+        run: hidden::gate_resolve,
+    },
+    ToolSpec {
+        name: "wisp_create",
+        summary: "Create a local scratch wisp and return its digest.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::WispCreateArgs>,
+        run: hidden::wisp_create,
+    },
+    ToolSpec {
+        name: "wisp_list",
+        summary: "List open wisps (all includes closed wisps).",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::WispListArgs>,
+        run: hidden::wisp_list,
+    },
+    ToolSpec {
+        name: "wisp_show",
+        summary: "Show one wisp in full.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::WispShowArgs>,
+        run: hidden::wisp_show,
+    },
+    ToolSpec {
+        name: "wisp_close",
+        summary: "Close a wisp, optionally with a reason, and return its digest.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::WispCloseArgs>,
+        run: hidden::wisp_close,
+    },
+    ToolSpec {
+        name: "wisp_promote",
+        summary: "Promote a wisp to a durable issue and return the wisp and issue ids.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::WispPromoteArgs>,
+        run: hidden::wisp_promote,
+    },
+    ToolSpec {
+        name: "wisp_delete",
+        summary: "Delete a wisp and its note; needs confirm: true.",
+        hidden: true,
+        read_only: false,
+        destructive: true,
+        open_world: false,
+        schema: schema_of::<hidden::WispDeleteArgs>,
+        run: hidden::wisp_delete,
+    },
+    ToolSpec {
+        name: "wisp_gc",
+        summary: "Collect old wisps: a dry run unless force is true (force needs confirm: true).",
+        hidden: true,
+        read_only: false,
+        destructive: true,
+        open_world: false,
+        schema: schema_of::<hidden::WispGcArgs>,
+        run: hidden::wisp_gc,
+    },
+    ToolSpec {
+        name: "remember",
+        summary: "Store a memory (optionally under a key) and return its key and changed.",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::RememberArgs>,
+        run: hidden::remember,
+    },
+    ToolSpec {
+        name: "recall",
+        summary: "Return one memory by key.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::RecallArgs>,
+        run: hidden::recall,
+    },
+    ToolSpec {
+        name: "memories",
+        summary: "List memories, optionally filtered by a query substring.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::MemoriesArgs>,
+        run: hidden::memories,
+    },
+    ToolSpec {
+        name: "forget",
+        summary: "Delete one memory by key; needs confirm: true.",
+        hidden: true,
+        read_only: false,
+        destructive: true,
+        open_world: false,
+        schema: schema_of::<hidden::ForgetArgs>,
+        run: hidden::forget,
+    },
+    ToolSpec {
+        name: "sync",
+        summary: "Sync the store with its configured remote (dry_run reports without writing).",
+        hidden: true,
+        read_only: false,
+        destructive: false,
+        open_world: true,
+        schema: schema_of::<hidden::SyncArgs>,
+        run: hidden::sync,
+    },
+    ToolSpec {
+        name: "doctor",
+        summary: "Run store checks; fix repairs, conflicts lists conflict records, clear_conflicts clears them (fix and clear_conflicts need confirm: true).",
+        hidden: true,
+        read_only: false,
+        destructive: true,
+        open_world: false,
+        schema: schema_of::<hidden::DoctorArgs>,
+        run: hidden::doctor,
+    },
+    ToolSpec {
+        name: "export",
+        summary: "Export the store as JSONL text, capped at 1 MiB with truncated: true.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::ExportArgs>,
+        run: hidden::export,
+    },
 ];
 
 /// The tool registered under `name`, hidden or not.
@@ -182,6 +374,26 @@ pub fn schema_of<T: rmcp::schemars::JsonSchema>() -> Arc<Map<String, Value>> {
             .expect("a JSON schema is a JSON object")
             .clone(),
     )
+}
+
+/// Serialize a core result to the JSON value the protocol carries; a
+/// serialization failure (impossible for `rbd-core`'s own types) is a tool error.
+pub(crate) fn serialize<T: serde::Serialize>(value: &T) -> Result<Value> {
+    serde_json::to_value(value).map_err(|err| {
+        rbd_core::Error::Unexpected(format!("cannot serialize the tool result: {err}"))
+    })
+}
+
+/// Refuse a destructive tool call unless the caller passed `confirm: true`:
+/// the error names the operation and nothing has been written yet.
+pub fn require_confirm(confirm: Option<bool>, what: &str) -> Result<()> {
+    if confirm == Some(true) {
+        Ok(())
+    } else {
+        Err(rbd_core::Error::Usage(format!(
+            "{what} needs `confirm: true`; nothing was written"
+        )))
+    }
 }
 
 /// When this environment variable names a tool, [`check_panic_seam`] panics
