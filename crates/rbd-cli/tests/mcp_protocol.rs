@@ -1,7 +1,10 @@
 mod common;
 
 use common::{Fixture, ACTOR_A};
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, GetPromptRequestParams, MetaObject,
+    PaginatedRequestParams, ReadResourceRequestParams, RequestMetaObject, Role,
+};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::ServiceExt;
@@ -255,22 +258,319 @@ async fn read_tools_page_across_120_issues() {
     client.cancel().await.expect("cancel");
 }
 
+const VISIBLE: [&str; 14] = [
+    "ready",
+    "blocked",
+    "list",
+    "show",
+    "create",
+    "update",
+    "close",
+    "claim",
+    "dep",
+    "comment",
+    "context",
+    "stats",
+    "discover_tools",
+    "get_tool_info",
+];
+const HIDDEN: [&str; 19] = [
+    "reopen",
+    "release",
+    "gate_add",
+    "gate_list",
+    "gate_resolve",
+    "wisp_create",
+    "wisp_list",
+    "wisp_show",
+    "wisp_close",
+    "wisp_promote",
+    "wisp_delete",
+    "wisp_gc",
+    "remember",
+    "recall",
+    "memories",
+    "forget",
+    "sync",
+    "doctor",
+    "export",
+];
+const READ_ONLY_TOOLS: [&str; 14] = [
+    "ready",
+    "blocked",
+    "list",
+    "show",
+    "context",
+    "stats",
+    "discover_tools",
+    "get_tool_info",
+    "gate_list",
+    "wisp_list",
+    "wisp_show",
+    "recall",
+    "memories",
+    "export",
+];
+const DESTRUCTIVE_TOOLS: [&str; 4] = ["forget", "wisp_delete", "wisp_gc", "doctor"];
+
+/// Every tool states all three hints explicitly: the read-only set, the
+/// destructive set, and `sync` as the only open-world tool.
+fn assert_annotations(tools: &[rmcp::model::Tool]) {
+    for tool in tools {
+        let annotations = tool
+            .annotations
+            .as_ref()
+            .expect("annotations are always stated");
+        let name = tool.name.as_ref();
+        assert_eq!(
+            annotations.read_only_hint,
+            Some(READ_ONLY_TOOLS.contains(&name)),
+            "{name}: readOnlyHint"
+        );
+        assert_eq!(
+            annotations.destructive_hint,
+            Some(DESTRUCTIVE_TOOLS.contains(&name)),
+            "{name}: destructiveHint"
+        );
+        assert_eq!(
+            annotations.open_world_hint,
+            Some(name == "sync"),
+            "{name}: openWorldHint"
+        );
+    }
+}
+
+/// `tools/list` with `params._meta = {"include_hidden": true}`; the struct is
+/// `#[non_exhaustive]` in rmcp 3.12, so it is built through `default()`.
+fn include_hidden_params() -> PaginatedRequestParams {
+    let mut params = PaginatedRequestParams::default();
+    let map = json!({"include_hidden": true})
+        .as_object()
+        .expect("meta object")
+        .clone();
+    params.meta = Some(RequestMetaObject(MetaObject(map)));
+    params
+}
+
 #[tokio::test]
-async fn initial_tools_list_size_is_measured() {
-    let f = Fixture::new("mcp-tools-list").expect("fixture");
+async fn initial_tools_list_is_the_fourteen_with_annotations() {
+    let f = Fixture::new("mcp-tool-list").expect("fixture");
     let cwd = store(&f);
     let client = connect(&f, &cwd, &[]).await;
     let list = client.list_tools(None).await.expect("tools/list");
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(names, VISIBLE);
+    assert_annotations(&list.tools);
+    let chars = serde_json::to_string(&list.tools).expect("serialize").len();
+    println!("initial tools/list serialized characters: {chars}");
+    assert!(
+        chars < 12_000,
+        "the initial tools/list is {chars} characters; the budget is 12,000"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn include_hidden_lists_all_thirty_three() {
+    let f = Fixture::new("mcp-tool-list-all").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let list = client
+        .list_tools(Some(include_hidden_params()))
+        .await
+        .expect("tools/list with include_hidden");
+    let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    let all: Vec<&str> = VISIBLE.iter().chain(HIDDEN.iter()).copied().collect();
+    assert_eq!(names, all);
+    assert_eq!(names.len(), 33);
+    assert_annotations(&list.tools);
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn discover_tools_and_get_tool_info() {
+    let f = Fixture::new("mcp-discover").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let all = data(&call(&client, "discover_tools", json!({})).await);
+    let listed = all["value"].as_array().expect("discover_tools value");
+    let names: Vec<&str> = listed
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, HIDDEN);
+    for entry in listed {
+        assert!(
+            !entry["summary"].as_str().expect("summary").is_empty(),
+            "{entry}"
+        );
+    }
+
+    let wisp = data(&call(&client, "discover_tools", json!({"query": "WISP"})).await);
+    let wisp_names: Vec<&str> = wisp["value"]
+        .as_array()
+        .expect("filtered value")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("name"))
+        .collect();
     assert_eq!(
-        names,
+        wisp_names,
         vec![
-            "ready", "blocked", "list", "show", "create", "update", "close", "claim", "dep",
-            "comment", "context", "stats"
+            "wisp_create",
+            "wisp_list",
+            "wisp_show",
+            "wisp_close",
+            "wisp_promote",
+            "wisp_delete",
+            "wisp_gc"
         ]
     );
-    let size = serde_json::to_string(&list.tools).unwrap().len();
-    println!("initial tools/list serialized characters: {size}");
+
+    let none = call(
+        &client,
+        "discover_tools",
+        json!({"query": "nothing-matches"}),
+    )
+    .await;
+    assert_eq!(none.is_error, Some(false));
+    assert_eq!(
+        none.structured_content.clone().expect("body"),
+        json!({"value": []})
+    );
+
+    let hidden_info = data(&call(&client, "get_tool_info", json!({"name": "wisp_gc"})).await);
+    assert_eq!(hidden_info["name"], json!("wisp_gc"));
+    assert!(
+        !hidden_info["description"]
+            .as_str()
+            .expect("description")
+            .is_empty(),
+        "{hidden_info}"
+    );
+    assert!(
+        hidden_info["input_schema"]["properties"]["confirm"].is_object(),
+        "{hidden_info}"
+    );
+
+    let visible_info = data(&call(&client, "get_tool_info", json!({"name": "ready"})).await);
+    assert_eq!(visible_info["name"], json!("ready"));
+    assert!(visible_info["input_schema"].is_object(), "{visible_info}");
+
+    let unknown = call(&client, "get_tool_info", json!({"name": "nope"})).await;
+    assert_eq!(unknown.is_error, Some(true));
+    assert_eq!(
+        unknown.structured_content.clone().expect("body")["code"],
+        json!("not_found")
+    );
+
+    let gc = data(&call(&client, "wisp_gc", json!({"age": "1m"})).await);
+    assert_eq!(gc["dry_run"], json!(true));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn prime_resource_and_prompt() {
+    let f = Fixture::new("mcp-prime").expect("fixture");
+    let cwd = store(&f);
+    common::create_issue(&f, &cwd, "Ready one", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(
+        &call(
+            &client,
+            "remember",
+            json!({"text": "Durable fact for prime", "key": "prime-fact"}),
+        )
+        .await,
+    );
+
+    let lean_text = data(&call(&client, "context", json!({"mode": "lean"})).await)["text"]
+        .as_str()
+        .expect("lean text")
+        .to_string();
+    let full_text = data(&call(&client, "context", json!({})).await)["text"]
+        .as_str()
+        .expect("full text")
+        .to_string();
+    assert!(full_text.starts_with("# rbd active"), "{full_text:?}");
+    assert!(full_text.contains("## Memories"), "{full_text:?}");
+    assert!(lean_text.contains("rules: "), "{lean_text:?}");
+    assert!(!lean_text.contains("## Memories"), "{lean_text:?}");
+
+    let resources = client.list_resources(None).await.expect("resources/list");
+    assert_eq!(resources.resources.len(), 1);
+    assert_eq!(resources.resources[0].uri, "rbd://prime");
+    let read = client
+        .read_resource(ReadResourceRequestParams::new("rbd://prime"))
+        .await
+        .expect("resources/read");
+    let text = match &read.contents[0] {
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } => text.clone(),
+        other => panic!("expected text contents, got {other:?}"),
+    };
+    assert_eq!(text, lean_text, "the resource is the lean prime text");
+
+    let prompts = client.list_prompts(None).await.expect("prompts/list");
+    assert_eq!(prompts.prompts.len(), 1);
+    assert_eq!(prompts.prompts[0].name, "prime");
+    let prompt = client
+        .get_prompt(GetPromptRequestParams::new("prime"))
+        .await
+        .expect("prompts/get");
+    assert_eq!(prompt.messages.len(), 1);
+    assert_eq!(prompt.messages[0].role, Role::User);
+    let message = prompt.messages[0]
+        .content
+        .as_text()
+        .expect("a text message")
+        .text
+        .clone();
+    assert_eq!(message, full_text, "the prompt is the full prime text");
+    assert!(message.starts_with("# rbd active"), "{message:?}");
+
+    assert!(
+        client
+            .read_resource(ReadResourceRequestParams::new("rbd://nope"))
+            .await
+            .is_err(),
+        "an unknown resource uri is a protocol error"
+    );
+    assert!(
+        client
+            .get_prompt(GetPromptRequestParams::new("nope"))
+            .await
+            .is_err(),
+        "an unknown prompt name is a protocol error"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn unknown_tool_and_bad_arguments_are_tool_errors() {
+    let f = Fixture::new("mcp-tool-errors").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let nope = call(&client, "nope", json!({})).await;
+    assert_eq!(nope.is_error, Some(true));
+    assert_eq!(
+        nope.structured_content.clone().expect("body")["code"],
+        json!("not_found")
+    );
+
+    let missing = call(&client, "show", json!({})).await;
+    assert_eq!(missing.is_error, Some(true));
+    assert_eq!(
+        missing.structured_content.clone().expect("body")["code"],
+        json!("usage")
+    );
+
+    let wrong = call(&client, "list", json!({"priority": "high"})).await;
+    assert_eq!(wrong.is_error, Some(true));
+    assert_eq!(
+        wrong.structured_content.clone().expect("body")["code"],
+        json!("usage")
+    );
     client.cancel().await.expect("cancel");
 }
 

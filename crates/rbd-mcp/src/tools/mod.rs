@@ -13,6 +13,7 @@ pub mod read;
 
 pub mod write;
 
+pub mod discover;
 pub mod hidden;
 /// One tool's static description and handler. Hidden tools stay registered
 /// and callable by name; only the initial `tools/list` leaves them out.
@@ -147,6 +148,26 @@ pub const TOOLS: &[ToolSpec] = &[
         open_world: false,
         schema: schema_of::<read::StatsArgs>,
         run: read::stats,
+    },
+    ToolSpec {
+        name: "discover_tools",
+        summary: "List the hidden tools as {name, summary}, optionally filtered by a substring of the name or summary.",
+        hidden: false,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<discover::DiscoverToolsArgs>,
+        run: discover::discover_tools,
+    },
+    ToolSpec {
+        name: "get_tool_info",
+        summary: "Return one tool's name, one-line description and input JSON Schema.",
+        hidden: false,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<discover::GetToolInfoArgs>,
+        run: discover::get_tool_info,
     },
     ToolSpec {
         name: "reopen",
