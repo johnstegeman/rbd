@@ -266,13 +266,20 @@ async fn initial_tools_list_size_is_measured() {
 async fn read_tool_panic_maps_to_unexpected_with_the_panic_first_line() {
     let f = Fixture::new("mcp-panic-read").expect("fixture");
     let cwd = store(&f);
-    let client = connect_env(
+    // The panic seam prints the panic through the default hook; keep that
+    // child stderr off the test output so only the protocol result is checked.
+    let cmd = mcp_command(
         &f,
         &cwd,
         &[],
         &[("RBD_ACTOR", ACTOR_A), ("RBD_MCP_PANIC_TOOL", "ready")],
-    )
-    .await;
+    );
+    let transport = TokioChildProcess::builder(cmd)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn rbd mcp")
+        .0;
+    let client = ().serve(transport).await.expect("MCP handshake");
     let result = call(&client, "ready", json!({})).await;
     assert_eq!(result.is_error, Some(true));
     let body = result.structured_content.clone().expect("error body");
