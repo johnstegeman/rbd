@@ -11,6 +11,7 @@ use crate::ServerState;
 
 pub mod read;
 
+pub mod write;
 /// One tool's static description and handler. Hidden tools stay registered
 /// and callable by name; only the initial `tools/list` leaves them out.
 pub struct ToolSpec {
@@ -64,6 +65,66 @@ pub const TOOLS: &[ToolSpec] = &[
         open_world: false,
         schema: schema_of::<read::ShowArgs>,
         run: read::show,
+    },
+    ToolSpec {
+        name: "create",
+        summary: "Create an issue from the given fields and return its digest.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::CreateArgs>,
+        run: write::create,
+    },
+    ToolSpec {
+        name: "update",
+        summary: "Update one issue's fields, status or labels and return its updated digest.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::UpdateArgs>,
+        run: write::update,
+    },
+    ToolSpec {
+        name: "close",
+        summary: "Close an issue, optionally with a reason, and return its digest.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::CloseArgs>,
+        run: write::close,
+    },
+    ToolSpec {
+        name: "claim",
+        summary: "Claim an open issue for the server's actor and return its digest with changed.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::ClaimArgs>,
+        run: write::claim,
+    },
+    ToolSpec {
+        name: "dep",
+        summary: "Add, remove or list an issue's dependency edge; action is add, rm or list.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::DepArgs>,
+        run: write::dep,
+    },
+    ToolSpec {
+        name: "comment",
+        summary: "Add a comment to an issue or list its comments; action is add or list.",
+        hidden: false,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<write::CommentArgs>,
+        run: write::comment,
     },
     ToolSpec {
         name: "context",

@@ -44,6 +44,15 @@ fn store(f: &Fixture) -> PathBuf {
     cwd
 }
 
+/// A second project store in the same fixture home: the home has no git user
+/// name, so a server started there with no `RBD_ACTOR` resolves the actor to
+/// `unknown`.
+fn store_unnamed(f: &Fixture) -> PathBuf {
+    let cwd = f.path("project2");
+    f.mkdir("project2").expect("mkdir project2");
+    common::run_as(f, &cwd, &["init", "--local", "--prefix", "rbd"], ACTOR_A).ok();
+    cwd
+}
 #[tokio::test]
 async fn handshake_reports_rbd_and_instructions() {
     let f = Fixture::new("mcp-handshake").expect("fixture");
@@ -255,7 +264,10 @@ async fn initial_tools_list_size_is_measured() {
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert_eq!(
         names,
-        vec!["ready", "blocked", "list", "show", "context", "stats"]
+        vec![
+            "ready", "blocked", "list", "show", "create", "update", "close", "claim", "dep",
+            "comment", "context", "stats"
+        ]
     );
     let size = serde_json::to_string(&list.tools).unwrap().len();
     println!("initial tools/list serialized characters: {size}");
@@ -286,5 +298,201 @@ async fn read_tool_panic_maps_to_unexpected_with_the_panic_first_line() {
     assert_eq!(body["code"], json!("unexpected"));
     assert_eq!(body["message"], json!("panic seam triggered for ready"));
     assert_eq!(body["retryable"], json!(false));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn create_claim_comment_close_round_trip() {
+    let f = Fixture::new("mcp-write-tools").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let created = data(
+        &call(
+            &client,
+            "create",
+            json!({"title": "Ship it", "type": "task", "priority": 1}),
+        )
+        .await,
+    );
+    let id = created["id"].as_str().expect("id").to_string();
+    assert!(id.starts_with("rbd-"));
+    assert_eq!(created["status"], json!("open"));
+    let claimed = data(&call(&client, "claim", json!({"id": id})).await);
+    assert_eq!(claimed["status"], json!("in_progress"));
+    assert_eq!(claimed["changed"], json!(true));
+    assert_eq!(
+        data(&call(&client, "claim", json!({"id": id})).await)["changed"],
+        json!(false)
+    );
+    let comment = data(
+        &call(
+            &client,
+            "comment",
+            json!({"action": "add", "issue": id, "text": "hi"}),
+        )
+        .await,
+    );
+    assert!(comment["id"].as_str().unwrap().starts_with("cmt-"));
+    let listed = data(&call(&client, "comment", json!({"action": "list", "issue": id})).await);
+    assert_eq!(listed["value"].as_array().unwrap().len(), 1);
+    let closed = data(&call(&client, "close", json!({"id": id, "reason": "done"})).await);
+    assert_eq!(closed["status"], json!("closed"));
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": id})).await)["status"],
+        json!("closed")
+    );
+    let bad = call(&client, "comment", json!({"action": "list"})).await;
+    assert_eq!(bad.structured_content.unwrap()["code"], json!("usage"));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn busy_conflict_and_unknown_actor_map_as_tool_errors() {
+    let f = Fixture::new("mcp-write-errors").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Contended", ACTOR_A);
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_LOCK_WAIT_MS", "100")],
+    )
+    .await;
+    {
+        let data_dir = cwd.join(".rbd").join("data");
+        let guard = rbd_core::lock_exclusive(&data_dir).expect("hold the lock");
+        let busy = call(&client, "update", json!({"id": id, "title": "x"})).await;
+        assert_eq!(busy.is_error, Some(true));
+        let body = busy.structured_content.unwrap();
+        assert_eq!(body["code"], json!("busy"));
+        assert_eq!(body["retryable"], json!(true));
+        drop(guard);
+    }
+    let other = connect_env(&f, &cwd, &[], &[("RBD_ACTOR", "grace")]).await;
+    assert_eq!(
+        data(&call(&other, "claim", json!({"id": id})).await)["status"],
+        json!("in_progress")
+    );
+    let conflict = call(&client, "claim", json!({"id": id})).await;
+    let body = conflict.structured_content.unwrap();
+    assert_eq!(body["code"], json!("conflict"));
+    assert_eq!(body["retryable"], json!(false));
+    assert!(
+        body["message"].as_str().unwrap().contains("grace"),
+        "{body}"
+    );
+    other.cancel().await.expect("cancel");
+    client.cancel().await.expect("cancel");
+
+    let anon_dir = store_unnamed(&f);
+    // An empty RBD_ACTOR is treated as unset, so the actor falls back to the
+    // fixture home's git config (none) and resolves to `unknown`.
+    let anon = connect_env(&f, &anon_dir, &[], &[("RBD_ACTOR", "")]).await;
+    let nope = common::create_issue(&f, &anon_dir, "Unclaimed", ACTOR_A);
+    let unknown = call(&anon, "claim", json!({"id": nope})).await;
+    let body = unknown.structured_content.unwrap();
+    assert_eq!(body["code"], json!("validation"));
+    assert!(
+        body["message"].as_str().unwrap().contains("actor"),
+        "{body}"
+    );
+    anon.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn panicking_write_handler_returns_outcome_unknown() {
+    let f = Fixture::new("mcp-panic").expect("fixture");
+    let cwd = store(&f);
+    // The panic seam prints the panic through the default hook; keep that
+    // child stderr off the test output so only the protocol result is checked.
+    let cmd = mcp_command(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_MCP_PANIC_TOOL", "create")],
+    );
+    let transport = TokioChildProcess::builder(cmd)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn rbd mcp")
+        .0;
+    let client = ().serve(transport).await.expect("MCP handshake");
+    let panicked = call(&client, "create", json!({"title": "Never written"})).await;
+    assert_eq!(panicked.is_error, Some(true));
+    let body = panicked.structured_content.unwrap();
+    assert_eq!(body["code"], json!("unexpected"));
+    assert_eq!(body["retryable"], json!(false));
+    assert_eq!(
+        body["message"],
+        json!("outcome unknown: read the issue before retrying")
+    );
+    client.cancel().await.expect("cancel");
+    assert_eq!(common::list_all(&f, &cwd), json!([]), "nothing was written");
+}
+
+#[tokio::test]
+async fn update_and_dep_round_trip() {
+    let f = Fixture::new("mcp-write-dep").expect("fixture");
+    let cwd = store(&f);
+    let first = common::create_issue(&f, &cwd, "First", ACTOR_A);
+    let second = common::create_issue(&f, &cwd, "Second", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({
+                "id": first,
+                "title": "Renamed",
+                "status": "in_progress",
+                "priority": 0,
+                "add_label": ["urgent"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["title"], json!("Renamed"));
+    assert_eq!(updated["status"], json!("in_progress"));
+    assert_eq!(updated["priority"], json!(0));
+
+    let added = data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "add", "from": first, "type": "blocks", "to": second}),
+        )
+        .await,
+    );
+    assert_eq!(added["from"], json!(first));
+    assert_eq!(added["type"], json!("blocks"));
+    assert_eq!(added["to"], json!(second));
+    assert_eq!(added["changed"], json!(true));
+
+    let listed = data(&call(&client, "dep", json!({"action": "list", "id": first})).await);
+    assert_eq!(listed["BLOCKS"]["out"][0]["id"], json!(second));
+
+    let removed = data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "rm", "from": first, "type": "blocks", "to": second}),
+        )
+        .await,
+    );
+    assert_eq!(removed["changed"], json!(true));
+
+    for args in [
+        json!({"action": "add", "from": first}),
+        json!({"action": "list"}),
+        json!({"action": "nope"}),
+    ] {
+        let bad = call(&client, "dep", args).await;
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(bad.structured_content.unwrap()["code"], json!("usage"));
+    }
+    let bad = call(&client, "comment", json!({"action": "nope"})).await;
+    assert_eq!(bad.is_error, Some(true));
+    assert_eq!(bad.structured_content.unwrap()["code"], json!("usage"));
     client.cancel().await.expect("cancel");
 }
