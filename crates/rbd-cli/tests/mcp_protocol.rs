@@ -78,3 +78,187 @@ fn json_flag_is_refused_with_exit_2() {
     let cwd = store(&f);
     common::run_as(&f, &cwd, &["--json", "mcp"], ACTOR_A).failed(2);
 }
+
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use serde_json::{json, Value};
+
+async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
+    let mut params = CallToolRequestParams::new(name.to_string());
+    if let Value::Object(map) = args {
+        params = params.with_arguments(map);
+    }
+    client.call_tool(params).await.expect("tools/call")
+}
+
+fn data(result: &CallToolResult) -> Value {
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "tool error: {:?}",
+        result.structured_content
+    );
+    result
+        .structured_content
+        .clone()
+        .expect("structuredContent")
+}
+
+fn seed_issues(_f: &Fixture, cwd: &Path, count: usize) {
+    let data_dir = cwd.join(".rbd").join("data");
+    rbd_core::with_store_write(&data_dir, |conn| {
+        for i in 0..count {
+            common::insert_issue(
+                conn,
+                &format!("rbd-{i:04x}"),
+                &format!("Issue {i}"),
+                "task",
+                (i % 5) as i64,
+                "open",
+                "2026-01-01T00:00:00.000Z",
+                "ada",
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed issues");
+}
+
+#[tokio::test]
+async fn read_tools_return_cli_shapes() {
+    let f = Fixture::new("mcp-read-tools").expect("fixture");
+    let cwd = store(&f);
+    let first = common::create_issue(&f, &cwd, "First issue", ACTOR_A);
+    common::create_issue(&f, &cwd, "Second issue", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let ready = data(&call(&client, "ready", json!({})).await);
+    let items = ready["items"].as_array().expect("ready items");
+    assert_eq!(items.len(), 2);
+    assert!(ready["next_cursor"].is_null(), "ready: {ready}");
+    for digest in items {
+        for key in [
+            "id",
+            "title",
+            "status",
+            "priority",
+            "type",
+            "assignee",
+            "parent",
+            "blocked_by",
+        ] {
+            assert!(digest.get(key).is_some(), "digest missing {key}: {digest}");
+        }
+    }
+
+    let blocked = data(&call(&client, "blocked", json!({})).await);
+    assert_eq!(blocked["items"], json!([]));
+    assert!(blocked["next_cursor"].is_null(), "blocked: {blocked}");
+
+    let list = data(&call(&client, "list", json!({})).await);
+    assert_eq!(list["items"].as_array().expect("list items").len(), 2);
+    let no_label = data(&call(&client, "list", json!({"label": "none"})).await);
+    assert_eq!(no_label["items"], json!([]));
+
+    let shown = data(&call(&client, "show", json!({"id": first})).await);
+    assert_eq!(shown["id"], json!(first));
+    assert!(shown["edges"].is_object(), "edges: {shown}");
+    let missing = call(&client, "show", json!({"id": "rbd-nope"})).await;
+    assert_eq!(missing.is_error, Some(true));
+    let body = missing.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("not_found"));
+    assert_eq!(body["retryable"], json!(false));
+    assert!(body["message"].is_string(), "message: {body}");
+
+    let context = data(&call(&client, "context", json!({})).await);
+    let text = context["text"].as_str().expect("context text");
+    assert!(text.starts_with("# rbd active"), "text: {text:?}");
+    assert_eq!(context["counts"]["open"], json!(2));
+    let lean = data(&call(&client, "context", json!({"mode": "lean"})).await);
+    assert_eq!(lean["mode"], json!("lean"));
+    let bad_mode = call(&client, "context", json!({"mode": "verbose"})).await;
+    assert_eq!(bad_mode.is_error, Some(true));
+    assert_eq!(
+        bad_mode.structured_content.expect("error body")["code"],
+        json!("usage")
+    );
+
+    let stats = data(&call(&client, "stats", json!({})).await);
+    assert_eq!(stats["issues"]["total"], json!(2));
+
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn read_tools_page_across_120_issues() {
+    let f = Fixture::new("mcp-paging").expect("fixture");
+    let cwd = store(&f);
+    seed_issues(&f, &cwd, 120);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut pages = 0;
+    let mut cursor: Option<String> = None;
+    loop {
+        let args = match &cursor {
+            Some(cursor) => json!({"limit": 50, "cursor": cursor}),
+            None => json!({"limit": 50}),
+        };
+        let page = data(&call(&client, "list", args).await);
+        let items = page["items"].as_array().expect("items");
+        assert!(items.len() <= 50, "page size {}", items.len());
+        for item in items {
+            let id = item["id"].as_str().expect("id").to_string();
+            assert!(seen.insert(id), "duplicate id across pages");
+        }
+        pages += 1;
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3, "120 issues at 50 per page");
+    assert_eq!(seen.len(), 120);
+
+    let bad = call(&client, "list", json!({"cursor": "not base64!"})).await;
+    assert_eq!(bad.is_error, Some(true));
+    assert_eq!(
+        bad.structured_content.expect("error body")["code"],
+        json!("usage")
+    );
+    let over = call(&client, "list", json!({"limit": 201})).await;
+    assert_eq!(over.is_error, Some(true));
+    assert_eq!(
+        over.structured_content.expect("error body")["code"],
+        json!("usage")
+    );
+    let zero = call(&client, "ready", json!({"limit": 0})).await;
+    assert_eq!(zero.is_error, Some(true));
+    assert_eq!(
+        zero.structured_content.expect("error body")["code"],
+        json!("usage")
+    );
+
+    let ready = data(&call(&client, "ready", json!({"limit": 10})).await);
+    assert_eq!(ready["items"].as_array().expect("ready items").len(), 10);
+    assert!(ready["next_cursor"].is_string(), "ready: {ready}");
+    let blocked = data(&call(&client, "blocked", json!({"limit": 10})).await);
+    assert!(blocked["next_cursor"].is_null(), "blocked: {blocked}");
+
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn initial_tools_list_size_is_measured() {
+    let f = Fixture::new("mcp-tools-list").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let list = client.list_tools(None).await.expect("tools/list");
+    let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        vec!["ready", "blocked", "list", "show", "context", "stats"]
+    );
+    let size = serde_json::to_string(&list.tools).unwrap().len();
+    println!("initial tools/list serialized characters: {size}");
+    client.cancel().await.expect("cancel");
+}

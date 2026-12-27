@@ -1,5 +1,9 @@
 //! rbd-mcp: the MCP server over stdio, a thin front end over `rbd-core`.
+pub mod args;
+pub mod paging;
+pub mod result;
 pub mod server;
+pub mod tools;
 
 use std::path::PathBuf;
 
