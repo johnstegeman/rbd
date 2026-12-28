@@ -2,7 +2,7 @@
 
 > This file is the authoritative PRD. It began as a Google Doc, "rbd (relate beads) PRD", exported on 2026-12-22; that Doc was the review copy and is no longer maintained. Implementation details are in implementation-spec.md in this folder, and decisions with evidence are in docs/ADRs/.
 
-Status: draft for review. First written 2026-12-18; last updated 2026-12-22. Owner: Steggy. Supersedes the scope brief in rbd.md where the two differ; decisions taken in this document are listed in the Decisions section.
+Status: v0.1 implemented; Windows CI: not yet run. First written 2026-12-18; last updated 2026-12-28. Owner: Steggy. Supersedes the scope brief in rbd.md where the two differ; decisions taken in this document are listed in the Decisions section.
 
 ## **Executive summary**
 

@@ -131,8 +131,8 @@ inside the container cargo fetches crates like `test-linux` does, while on the h
 
 **Archive layout.** A top-level directory `rbd-<version>-<target>/` holding `rbd` (`rbd.exe` on
 Windows), `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`; tar entries and zip entries
-carry that prefix. The install scripts extract into a temporary directory, run the binary from
-inside that directory, and copy it into place.
+carry that prefix. The install scripts extract into a temporary directory and copy the binary
+into place; they do not execute it (the install tests run the installed binary on Unix).
 
 **`SHA256SUMS` format.** `sha256sum` text format: lowercase hex, two spaces, bare file name
 (no directory), one line per `dist/rbd-*` archive, sorted by file name, written after each

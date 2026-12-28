@@ -6,21 +6,159 @@ rbd keeps the core of what [beads](https://github.com/steveyegge/beads) offers f
 
 ## Status
 
-The command set of step 7a is built: issues, dependencies, claims, comments, human gates, wisps, memories, `prime`, `stats`, `doctor`, `export` and `sync`. The MCP server (`rbd mcp`) is built in step 7b. There is no installable archive yet; build from source with `mise run build` (the binary lands at `target/release/rbd`). Release packaging arrives in the next step.
+v0.1 is implemented: the command set below, the MCP server (`rbd mcp`), release archives with
+`SHA256SUMS` and the install scripts. Windows CI: not yet run — see [Limits](#limits) for what has
+not been run.
 
-## Quickstart
+## Getting started
 
-Run these from your project directory. The examples set `RBD_ACTOR=ada` so every change records the same actor; `--actor ada` works too.
+### Install
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 | iex
+```
+
+`OWNER/REPO` is a single placeholder constant, at the top of `install.sh` and of `install.ps1` and
+in the two lines above; it is filled in when the owner provides the repository name. The scripts
+verify the archive's SHA-256 against `SHA256SUMS` and refuse a mismatch without installing
+anything. They copy the binary into `$HOME/.local/bin` on macOS and Linux
+(`%LOCALAPPDATA%\rbd\bin` on Windows), or into the directory named by `--dir <path>`
+(`-Dir <path>`), and print a PATH hint when that directory is not on `PATH`. `RBD_VERSION` picks
+another version and `RBD_RELEASE_BASE` another download base. Until the placeholder is filled in,
+build from source instead (see [Contributing](#contributing)).
+
+### Create a store
+
+Run these from your project directory. The examples set `RBD_ACTOR=ada` so every change records the
+same actor; `--actor ada` works too.
 
 ```sh
 export RBD_ACTOR=ada
-rbd init --local --prefix rbd      # local-only; omit --local to use the project origin remote for sync
+rbd init --prefix rbd      # syncs through the project origin's rbd-data branch
+```
+
+`rbd init` creates the store in `.rbd/` beside the repository's git common directory, so every
+worktree of the repository shares it, and exits 0 on a rerun without writing anything. Without
+`--local` the store syncs through the project's `origin` remote (or the URL given as
+`rbd init --remote <url>`); a repository with no `origin` gets a local-only store. `--local` asks
+for a local-only store outright, and `--local` together with `--remote` is exit 2.
+
+### Work through an issue
+
+```sh
 ISSUE=$(rbd create "Ship the quickstart" -d "Write the README.")
 rbd show "$ISSUE"
 rbd ready
+rbd claim "$ISSUE"
+rbd close "$ISSUE" --reason "quickstart written"
+rbd sync
 ```
 
-`rbd init` exits 0 on a rerun and writes nothing; `--local` together with `--remote` is exit 2. `rbd create` exits 6 for an empty title and 2 for an unknown type or a priority outside 0-4.
+`rbd create` prints the new id (it exits 6 for an empty title and 2 for an unknown type or a
+priority outside 0-4), `rbd ready` lists the open issues that nothing blocks and no gate holds,
+`rbd claim` takes the issue for the current actor, `rbd close` closes it with a reason, and
+`rbd sync` commits, merges and pushes the store (see [Sync model](#sync-model)). On a local-only
+store there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
+
+### Drive it from an AI host
+
+`rbd mcp` serves the same store over the Model Context Protocol on stdio; [MCP setup](#mcp-setup)
+has the configuration snippet.
+
+## Sync model
+
+The store's vault is `.rbd/data/`, an independent git clone with its own `.git`, tracking the
+`rbd-data` branch of the project remote. The project's own branches are never touched. `rbd sync`
+runs the whole exchange:
+
+1. Commit anything a command wrote in `data/` as `rbd: <actor> <timestamp>`.
+2. Fetch `rbd-data`; if the remote has no such branch, push the local one and stop.
+3. Merge the remote branch, run validation and checkpoint the store. A note changed on both sides
+   is merged per field by `rbd merge-driver`, which git calls through the `merge.rbd.driver`
+   configuration entry that `rbd init` registers in the data repository.
+4. Push. A rejected push (another clone moved the branch) gets one fetch-and-merge retry; a second
+   rejection is exit 4 (`remote moved twice; run sync again`).
+
+Each issue, gate, comment and memory is one note file, so changes to different notes never conflict
+in git. When both sides changed the same note, the driver keeps every field only one side changed
+and, where both changed the same thing, takes the side with the later `updated_at` (status and
+claim move as whole groups; equal clocks break the tie deterministically). Every conflict it had to
+settle is appended to `.rbd/conflicts.jsonl`, which `rbd doctor conflicts` lists. Validation then
+repairs what rbd can (stub nodes, cycles, a second parent, claim consistency, a case-only id
+collision); a merge that leaves something a person must resolve stops `rbd sync` with exit 6
+naming the path, and the next `rbd sync` resumes there.
+
+## Worktree and store layout
+
+rbd keeps one store per workspace, shared by the primary checkout, every linked worktree and every
+subdirectory. It asks git for the common git directory and puts the store in `.rbd/` beside it (for
+a repository laid out as a bare container with worktrees such as `main/`, that is the container's
+`.rbd/`). `rbd where` prints which store a directory resolves to: the store path, the data
+checkout, the issue prefix, the `kind` (primary, linked_worktree, bare_repository, jj_workspace,
+outside_repo) and `resolved_by` (explicit, walk_up, git_common_dir, extended_walk, jj_pointer).
+`--dir <path>`, then `RBD_DIR`, overrides resolution and is used as is. Outside a git repository
+the walk up stops at the home directory and never adopts `~/.rbd`.
+
+```
+.rbd/
+  config.yaml          schema_version, prefix, remote (a name; empty when local-only), branch
+  lock                 the advisory lock
+  conflicts.jsonl      merge conflicts reported and not fatal
+  .gitignore           contains *: the store never shows in the project's git or jj status
+  data/                the relate markdown vault and a git working tree
+    .git               its own single-branch repository: branch rbd-data of the project remote
+    ontology.yaml      the committed vault ontology: labels and relationship types
+    Issue/<id>.md, Gate/<id>.md, Comment/<id>.md, Memory/<key>.md
+    Wisp/<id>.md       local only, never committed
+    .relate/           relate's WAL and manifest: a disposable cache
+```
+
+Notes are written when the store closes, so every command opens the store, runs one short
+transaction and closes it. `.relate/` is never committed; deleting it and reopening rebuilds the
+store from the notes. A jj secondary workspace that is not a colocated worktree is resolved through
+its `.jj/repo` pointer (rbd never runs `jj`); an unresolvable pointer exits 3 and says to run
+`jj git colocation enable` or set `RBD_DIR`.
+
+Concurrent commands, from one worktree or several, wait on `.rbd/lock`: a write takes it
+exclusively, a read shared, and one wait deadline applies per command (`RBD_LOCK_WAIT_MS`
+overrides it); a command that cannot take the lock in time exits 5.
+
+## MCP setup
+
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 7,101 characters of JSON (the budget is 12,000).
+
+```json
+{
+  "mcpServers": {
+    "rbd": {
+      "command": "/absolute/path/to/rbd",
+      "env": {
+        "RBD_DIR": "/absolute/path/to/project/.rbd",
+        "RBD_ACTOR": "ada"
+      }
+    }
+  }
+}
+```
+
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+
+Manual check:
+
+1. Register the server in Claude Desktop and restart it.
+2. Confirm the 14 always-loaded tools are listed; the 19 hidden tools are not (call `discover_tools` to find them, or call one by name).
+3. Call `context` and check the briefing carries the store's counts.
+4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
+
+## Command reference
 
 ### Comments
 
@@ -85,27 +223,6 @@ rbd stats                                             # issues, ready, gates, co
 
 `prime` is deterministic (no clock, no timestamps) and read-only. `--lean` ignores `--budget`; the full mode's default budget is 6,000 characters. `prime` counts issues only, never wisps; `stats` reports issue counts that never include a wisp, plus a separate `wisps` line.
 
-### Doctor
-
-```sh
-rbd doctor                                            # offline checks; exit 0 when no check is an error
-rbd doctor --fix                                      # repair what is allowed; never deletes a note file
-rbd doctor conflicts                                  # entries of conflicts.jsonl, oldest first
-rbd doctor --clear-conflicts --yes                    # truncate conflicts.jsonl
-```
-
-`doctor` prints one line per check and a summary; its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`.
-
-### Export
-
-```sh
-rbd export                                            # one JSON object per line on stdout
-rbd export --output backup.jsonl                      # the same bytes written to a file
-rbd export --include-wisps                            # include local-only wisps
-```
-
-The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memory`, `wisp`) then id, and uses bd's field names where they exist. `--format` other than `jsonl` exits 2; an `--output` path that cannot be created exits 1 and writes nothing. The JSONL is the data itself, so `--json` only wraps errors for `export`.
-
 ### Sync and closing work
 
 ```sh
@@ -134,32 +251,70 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 | 6 | validation failed (bad id, invalid input, merge conflict needing a person; also `doctor` with an error check) |
 | 7 | remote unavailable (retryable) |
 
-### MCP server
+## Doctor
 
-`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 7,101 characters of JSON (the budget is 12,000).
-
-```json
-{
-  "mcpServers": {
-    "rbd": {
-      "command": "/absolute/path/to/rbd",
-      "env": {
-        "RBD_DIR": "/absolute/path/to/project/.rbd",
-        "RBD_ACTOR": "ada"
-      }
-    }
-  }
-}
+```sh
+rbd doctor                                            # offline checks; exit 0 when no check is an error
+rbd doctor --fix                                      # repair what is allowed; never deletes a note file
+rbd doctor conflicts                                  # entries of conflicts.jsonl, oldest first
+rbd doctor --clear-conflicts --yes                    # truncate conflicts.jsonl
 ```
 
-`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+`doctor` prints one line per check and a summary; its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`.
 
-Manual check:
+## Export
 
-1. Register the server in Claude Desktop and restart it.
-2. Confirm the 14 always-loaded tools are listed; the 19 hidden tools are not (call `discover_tools` to find them, or call one by name).
-3. Call `context` and check the briefing carries the store's counts.
-4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
+```sh
+rbd export                                            # one JSON object per line on stdout
+rbd export --output backup.jsonl                      # the same bytes written to a file
+rbd export --include-wisps                            # include local-only wisps
+```
+
+The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memory`, `wisp`) then id, and uses bd's field names where they exist. `--format` other than `jsonl` exits 2; an `--output` path that cannot be created exits 1 and writes nothing. The JSONL is the data itself, so `--json` only wraps errors for `export`.
+
+## Limits
+
+- **No license yet.** rbd has no license yet; it is not licensed for reuse until one is added; see
+  [License](#license).
+- **Windows CI: not yet run.** The Windows legs of the lint and test workflows exist and are
+  required matrix entries, but they have not run yet. Nothing here claims Windows works.
+- **Cross-built archives are built but not smoke-tested.** `aarch64-unknown-linux-gnu` is
+  cross-built on an x86_64 runner and `x86_64-apple-darwin` on the arm64 runner; both are built in
+  CI but neither is smoke-tested there. Do not assume every archive was run.
+- **Network file systems are unsupported.** Stores on NFS, SMB or cloud-sync folders are not
+  supported: `flock` semantics there are unreliable and relate's own writer lease has the same
+  limit.
+- **A write with an unknown outcome must be read before retrying.** An MCP write handler that
+  panics or is cancelled after the write began returns `outcome unknown: read the issue before
+  retrying`; read the issue before retrying.
+- **There is no `import`.** `rbd export` (JSONL, bd field names where they exist) is the one-way
+  exit path; nothing imports into rbd.
+- **The macOS archive is unsigned and not notarized.** After installing, the first run is blocked
+  by Gatekeeper; remove the quarantine attribute with `xattr -d com.apple.quarantine <path>`.
+- **git is required on `PATH`.** Store resolution and sync both drive the git CLI.
+
+## Measured costs
+
+Measured on macOS arm64 with a release build on this machine, unless marked as a budget. Budgets
+are ceilings the tests check, not measurements.
+
+| What | Value | Kind |
+|---|---|---|
+| Cold open, 2,000 issues | 82 ms | measured |
+| `ready` query, 2,000 issues | 8.5 ms | measured |
+| Peak RSS, 2,000 issues | 41.3 MiB | measured |
+| Cold open, 10,000 issues | 317 ms | measured |
+| `ready` query, 10,000 issues | 39.8 ms | measured |
+| Peak RSS, 10,000 issues | 123.7 MiB | measured |
+| Merge driver, per merged note | about 231 ms | measured |
+| `rbd sync`, 2,000 issues after one remote change | about 1.2 s | measured |
+| Release binary, macOS arm64 | 41,497,072 bytes (about 39.6 MiB) | measured |
+| Host archive `rbd-0.1.0-aarch64-apple-darwin.tar.gz` | 14,137,207 bytes (about 14.1 MB) | measured |
+| `rbd list`, 2,000 issues | under 500 ms | budget |
+| `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
+| `rbd sync`, 2,000 issues | under 10 s | budget |
+| `rbd prime`, 2,000 issues | within 6,000 characters and under 500 ms | budget |
+| `rbd doctor`, 2,000 issues | under 2 s | budget |
 
 ## Documentation
 
@@ -171,6 +326,11 @@ Manual check:
 
 Read `AGENTS.md` first. It describes the conventions, including when a change needs an architecture decision record.
 
+Build from source with `mise run build` (the release binary lands at `target/release/rbd`; the
+Rust toolchain is pinned in `mise.toml`). Run the tests with `mise run test` and the lint with
+`mise run lint`. `mise run dist` packages the host archive into `dist/`, and `mise run smoke` runs
+the end-to-end check against the release binary.
+
 ## License
 
-Not yet chosen.
+rbd has no license yet; it is not licensed for reuse until one is added.
