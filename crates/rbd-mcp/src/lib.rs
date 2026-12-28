@@ -13,13 +13,16 @@ use rbd_core::{
 
 pub use server::RbdServer;
 
-/// What the server knows at startup and nothing else: the resolved workspace,
-/// the actor, and the tool name whose handler should panic (the test seam read
-/// once from `tools::PANIC_ENV`; `None` normally).
+/// What the server knows at startup and nothing else: the resolved workspace
+/// and the actor.
 #[derive(Debug, Clone)]
 pub struct ServerState {
     pub workspace: WhereOutput,
     pub actor: String,
+    /// Test-only seam: the tool name whose handler panics inside the blocking
+    /// closure, so the panic mapping can be tested without an environment
+    /// variable in a release build. It does not exist in production.
+    #[cfg(test)]
     pub panic_tool: Option<String>,
 }
 
@@ -44,13 +47,11 @@ pub fn start(options: &StartOptions) -> Result<ServerState> {
     let actor = resolve_actor(options.actor.as_deref(), env_actor.as_deref(), || {
         git_user_name(&cwd)
     });
-    let panic_tool = std::env::var(tools::PANIC_ENV)
-        .ok()
-        .filter(|name| !name.is_empty());
     Ok(ServerState {
         workspace,
         actor,
-        panic_tool,
+        #[cfg(test)]
+        panic_tool: None,
     })
 }
 

@@ -648,33 +648,6 @@ async fn unknown_tool_and_bad_arguments_are_tool_errors() {
 }
 
 #[tokio::test]
-async fn read_tool_panic_maps_to_unexpected_with_the_panic_first_line() {
-    let f = Fixture::new("mcp-panic-read").expect("fixture");
-    let cwd = store(&f);
-    // The panic seam prints the panic through the default hook; keep that
-    // child stderr off the test output so only the protocol result is checked.
-    let cmd = mcp_command(
-        &f,
-        &cwd,
-        &[],
-        &[("RBD_ACTOR", ACTOR_A), ("RBD_MCP_PANIC_TOOL", "ready")],
-    );
-    let transport = TokioChildProcess::builder(cmd)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn rbd mcp")
-        .0;
-    let client = ().serve(transport).await.expect("MCP handshake");
-    let result = call(&client, "ready", json!({})).await;
-    assert_eq!(result.is_error, Some(true));
-    let body = result.structured_content.clone().expect("error body");
-    assert_eq!(body["code"], json!("unexpected"));
-    assert_eq!(body["message"], json!("panic seam triggered for ready"));
-    assert_eq!(body["retryable"], json!(false));
-    client.cancel().await.expect("cancel");
-}
-
-#[tokio::test]
 async fn create_claim_comment_close_round_trip() {
     let f = Fixture::new("mcp-write-tools").expect("fixture");
     let cwd = store(&f);
@@ -792,34 +765,35 @@ async fn busy_conflict_and_unknown_actor_map_as_tool_errors() {
 }
 
 #[tokio::test]
-async fn panicking_write_handler_returns_outcome_unknown() {
-    let f = Fixture::new("mcp-panic").expect("fixture");
+async fn the_environment_cannot_make_a_tool_panic() {
+    let f = Fixture::new("mcp-no-panic-env").expect("fixture");
     let cwd = store(&f);
-    // The panic seam prints the panic through the default hook; keep that
-    // child stderr off the test output so only the protocol result is checked.
-    let cmd = mcp_command(
+    // The seam is a test-only `cfg(test)` field now, so the release binary
+    // reads no environment variable that panics a handler: a stale or hostile
+    // `RBD_MCP_PANIC_TOOL` changes nothing.
+    let client = connect_env(
         &f,
         &cwd,
         &[],
         &[("RBD_ACTOR", ACTOR_A), ("RBD_MCP_PANIC_TOOL", "create")],
-    );
-    let transport = TokioChildProcess::builder(cmd)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn rbd mcp")
-        .0;
-    let client = ().serve(transport).await.expect("MCP handshake");
-    let panicked = call(&client, "create", json!({"title": "Never written"})).await;
-    assert_eq!(panicked.is_error, Some(true));
-    let body = panicked.structured_content.unwrap();
-    assert_eq!(body["code"], json!("unexpected"));
-    assert_eq!(body["retryable"], json!(false));
+    )
+    .await;
+    let created = call(&client, "create", json!({"title": "Not panicking"})).await;
     assert_eq!(
-        body["message"],
-        json!("outcome unknown: read the issue before retrying")
+        created.is_error,
+        Some(false),
+        "tool error: {:?}",
+        created.structured_content
     );
+    let body = data(&created);
+    let id = body["id"].as_str().expect("id").to_string();
+    assert_eq!(body["title"], json!("Not panicking"));
     client.cancel().await.expect("cancel");
-    assert_eq!(common::list_all(&f, &cwd), json!([]), "nothing was written");
+    let listed = common::list_all(&f, &cwd);
+    let rows = listed.as_array().expect("list data is an array");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], json!(id));
+    assert_eq!(rows[0]["title"], json!("Not panicking"));
 }
 
 #[tokio::test]

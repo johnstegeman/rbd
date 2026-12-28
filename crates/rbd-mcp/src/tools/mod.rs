@@ -416,17 +416,3 @@ pub fn require_confirm(confirm: Option<bool>, what: &str) -> Result<()> {
         )))
     }
 }
-
-/// When this environment variable names a tool, [`check_panic_seam`] panics
-/// inside the blocking closure, so the panic mapping can be tested in a real
-/// process. It is read once at startup into `ServerState`.
-pub const PANIC_ENV: &str = "RBD_MCP_PANIC_TOOL";
-
-/// Test seam: panic when the startup-read `panic_tool` (from [`PANIC_ENV`])
-/// equals `name`. Called inside the `spawn_blocking` closure, exactly where a
-/// real handler panic would happen.
-pub fn check_panic_seam(panic_tool: Option<&str>, name: &str) {
-    if panic_tool == Some(name) {
-        panic!("panic seam triggered for {name}");
-    }
-}

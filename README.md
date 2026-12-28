@@ -152,7 +152,7 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 }
 ```
 
-`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. A host that sets `RBD_MCP_PANIC_TOOL=<tool name>` makes that tool's handler panic (the test seam for the outcome-unknown message). Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
 
 Manual check:
 

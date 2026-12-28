@@ -156,9 +156,13 @@ async fn dispatch(
         return result::error(&Error::NotFound(format!("tool {name} not found")));
     };
     let args = serde_json::Value::Object(arguments.unwrap_or_default());
-    let seam = name.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        tools::check_panic_seam(state.panic_tool.as_deref(), &seam);
+        // Test-only seam: panic inside the blocking closure, exactly where a
+        // real handler panic would happen. No release build has this path.
+        #[cfg(test)]
+        if state.panic_tool.as_deref() == Some(name.as_str()) {
+            panic!("test seam: {name}");
+        }
         (spec.run)(&state, args)
     })
     .await;
@@ -207,4 +211,78 @@ pub async fn serve(state: ServerState) -> Result<()> {
         .await
         .map_err(|err| Error::Unexpected(format!("MCP server stopped: {err}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rbd_core::{Kind, ResolvedBy, WhereOutput};
+    use rmcp::model::CallToolRequestParams;
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    /// The handlers never run under the test seam, so placeholder paths are
+    /// enough: `dispatch` panics inside the blocking closure before the
+    /// handler is called.
+    fn placeholder_state(panic_tool: Option<&str>) -> ServerState {
+        ServerState {
+            workspace: WhereOutput {
+                store: PathBuf::from("/nonexistent/.rbd"),
+                data: PathBuf::from("/nonexistent/.rbd/data"),
+                prefix: "rbd".to_string(),
+                kind: Kind::Primary,
+                resolved_by: ResolvedBy::Explicit,
+                redirected_from: None,
+                cwd: PathBuf::from("/nonexistent"),
+            },
+            actor: "ada".to_string(),
+            panic_tool: panic_tool.map(str::to_string),
+        }
+    }
+
+    /// Call one tool over an in-memory transport through a real rmcp client,
+    /// so the panic mapping is exercised exactly as it is on stdio.
+    async fn call(state: ServerState, name: &str, args: Value) -> CallToolResult {
+        let (server_side, client_side) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let service = RbdServer::new(state)
+                .serve(server_side)
+                .await
+                .expect("serve the in-memory transport");
+            let _ = service.waiting().await;
+        });
+        let client = ().serve(client_side).await.expect("MCP handshake");
+        let mut params = CallToolRequestParams::new(name.to_string());
+        if let Value::Object(map) = args {
+            params = params.with_arguments(map);
+        }
+        let result = client.call_tool(params).await.expect("tools/call");
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("server task");
+        result
+    }
+
+    #[tokio::test]
+    async fn panicking_write_handler_returns_outcome_unknown() {
+        let state = placeholder_state(Some("create"));
+        let result = call(state, "create", json!({"title": "Never written"})).await;
+        assert_eq!(result.is_error, Some(true));
+        let body = result.structured_content.expect("error body");
+        assert_eq!(body["code"], json!("unexpected"));
+        assert_eq!(body["retryable"], json!(false));
+        assert_eq!(body["message"], json!(result::OUTCOME_UNKNOWN));
+    }
+
+    #[tokio::test]
+    async fn read_tool_panic_maps_to_unexpected_with_the_panic_first_line() {
+        let state = placeholder_state(Some("ready"));
+        let result = call(state, "ready", json!({})).await;
+        assert_eq!(result.is_error, Some(true));
+        let body = result.structured_content.expect("error body");
+        assert_eq!(body["code"], json!("unexpected"));
+        assert_eq!(body["message"], json!("test seam: ready"));
+        assert_eq!(body["retryable"], json!(false));
+    }
 }

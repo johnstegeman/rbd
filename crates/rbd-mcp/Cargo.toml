@@ -11,3 +11,9 @@ rmcp = { workspace = true, features = ["server", "macros", "transport-io", "sche
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "io-std"] }
+
+[dev-dependencies]
+# The in-process tests drive the server over an in-memory transport through a
+# real rmcp client; the library itself never links the client role.
+rmcp = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
