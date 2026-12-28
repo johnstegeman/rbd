@@ -5,8 +5,9 @@
 //! top-level `rbd-<version>-<target>/` directory, then rewrites `SHA256SUMS` from the
 //! archives present in the output directory.
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
@@ -15,8 +16,12 @@ use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-/// The repository documents shipped beside the binary, in this order.
-const DOCUMENTS: [&str; 3] = ["README.md", "CHANGELOG.md", "THIRDPARTY-NOTICES.md"];
+/// The permission bits the archived binary carries: it is what gets unpacked and executed,
+/// so it is archived as `0755` whatever mode the build left on disk.
+const BINARY_MODE: u32 = 0o755;
+
+/// The permission bits the three documents carry.
+const DOCUMENT_MODE: u32 = 0o644;
 
 /// `rbd.exe` for a windows target, plain `rbd` everywhere else.
 pub fn binary_name(target: &str) -> &'static str {
@@ -42,13 +47,17 @@ pub fn package(
     out_dir: &Path,
 ) -> Result<PathBuf, String> {
     let prefix = format!("rbd-{version}-{target}");
-    let files: [(&str, PathBuf); 4] = [
-        (binary_name(target), binary.to_path_buf()),
-        (DOCUMENTS[0], root.join(DOCUMENTS[0])),
-        (DOCUMENTS[1], root.join(DOCUMENTS[1])),
-        (DOCUMENTS[2], root.join(DOCUMENTS[2])),
+    let files: [(&str, PathBuf, u32); 4] = [
+        (binary_name(target), binary.to_path_buf(), BINARY_MODE),
+        ("README.md", root.join("README.md"), DOCUMENT_MODE),
+        ("CHANGELOG.md", root.join("CHANGELOG.md"), DOCUMENT_MODE),
+        (
+            "THIRDPARTY-NOTICES.md",
+            root.join("THIRDPARTY-NOTICES.md"),
+            DOCUMENT_MODE,
+        ),
     ];
-    for (_, path) in &files {
+    for (_, path, _) in &files {
         if !path.is_file() {
             return Err(format!("missing required file: {}", path.display()));
         }
@@ -106,16 +115,29 @@ fn archive_name(version: &str, target: &str) -> String {
     }
 }
 
-/// The four files under the `rbd-<version>-<target>/` prefix, each entry written straight
-/// from its source path so the tar keeps the file mode (the binary stays executable).
-fn write_tar_gz(archive: &Path, prefix: &str, files: &[(&str, PathBuf)]) -> Result<(), String> {
+/// The four files as tar entries under `rbd-<version>-<target>/`, each streaming from its
+/// source path with the mode the files table carries (no uid, gid or mtime), so the archive
+/// is byte-reproducible for a given set of inputs.
+fn write_tar_gz(
+    archive: &Path,
+    prefix: &str,
+    files: &[(&str, PathBuf, u32)],
+) -> Result<(), String> {
     let file = fs::File::create(archive)
         .map_err(|err| format!("cannot create {}: {err}", archive.display()))?;
     let mut builder = tar::Builder::new(GzEncoder::new(file, Compression::default()));
-    for (name, path) in files {
+    for (name, path, mode) in files {
+        let metadata =
+            fs::metadata(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(metadata.len());
+        header.set_mode(*mode);
+        let mut input =
+            fs::File::open(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         let entry = format!("{prefix}/{name}");
         builder
-            .append_path_with_name(path, &entry)
+            .append_data(&mut header, &entry, &mut input)
             .map_err(|err| format!("cannot add {} as {entry}: {err}", path.display()))?;
     }
     let encoder = builder
@@ -127,25 +149,20 @@ fn write_tar_gz(archive: &Path, prefix: &str, files: &[(&str, PathBuf)]) -> Resu
     Ok(())
 }
 
-fn write_zip(archive: &Path, prefix: &str, files: &[(&str, PathBuf)]) -> Result<(), String> {
+fn write_zip(archive: &Path, prefix: &str, files: &[(&str, PathBuf, u32)]) -> Result<(), String> {
     let file = fs::File::create(archive)
         .map_err(|err| format!("cannot create {}: {err}", archive.display()))?;
     let mut zip = ZipWriter::new(file);
-    for (name, path) in files {
-        let mode = if *name == "rbd.exe" { 0o755 } else { 0o644 };
+    for (name, path, mode) in files {
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(mode);
+            .unix_permissions(*mode);
         let entry = format!("{prefix}/{name}");
         zip.start_file(&entry, options)
             .map_err(|err| format!("cannot add {} as {entry}: {err}", path.display()))?;
         let mut input =
             fs::File::open(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        let mut buffer = Vec::new();
-        input
-            .read_to_end(&mut buffer)
-            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        zip.write_all(&buffer)
+        io::copy(&mut input, &mut zip)
             .map_err(|err| format!("cannot write {entry} into {}: {err}", archive.display()))?;
     }
     zip.finish()
@@ -172,7 +189,8 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+        // Writing into a String cannot fail.
+        write!(&mut hex, "{byte:02x}").expect("write hex into a String");
     }
     Ok(hex)
 }

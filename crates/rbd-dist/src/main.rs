@@ -120,7 +120,8 @@ fn dist(target: Option<String>) -> Result<(), String> {
         args.push("--target");
         args.push(&target);
     }
-    rbd_dist::run_cargo(&args, &root)?;
+    eprintln!("building rbd {version} for {target}");
+    rbd_dist::run_cargo_streaming(&args, &root)?;
 
     let mut release_dir = target_dir(&root);
     if cross {

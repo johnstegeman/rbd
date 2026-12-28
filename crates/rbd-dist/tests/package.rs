@@ -91,49 +91,67 @@ impl Drop for Fixture {
     }
 }
 
-/// Every entry of a tar.gz archive as `(path, body)` pairs.
-fn tar_entries(archive: &Path) -> Vec<(String, Vec<u8>)> {
+/// One archive member: its path, its unix permission bits (`None` when the format carries
+/// none) and its body.
+struct Entry {
+    name: String,
+    mode: Option<u32>,
+    body: Vec<u8>,
+}
+
+/// Every entry of a tar.gz archive, in archive order.
+fn tar_entries(archive: &Path) -> Vec<Entry> {
     let file = fs::File::open(archive).unwrap_or_else(|err| panic!("open {archive:?}: {err}"));
     let mut tar = tar::Archive::new(GzDecoder::new(file));
     let mut entries = Vec::new();
     for entry in tar.entries().expect("read tar entries") {
         let mut entry = entry.expect("tar entry");
         let name = entry.path().expect("entry path").display().to_string();
+        let mode = Some(entry.header().mode().expect("tar entry mode") & 0o777);
         let mut body = Vec::new();
         entry.read_to_end(&mut body).expect("read tar entry body");
-        entries.push((name, body));
+        entries.push(Entry { name, mode, body });
     }
     entries
 }
 
-/// Every entry of a zip archive as `(name, body)` pairs.
-fn zip_entries(archive: &Path) -> Vec<(String, Vec<u8>)> {
+/// Every entry of a zip archive, in archive order.
+fn zip_entries(archive: &Path) -> Vec<Entry> {
     let file = fs::File::open(archive).unwrap_or_else(|err| panic!("open {archive:?}: {err}"));
     let mut zip = ZipArchive::new(file).expect("open the zip archive");
     let mut entries = Vec::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).expect("zip entry");
         let name = entry.name().to_string();
+        let mode = entry.unix_mode().map(|mode| mode & 0o777);
         let mut body = Vec::new();
         entry.read_to_end(&mut body).expect("read zip entry body");
-        entries.push((name, body));
+        entries.push(Entry { name, mode, body });
     }
     entries
 }
 
 /// The sorted entry names of `entries`.
-fn names(entries: &[(String, Vec<u8>)]) -> Vec<&str> {
-    let mut names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+fn names(entries: &[Entry]) -> Vec<&str> {
+    let mut names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
     names.sort();
     names
 }
 
+/// The entry named `name`, or `None` when the archive has none.
+fn find<'a>(entries: &'a [Entry], name: &str) -> Option<&'a Entry> {
+    entries.iter().find(|entry| entry.name == name)
+}
+
 /// The body stored under `name`, or `None` when the archive has no such entry.
-fn body_of<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
-    entries
-        .iter()
-        .find(|(entry, _)| entry == name)
-        .map(|(_, body)| body.as_slice())
+fn body_of<'a>(entries: &'a [Entry], name: &str) -> Option<&'a [u8]> {
+    find(entries, name).map(|entry| entry.body.as_slice())
+}
+
+/// The unix permission bits stored under `name`, or `None` when the archive has no such
+/// entry or carries no mode for it.
+fn mode_of(entries: &[Entry], name: &str) -> Option<u32> {
+    find(entries, name).and_then(|entry| entry.mode)
 }
 
 /// The lowercase hex SHA-256 of a file, hashed from disk the way `sha256sum` would.
@@ -172,6 +190,11 @@ fn packages_tar_gz_with_the_four_files_and_a_verifying_sums_line() {
         body_of(&entries, "rbd-0.1.0-aarch64-apple-darwin/rbd"),
         Some(BINARY_BYTES),
         "the rbd entry carries the built binary"
+    );
+    assert_eq!(
+        mode_of(&entries, "rbd-0.1.0-aarch64-apple-darwin/rbd"),
+        Some(0o755),
+        "the archived rbd binary is executable, whatever mode the build left on disk"
     );
     for document in ["README.md", "CHANGELOG.md", "THIRDPARTY-NOTICES.md"] {
         let from_root = fs::read(fixture.root.join(document)).expect("read the fixture document");
@@ -270,6 +293,11 @@ fn windows_target_is_a_zip_with_rbd_exe() {
         Some(BINARY_BYTES),
         "the rbd.exe entry carries the built binary"
     );
+    assert_eq!(
+        mode_of(&entries, "rbd-0.1.0-x86_64-pc-windows-msvc/rbd.exe"),
+        Some(0o755),
+        "the archived rbd.exe is executable, whatever mode the build left on disk"
+    );
 
     let sums = fs::read_to_string(fixture.out_dir.join("SHA256SUMS")).expect("SHA256SUMS");
     assert_eq!(
@@ -365,6 +393,25 @@ fn sums_command_rewrites_the_file_from_the_archives_present() {
 #[test]
 fn host_target_is_one_of_the_release_targets() {
     let host = rbd_dist::host_target().expect("the host target from rustc -vV");
+    assert!(
+        rbd_dist::RELEASE_TARGETS.contains(&host.as_str()),
+        "the host target {host} is not one of the release targets"
+    );
+}
+
+/// `$RUSTC` may be a wrapper such as `sccache`, whose `-vV` has no `host:` line; the host
+/// triple comes from plain `rustc` then instead of `dist` failing.
+#[test]
+fn host_target_survives_a_wrapper_in_rustc() {
+    let saved = std::env::var_os("RUSTC");
+    // A binary whose `-vV` is not rustc's: it exits non-zero and prints no `host:` line.
+    std::env::set_var("RUSTC", env!("CARGO_BIN_EXE_rbd-dist"));
+    let host = rbd_dist::host_target();
+    match saved {
+        Some(value) => std::env::set_var("RUSTC", value),
+        None => std::env::remove_var("RUSTC"),
+    }
+    let host = host.expect("the host target falls back to plain rustc");
     assert!(
         rbd_dist::RELEASE_TARGETS.contains(&host.as_str()),
         "the host target {host} is not one of the release targets"

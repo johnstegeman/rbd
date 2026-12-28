@@ -50,6 +50,27 @@ pub fn run_cargo(args: &[&str], cwd: &Path) -> Result<String, String> {
     })
 }
 
+/// Run `cargo <args>` in `cwd` with its output passed through to this process instead of
+/// captured, so a long build's progress and any warnings reach the terminal. A failed
+/// invocation returns its exit status (cargo has already printed why).
+pub fn run_cargo_streaming(args: &[&str], cwd: &Path) -> Result<(), String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let program = cargo.to_string_lossy().into_owned();
+    let status = Command::new(&cargo)
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .map_err(|err| format!("failed to run {program} {}: {err}", args.join(" ")))?;
+    if !status.success() {
+        return Err(format!(
+            "{program} {} failed ({status}) in {}",
+            args.join(" "),
+            cwd.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The root of the workspace that contains `cwd`, as `cargo metadata` reports it.
 pub fn workspace_root(cwd: &Path) -> Result<PathBuf, String> {
     let json = run_cargo(
@@ -103,11 +124,33 @@ pub fn release_version(root: &Path) -> Result<String, String> {
 
 /// The target triple the running `rustc` builds for: the `host:` line of `rustc -vV`.
 ///
-/// Uses `$RUSTC` when it is set (cargo sets it for the processes it runs), else `rustc`.
+/// `$RUSTC` is tried first when it is set (cargo sets it for the processes it runs), then
+/// plain `rustc`: `$RUSTC` may be a wrapper such as `sccache` whose `-vV` has no `host:`
+/// line, and the host triple does not depend on the wrapper.
 pub fn host_target() -> Result<String, String> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let program = rustc.to_string_lossy().into_owned();
-    let output = Command::new(&rustc)
+    let mut candidates: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(rustc) = std::env::var_os("RUSTC") {
+        if !rustc.is_empty() {
+            candidates.push(rustc);
+        }
+    }
+    candidates.push("rustc".into());
+
+    let mut last_error = None;
+    for rustc in &candidates {
+        match host_from(rustc) {
+            Ok(Some(host)) => return Ok(host),
+            Ok(None) => {}
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "rustc -vV has no host line".to_string()))
+}
+
+/// The `host:` line of `<rustc> -vV`, or `None` when its output has none.
+fn host_from(rustc: &std::ffi::OsStr) -> Result<Option<String>, String> {
+    let program = rustc.to_string_lossy();
+    let output = Command::new(rustc)
         .arg("-vV")
         .output()
         .map_err(|err| format!("failed to run {program} -vV: {err}"))?;
@@ -120,9 +163,9 @@ pub fn host_target() -> Result<String, String> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|err| format!("{program} -vV produced non-UTF-8 output: {err}"))?;
-    text.lines()
+    Ok(text
+        .lines()
         .find_map(|line| line.strip_prefix("host:"))
         .map(|host| host.trim().to_string())
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| format!("{program} -vV has no host line"))
+        .filter(|host| !host.is_empty()))
 }
