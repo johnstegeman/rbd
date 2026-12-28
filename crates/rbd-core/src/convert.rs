@@ -2249,11 +2249,23 @@ pub fn bd_program() -> &'static str {
 
 /// Run `bd export --all --include-memories` in `dir` and return its stdout.
 ///
-/// This is the only bd command rbd ever runs (bd is read-only). A missing bd
-/// program is exit 2 with the documented hint; a non-zero exit is exit 1 with
-/// the stderr text in `error.details`.
+/// This is the only bd command rbd ever runs (bd is read-only). A missing
+/// `dir` is exit 3; a missing bd program is exit 2 with the documented hint;
+/// a non-zero exit is exit 1 with the stderr text in `error.details`.
 pub fn run_bd_export(dir: &Path) -> Result<String> {
-    let output = match Command::new(bd_program())
+    run_bd_export_with(dir, bd_program())
+}
+
+/// The body of [`run_bd_export`] with the program name as a parameter, so a
+/// test can point it at a fake script.
+fn run_bd_export_with(dir: &Path, program: &str) -> Result<String> {
+    if !dir.is_dir() {
+        return Err(Error::NotFound(format!(
+            "bd directory {} not found",
+            dir.display()
+        )));
+    }
+    let output = match Command::new(program)
         .args(["export", "--all", "--include-memories"])
         .current_dir(dir)
         .output()
@@ -2265,20 +2277,15 @@ pub fn run_bd_export(dir: &Path) -> Result<String> {
             ));
         }
         Err(err) => {
-            return Err(Error::Unexpected(format!(
-                "cannot run {}: {err}",
-                bd_program()
-            )));
+            return Err(Error::Unexpected(format!("cannot run {program}: {err}")));
         }
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(Error::Unexpected(format!(
-            "{} export failed: {}",
-            bd_program(),
-            output.status
-        ))
-        .with_details(serde_json::json!({ "stderr": stderr })));
+        return Err(
+            Error::Unexpected(format!("{program} export failed: {}", output.status))
+                .with_details(serde_json::json!({ "stderr": stderr })),
+        );
     }
     decode(&output.stdout)
 }
@@ -2315,14 +2322,18 @@ pub fn read_input(input: &ConvertInput) -> Result<(String, &'static str)> {
             })?;
             Ok((decode(&bytes)?, "file"))
         }
-        ConvertInput::Stdin => {
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut bytes)
-                .map_err(|err| Error::Unexpected(format!("cannot read stdin: {err}")))?;
-            Ok((decode(&bytes)?, "file"))
-        }
+        ConvertInput::Stdin => Ok((read_export_stream(std::io::stdin())?, "file")),
     }
+}
+
+/// Read an export's bytes from a stream (stdin) and decode them as UTF-8,
+/// stripping one leading BOM.
+fn read_export_stream<R: Read>(mut reader: R) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| Error::Unexpected(format!("cannot read stdin: {err}")))?;
+    decode(&bytes)
 }
 
 /// Read the store state the plan needs: existing note names, the wisp
@@ -5562,5 +5573,163 @@ mod tests {
         .expect("query the rolled-back store");
         assert_eq!(counts, vec![0, 0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- input sources and the bd subprocess ------------------------------
+
+    #[test]
+    fn bd_program_is_the_platform_name() {
+        #[cfg(windows)]
+        assert_eq!(bd_program(), "bd.exe");
+        #[cfg(not(windows))]
+        assert_eq!(bd_program(), "bd");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bd_export_with_a_fake_script() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("rbd-convert-fake-bd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create the temp dir");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/convert-from-bd/bd-export.jsonl");
+        let fixture_text = std::fs::read_to_string(&fixture).expect("read the fixture");
+
+        let ok = root.join("bd-ok.sh");
+        std::fs::write(
+            &ok,
+            format!("#!/bin/sh\ncat '{}'\nexit 0\n", fixture.display()),
+        )
+        .expect("write the ok script");
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755))
+            .expect("make the ok script executable");
+        let text =
+            run_bd_export_with(&root, ok.to_str().expect("script path")).expect("run the fake bd");
+        assert_eq!(text, fixture_text);
+        assert!(!parse_export(&text).expect("parse the fixture").is_empty());
+
+        let fail = root.join("bd-fail.sh");
+        std::fs::write(&fail, "#!/bin/sh\necho boom >&2\nexit 3\n").expect("write the fail script");
+        std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fail script executable");
+        let err = run_bd_export_with(&root, fail.to_str().expect("script path"))
+            .expect_err("the failing script is an error");
+        assert_eq!(err.exit_code(), 1, "{err:?}");
+        let stderr = err
+            .details()
+            .and_then(|details| details.get("stderr"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(stderr.contains("boom"), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_program_is_a_usage_error() {
+        let dir = std::env::temp_dir();
+        let program = if cfg!(windows) {
+            "rbd-no-such-bd-program"
+        } else {
+            "/nonexistent/bd"
+        };
+        let err = run_bd_export_with(&dir, program).expect_err("a missing program");
+        assert_eq!(err.exit_code(), 2, "{err:?}");
+        assert_eq!(
+            err.message(),
+            "bd not found on PATH; pass --from <export.jsonl>"
+        );
+    }
+
+    #[test]
+    fn a_missing_bd_dir_is_exit_3() {
+        let dir =
+            std::env::temp_dir().join(format!("rbd-convert-missing-bd-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = read_input(&ConvertInput::Bd { dir: dir.clone() }).expect_err("missing bd dir");
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        assert!(
+            err.message().contains(&dir.display().to_string()),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn the_export_is_read_as_utf8_with_a_bom_and_crlf() {
+        let records = parse_export("\u{feff}{\"id\":\"bd-a\"}\r\n").expect("parse the BOM export");
+        assert_eq!(records.len(), 1);
+        assert!(matches!(&records[0], Record::Issue(issue) if issue.id == "bd-a"));
+    }
+
+    #[test]
+    fn stdin_bytes_are_read_with_a_bom_and_crlf() {
+        let bytes: &[u8] = b"\xef\xbb\xbf{\"id\":\"bd-a\"}\r\n";
+        let text = read_export_stream(bytes).expect("decode stdin");
+        assert_eq!(text, "{\"id\":\"bd-a\"}\r\n");
+        let records = parse_export(&text).expect("parse the decoded stdin");
+        assert_eq!(records.len(), 1);
+        assert!(matches!(&records[0], Record::Issue(issue) if issue.id == "bd-a"));
+    }
+
+    #[test]
+    fn a_missing_file_is_exit_3_and_an_unreadable_one_is_exit_1() {
+        let missing =
+            std::env::temp_dir().join(format!("rbd-convert-missing-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let err = read_input(&ConvertInput::File(missing.clone())).expect_err("missing file");
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+
+        let dir = std::env::temp_dir();
+        let err = read_input(&ConvertInput::File(dir.clone())).expect_err("a directory is no file");
+        assert_eq!(err.exit_code(), 1, "{err:?}");
+        let details = err.details().expect("details");
+        assert_eq!(details["path"], json!(dir.display().to_string()));
+        assert!(
+            details["os_error"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_export_is_a_usage_error() {
+        let root = std::env::temp_dir().join(format!("rbd-convert-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create the temp dir");
+        let empty = root.join("empty.jsonl");
+        std::fs::write(&empty, "").expect("write the empty export");
+        let request = ConvertRequest {
+            data: root.join("data"),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(empty),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let err = convert_from_bd(&request).expect_err("an empty export");
+        assert_eq!(err.exit_code(), 2, "{err:?}");
+        assert!(err.message().contains("empty"), "{}", err.message());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_json_is_exit_6_with_the_line() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/convert-from-bd/invalid-json.jsonl");
+        let request = ConvertRequest {
+            data: std::env::temp_dir().join(format!("rbd-convert-invalid-{}", std::process::id())),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(fixture),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let err = convert_from_bd(&request).expect_err("invalid json");
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+        assert!(err.message().contains("line 2"), "{}", err.message());
     }
 }
