@@ -26,6 +26,19 @@ fn debug_binary() -> PathBuf {
     target_dir().join("debug").join(name)
 }
 
+/// The shell that runs `scripts/smoke.sh`: on Windows, Git's bash (Git Bash is the
+/// Windows leg; `sh` is not always on the runner's PATH); `sh` elsewhere.
+fn shell() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let git_bash = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+        if git_bash.is_file() {
+            return git_bash.to_path_buf();
+        }
+    }
+    PathBuf::from("sh")
+}
+
 #[test]
 fn smoke_script_passes_against_the_debug_binary() {
     let binary = debug_binary();
@@ -37,7 +50,7 @@ fn smoke_script_passes_against_the_debug_binary() {
     let script = workspace_root().join("scripts").join("smoke.sh");
     // Git Bash (the Windows leg) reads forward-slash drive paths reliably.
     let rbd_bin = binary.to_string_lossy().replace('\\', "/");
-    let output = Command::new("sh")
+    let output = Command::new(shell())
         .arg(&script)
         .current_dir(workspace_root())
         .env("RBD_BIN", &rbd_bin)

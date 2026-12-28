@@ -308,7 +308,7 @@ fn prime_on_an_empty_store_prints_the_workspace_counts_and_rules_only() {
         serde_json::json!({"shown": [], "omitted": 0})
     );
     assert_eq!(data["omitted"], serde_json::json!({"ready": 0}));
-    assert_eq!(data["text"], expected);
+    assert_eq!(slashes(data["text"].as_str().expect("text")), expected);
 }
 
 #[test]
