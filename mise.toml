@@ -85,6 +85,32 @@ run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture pe
 description = "Regenerate THIRDPARTY-NOTICES.md from the dependency tree (offline and locked)."
 run = "cargo run --offline --locked --quiet -p rbd-dist -- notices --write"
 
+[tasks.dist]
+description = "Package the release archive for the host target (or the target passed after --, or RBD_TARGET) and refresh dist/SHA256SUMS."
+run = "cargo run --offline --locked --quiet -p rbd-dist -- dist"
+
+[tasks.sums]
+description = "Rewrite the sorted dist/SHA256SUMS from the archives in dist/."
+run = "cargo run --offline --locked --quiet -p rbd-dist -- sums dist"
+
+[tasks.dist-linux]
+description = "Package a Linux release archive in Docker with the Rust version mise pins (aarch64-unknown-linux-gnu by default; pass another Linux target after --; needs Docker and the network for crates)."
+usage = 'arg "[target]" default="aarch64-unknown-linux-gnu"'
+run = """
+set -eu
+version=$(grep '^rust = ' mise.toml | cut -d'"' -f2)
+target="${usage_target:-aarch64-unknown-linux-gnu}"
+case "$target" in
+  aarch64-unknown-linux-gnu) platform=linux/arm64 ;;
+  x86_64-unknown-linux-gnu) platform=linux/amd64 ;;
+  *) echo "not a Linux target: $target" >&2; exit 2 ;;
+esac
+docker run --rm --platform "$platform" \
+  -e CARGO_TARGET_DIR=/tmp/target \
+  -v "$PWD":/work -w /work \
+  "rust:$version" cargo run --locked --quiet -p rbd-dist -- dist --target "$target"
+"""
+
 [tasks.lint]
 description = "Format and lint the workspace. This is what CI runs on all three platforms."
 run = "cargo fmt --check --all && cargo clippy --workspace --all-targets --release -- -D warnings"

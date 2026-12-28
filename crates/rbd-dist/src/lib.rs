@@ -8,6 +8,9 @@ use std::process::Command;
 use serde_json::Value;
 
 pub mod notices;
+mod package;
+
+pub use package::{binary_name, package, write_sums};
 
 /// The five release targets, in the order the release workflow builds them.
 pub const RELEASE_TARGETS: [&str; 5] = [
@@ -67,4 +70,59 @@ pub fn workspace_root(cwd: &Path) -> Result<PathBuf, String> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| "cargo metadata has no workspace_root".to_string())
+}
+
+/// The version of the `rbd-cli` package from `cargo metadata`: the version every release
+/// archive is named with.
+pub fn release_version(root: &Path) -> Result<String, String> {
+    let json = run_cargo(
+        &[
+            "metadata",
+            "--offline",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ],
+        root,
+    )?;
+    let metadata: Value =
+        serde_json::from_str(&json).map_err(|err| format!("cargo metadata is not JSON: {err}"))?;
+    metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|package| package.get("name").and_then(Value::as_str) == Some("rbd-cli"))
+                .and_then(|package| package.get("version").and_then(Value::as_str))
+        })
+        .map(str::to_string)
+        .ok_or_else(|| "cargo metadata has no version for the rbd-cli package".to_string())
+}
+
+/// The target triple the running `rustc` builds for: the `host:` line of `rustc -vV`.
+///
+/// Uses `$RUSTC` when it is set (cargo sets it for the processes it runs), else `rustc`.
+pub fn host_target() -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let program = rustc.to_string_lossy().into_owned();
+    let output = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|err| format!("failed to run {program} -vV: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} -vV failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|err| format!("{program} -vV produced non-UTF-8 output: {err}"))?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("host:"))
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| format!("{program} -vV has no host line"))
 }

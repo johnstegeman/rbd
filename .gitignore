@@ -2,3 +2,4 @@
 .beads/
 spikes/*/target/
 target/
+dist/
