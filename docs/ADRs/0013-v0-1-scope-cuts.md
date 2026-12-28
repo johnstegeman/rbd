@@ -10,7 +10,7 @@ The PRD lists gate types human, gh:pr and gh:run with `gate check`, molecules an
 
 - Gates: human gates only. `gate add|list|resolve`. `gh:pr`, `gh:run`, timer and bead gates and `gate check` are not built; no `gh` dependency. The Gate `type` and `state` properties keep room for them (`failed` reserved).
 - Formulas, molecules, `mol`, `stale`, `lint`: not built in v0.1.
-- `import`: not built. `export` (JSONL, bd field names where they exist) is the exit path.
+- General `import`: not built. `export` (JSONL, bd field names where they exist) is the exit path. Amended by ADR 0014: `rbd convert-from-bd` converts a bd store into rbd.
 - Release: archives, SHA256SUMS, `install.sh`, `install.ps1`, a tag-triggered release workflow file. No Homebrew tap, no crates.io publish, no signing.
 - Wisp cleanup is the explicit `wisp gc` only; memories have no corpus budget.
 

@@ -12,7 +12,7 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 | Gates | Human gates only in v0.1. `gh:pr`, `gh:run`, timer and bead gates, and `gate check`, are not built (ADR 0013). No `gh` dependency, no fake-`gh` seam. |
 | Release | Archives, checksums and install scripts built by a mise task; no Homebrew tap, no crates.io publish (ADR 0013). |
 | Formulas, molecules, `stale`, `lint` | Out of v0.1 (ADR 0013). |
-| `import` | Not built. There is no bd migration (owner ruling); `export` exists so data is never stuck. |
+| `import` | Not built as a general command. `export` exists so data is never stuck. The bd-only path is `convert-from-bd` (ADR 0014, `convert-from-bd.md`). |
 | GitHub exchange | Already built: it is `sync` (git on the `rbd-data` branch). Nothing else talks to GitHub in v0.1. |
 
 ## 1. Common rules
@@ -156,7 +156,7 @@ Corrected in rbd-220w: `notes` reuses the single read-only open the `sidecar` ch
 
 Issue lines use bd's field names where they exist so existing tooling can read them: `id, title, description, design, acceptance_criteria, notes, status, priority, issue_type, assignee, created_at, created_by, updated_at, closed_at, close_reason, labels, external_ref, claimed_by, claimed_at, dependencies, comment_count`, plus `"kind":"issue"`. `dependencies` is bd-shaped (the dependent is `issue_id`): `[{issue_id, depends_on_id, type, created_at, created_by}]` with these mappings: `BLOCKS a→b` is `{issue_id: b, depends_on_id: a, type: "blocks"}`; `WAITS_FOR w→x` is `{issue_id: w, depends_on_id: x, type: "waits-for"}`; `PARENT_OF p→c` is `{issue_id: c, depends_on_id: p, type: "parent-child"}`; `RELATED` and `DISCOVERED_FROM` keep `issue_id` = from, type `related` / `discovered-from`. Gate lines: `{kind:"gate", id, issue, type, state, reason, checked_at, created_at, created_by}`. Comment lines: `{kind:"comment", id, issue, author, created_at, text}`. Memory lines: `{kind:"memory", key, text, updated_at}`. Wisp lines follow the issue shape with `kind:"wisp"` and `dependencies: []`.
 
-The JSONL is a one-way exit: there is no `import` (ADR 0013). `--format` other than `jsonl` is exit 2. The `--json` envelope is not used by `export` (the output is the data); errors still use it when `--json` is given.
+The JSONL is a one-way exit: there is no general `import` (ADR 0013); bd data comes in through `convert-from-bd` (ADR 0014). `--format` other than `jsonl` is exit 2. The `--json` envelope is not used by `export` (the output is the data); errors still use it when `--json` is given.
 
 ## 9. GitHub exchange
 

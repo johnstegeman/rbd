@@ -289,8 +289,8 @@ The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memor
 - **A write with an unknown outcome must be read before retrying.** An MCP write handler that
   panics or is cancelled after the write began returns `outcome unknown: read the issue before
   retrying`; read the issue before retrying.
-- **There is no `import`.** `rbd export` (JSONL, bd field names where they exist) is the one-way
-  exit path; nothing imports into rbd.
+- **There is no general `import`.** `rbd export` (JSONL, bd field names where they exist) is the one-way
+  exit path. A bd store comes in through `rbd convert-from-bd` once it is built (ADR 0014).
 - **The macOS archive is unsigned and not notarized.** After installing, the first run is blocked
   by Gatekeeper; remove the quarantine attribute with `xattr -d com.apple.quarantine <path>`.
 - **git is required on `PATH`.** Store resolution and sync both drive the git CLI.

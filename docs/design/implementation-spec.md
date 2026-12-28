@@ -174,6 +174,7 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 | `prime [--lean] [--budget n]` / `stats` | Agent briefing (deterministic, no workflow rules) and counts. Section 6 of `docs/design/remaining-commands.md`. |
 | `sync [--dry-run]` | Sections 3 (sync state machine) and 9 (`sync --dry-run`) of `docs/design/sync.md`. |
 | `doctor [--fix] [--stale-days n]` / `doctor conflicts` / `doctor --clear-conflicts --yes` | Offline integrity checks; `--fix` never deletes a note file. Section 7 of `docs/design/remaining-commands.md`. |
+| `convert-from-bd [--from f] [--bd-dir p] [--dry-run] [--skip-invalid] [--report p]` | Converts a bd store (via `bd export --all --include-memories`) into rbd; existing ids are skipped. `docs/design/convert-from-bd.md`, ADR 0014. |
 | `export [--format jsonl] [--output p] [--include-wisps]` | One-way JSONL exit, bd field names where they exist (ADR 0013). Section 8 of `docs/design/remaining-commands.md`. |
 | `merge-driver %O %A %B %P` | Called by git; not for people. |
 
