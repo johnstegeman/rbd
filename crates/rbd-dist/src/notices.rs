@@ -9,9 +9,13 @@
 //! the resolve; those crates are not linked into the binary. `cargo metadata` supplies
 //! the licence fields and manifest paths.
 //!
-//! Relate is linked statically under Apache-2.0, so it and every crate whose licence
-//! expression mentions `Apache-2.0` carry the full Apache-2.0 licence text in the
-//! notices file.
+//! Every linked crate carries the full text of each licence family named in its
+//! `license` expression: the first licence file beside its `Cargo.toml` that carries
+//! that family's body (pointer notices and one-line stubs are rejected by a body
+//! marker), else a canonical copy of the family's text embedded here. Sections are
+//! deduplicated by normalized text, so a canonical text appears once with every crate
+//! that uses it, while a crate-specific text such as an MIT licence with its own
+//! copyright line gets its own section.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,9 +24,30 @@ use serde_json::Value;
 
 use crate::{run_cargo, RELEASE_TARGETS};
 
-/// The canonical Apache-2.0 text, copied from relate 1.7.0's `LICENSE`. It is used
-/// for every Apache-2.0 crate that ships no licence file carrying the Apache text.
+/// The canonical licence texts, copied from crates in the local cargo registry
+/// (`crates/rbd-dist/src/licenses/`; `apache-2.0.txt` from relate 1.7.0's
+/// `LICENSE`). Each is used for a crate that declares that family but ships no
+/// licence file carrying its body.
 const APACHE_2_0: &str = include_str!("apache-2.0.txt");
+const MIT: &str = include_str!("licenses/mit.txt");
+const MIT_0: &str = include_str!("licenses/mit-0.txt");
+const BSD_2_CLAUSE: &str = include_str!("licenses/bsd-2-clause.txt");
+const UNICODE_3_0: &str = include_str!("licenses/unicode-3.0.txt");
+const BSL_1_0: &str = include_str!("licenses/bsl-1.0.txt");
+const ZLIB: &str = include_str!("licenses/zlib.txt");
+const UNLICENSE: &str = include_str!("licenses/unlicense.txt");
+
+/// The licence families this tool knows how to recognise and carry text for.
+const KNOWN_IDENTIFIERS: [&str; 8] = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Zlib",
+    "Unlicense",
+];
 
 /// The shipped binary crate: its normal dependency tree is what goes into `rbd`.
 const SHIPPED_BINARY: &str = "rbd-cli";
@@ -72,7 +97,7 @@ pub fn render_notices(root: &Path) -> Result<String, String> {
         ));
     }
     out.push_str("\n## Licence texts\n\n");
-    for group in licence_texts(&linked) {
+    for group in licence_texts(&linked)? {
         out.push_str(&format!("### {}\n\n", group.label));
         let users: Vec<String> = group
             .crates
@@ -220,48 +245,129 @@ fn linked_crate(package: &Value, target: &str) -> Result<LinkedCrate, String> {
 }
 
 /// The distinct licence texts, in the order their first crate appears in `linked`.
-fn licence_texts(linked: &[LinkedCrate]) -> Vec<TextGroup> {
-    let canonical = normalize(APACHE_2_0);
+fn licence_texts(linked: &[LinkedCrate]) -> Result<Vec<TextGroup>, String> {
     let mut groups: Vec<TextGroup> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
     for krate in linked {
-        let is_apache = krate.name == "relate"
-            || krate
-                .licence
-                .as_deref()
-                .is_some_and(|licence| licence.contains("Apache-2.0"));
-        if !is_apache {
-            continue;
-        }
-        let text = apache_licence_text(&krate.manifest_dir).unwrap_or_else(|| canonical.clone());
-        let label = if text == canonical {
-            "Apache-2.0".to_string()
-        } else {
-            krate.label.clone()
+        let identifiers: Vec<String> = match krate.licence.as_deref() {
+            Some(expression) => licence_identifiers(expression),
+            // A crate that declares only a `license_file` names no family; take any
+            // known family whose body a licence file beside the manifest carries.
+            None => KNOWN_IDENTIFIERS
+                .iter()
+                .filter(|identifier| licence_file_text(&krate.manifest_dir, identifier).is_some())
+                .map(|identifier| identifier.to_string())
+                .collect(),
         };
-        let user = (krate.name.clone(), krate.version.clone());
-        match index.get(&text) {
-            Some(&at) => groups[at].crates.push(user),
-            None => {
-                index.insert(text.clone(), groups.len());
-                groups.push(TextGroup {
-                    label,
-                    text,
-                    crates: vec![user],
-                });
+        for identifier in identifiers {
+            let canonical = canonical_text(&identifier).ok_or_else(|| {
+                format!(
+                    "{} {} declares licence {identifier}, which rbd-dist has no text for",
+                    krate.name, krate.version
+                )
+            })?;
+            let canonical = normalize(canonical);
+            let text = licence_file_text(&krate.manifest_dir, &identifier)
+                .unwrap_or_else(|| canonical.clone());
+            let label = if text == canonical {
+                identifier.clone()
+            } else {
+                krate.label.clone()
+            };
+            let user = (krate.name.clone(), krate.version.clone());
+            match index.get(&text) {
+                Some(&at) => {
+                    if !groups[at].crates.contains(&user) {
+                        groups[at].crates.push(user);
+                    }
+                }
+                None => {
+                    index.insert(text.clone(), groups.len());
+                    groups.push(TextGroup {
+                        label,
+                        text,
+                        crates: vec![user],
+                    });
+                }
             }
         }
     }
-    groups
+    Ok(groups)
 }
 
-/// The Apache licence text shipped beside a crate's `Cargo.toml`, normalized: the first
-/// licence file (sorted by name) whose contents carry the Apache licence body. A pointer
-/// notice (naming the real files in a subdirectory) and a one-line stub are skipped, and
-/// when no candidate carries the body the caller falls back to the canonical copy.
-fn apache_licence_text(dir: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
+/// The SPDX licence identifiers in an expression: `OR`, `AND`, parentheses and the
+/// legacy `/` separator divide identifiers, and the identifier after `WITH` is an
+/// exception rather than a licence of its own.
+fn licence_identifiers(expression: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut exception = false;
+    for token in expression
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '/'))
+        .filter(|token| !token.is_empty())
+    {
+        match token.to_ascii_uppercase().as_str() {
+            "OR" | "AND" => exception = false,
+            "WITH" => exception = true,
+            _ if exception => exception = false,
+            _ => {
+                if !out.iter().any(|identifier| identifier == token) {
+                    out.push(token.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The embedded canonical text for a licence identifier, or `None` when the
+/// identifier is not one of the families this tool knows.
+fn canonical_text(identifier: &str) -> Option<&'static str> {
+    match identifier {
+        "Apache-2.0" => Some(APACHE_2_0),
+        "MIT" => Some(MIT),
+        "MIT-0" => Some(MIT_0),
+        "BSD-2-Clause" => Some(BSD_2_CLAUSE),
+        "Unicode-3.0" => Some(UNICODE_3_0),
+        "BSL-1.0" => Some(BSL_1_0),
+        "Zlib" => Some(ZLIB),
+        "Unlicense" => Some(UNLICENSE),
+        _ => None,
+    }
+}
+
+/// Whether `text` carries the body of the licence family `identifier`. A pointer
+/// notice (naming the real files in a subdirectory) and a one-line stub are rejected.
+fn carries_body(identifier: &str, text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    match identifier {
+        "Apache-2.0" => text.contains("Apache License") && text.contains(APACHE_BODY_MARKER),
+        "MIT" | "MIT-0" => text.contains("Permission is hereby granted"),
+        "BSD-2-Clause" => text.contains("Redistribution and use in source and binary forms"),
+        "Unicode-3.0" => lower.contains("unicode") && lower.contains("license"),
+        "BSL-1.0" => text.contains("Boost Software License"),
+        "Zlib" => lower.contains("altered source versions") || lower.contains("zlib license"),
+        "Unlicense" => lower.contains("free and unencumbered software"),
+        _ => false,
+    }
+}
+
+/// The licence text for the family `identifier` shipped beside a crate's `Cargo.toml`,
+/// normalized: the first licence file (sorted by name) whose contents carry that
+/// family's body. A pointer notice and a one-line stub are skipped, and when no
+/// candidate carries the body the caller falls back to the canonical copy.
+fn licence_file_text(dir: &Path, identifier: &str) -> Option<String> {
+    licence_files(dir).into_iter().find_map(|path| {
+        let text = normalize(&std::fs::read_to_string(path).ok()?);
+        carries_body(identifier, &text).then_some(text)
+    })
+}
+
+/// The candidate licence files beside a crate's `Cargo.toml`, sorted by path.
+fn licence_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut candidates: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
@@ -278,10 +384,7 @@ fn apache_licence_text(dir: &Path) -> Option<String> {
         })
         .collect();
     candidates.sort();
-    candidates.into_iter().find_map(|path| {
-        let text = normalize(&std::fs::read_to_string(path).ok()?);
-        (text.contains("Apache License") && text.contains(APACHE_BODY_MARKER)).then_some(text)
-    })
+    candidates
 }
 
 /// Trim trailing whitespace from every line, drop leading and trailing blank lines, and

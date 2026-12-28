@@ -52,6 +52,55 @@ fn licence_sections(text: &str) -> Vec<(String, String)> {
     sections
 }
 
+/// The body of every section whose `Applies to:` line names `user`.
+fn section_bodies<'a>(sections: &'a [(String, String)], user: &str) -> Vec<&'a str> {
+    sections
+        .iter()
+        .filter(|(applies_to, _)| applies_to.split(", ").any(|entry| entry == user))
+        .map(|(_, body)| body.as_str())
+        .collect()
+}
+
+/// The SPDX identifiers in a licence expression, mirroring the renderer: `OR`, `AND`,
+/// parentheses and `/` divide identifiers, and the identifier after `WITH` is an
+/// exception rather than a family of its own.
+fn licence_identifiers(expression: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut exception = false;
+    for token in expression
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '/'))
+        .filter(|token| !token.is_empty())
+    {
+        match token.to_ascii_uppercase().as_str() {
+            "OR" | "AND" => exception = false,
+            "WITH" => exception = true,
+            _ if exception => exception = false,
+            _ => {
+                if !out.iter().any(|identifier| identifier == token) {
+                    out.push(token.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The body markers that prove a section carries a family's licence rather than a
+/// pointer notice or a one-line stub. `None` for identifiers with no distinct marker
+/// (SPDX exceptions), which any section naming the crate covers.
+fn body_markers(identifier: &str) -> Option<Vec<&'static str>> {
+    match identifier {
+        "Apache-2.0" => Some(vec!["Apache License", APACHE_BODY]),
+        "MIT" | "MIT-0" => Some(vec!["Permission is hereby granted"]),
+        "BSD-2-Clause" => Some(vec!["Redistribution and use in source and binary forms"]),
+        "Unicode-3.0" => Some(vec!["unicode", "license"]),
+        "BSL-1.0" => Some(vec!["Boost Software License"]),
+        "Zlib" => Some(vec!["altered source versions"]),
+        "Unlicense" => Some(vec!["free and unencumbered software"]),
+        _ => None,
+    }
+}
+
 const APACHE_BODY: &str = "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION";
 
 #[test]
@@ -97,18 +146,72 @@ fn every_apache_crate_has_the_apache_licence_text() {
             continue;
         }
         let user = format!("{name} {version}");
-        let body = sections
-            .iter()
-            .find(|(applies_to, _)| applies_to.split(", ").any(|entry| entry == user))
-            .map(|(_, body)| body)
-            .unwrap_or_else(|| panic!("no licence section applies to {user}"));
+        let bodies = section_bodies(&sections, &user);
+        assert!(!bodies.is_empty(), "no licence section applies to {user}");
         assert!(
-            body.contains("Apache License") && body.contains(APACHE_BODY),
-            "the section for {user} does not carry the Apache licence text"
+            bodies
+                .iter()
+                .any(|body| body.contains("Apache License") && body.contains(APACHE_BODY)),
+            "no section for {user} carries the Apache licence text"
         );
         checked += 1;
     }
     assert!(checked > 0, "the table lists no Apache-2.0 crate");
+}
+
+/// Every licence family named in the table has its full text in a section that applies
+/// to a crate using it: no family is listed without its text.
+#[test]
+fn every_licence_family_has_its_text() {
+    let text = render();
+    let sections = licence_sections(&text);
+    let mut checked = 0;
+    for (name, version, licence) in table_entries(&text) {
+        let user = format!("{name} {version}");
+        let bodies = section_bodies(&sections, &user);
+        for identifier in licence_identifiers(licence) {
+            match body_markers(&identifier) {
+                Some(markers) => {
+                    let found = bodies.iter().any(|body| {
+                        let lower = body.to_ascii_lowercase();
+                        markers
+                            .iter()
+                            .all(|marker| lower.contains(&marker.to_ascii_lowercase()))
+                    });
+                    assert!(
+                        found,
+                        "no section for {user} carries the {identifier} licence text"
+                    );
+                    checked += 1;
+                }
+                None => assert!(
+                    !bodies.is_empty(),
+                    "no section applies to {user} (declares {identifier})"
+                ),
+            }
+        }
+    }
+    assert!(checked > 0, "the table names no licence families");
+}
+
+/// A crate licensed under MIT alone carries the MIT licence body, not just a label.
+#[test]
+fn mit_only_crate_has_the_mit_licence_text() {
+    let text = render();
+    let sections = licence_sections(&text);
+    let (name, version, licence) = table_entries(&text)
+        .into_iter()
+        .find(|(name, _, _)| *name == "bytes")
+        .expect("bytes is listed in the crates table");
+    assert_eq!(licence, "MIT");
+    let user = format!("{name} {version}");
+    let found = section_bodies(&sections, &user)
+        .iter()
+        .any(|body| body.contains("Permission is hereby granted"));
+    assert!(
+        found,
+        "the section for {user} does not carry the MIT licence text"
+    );
 }
 
 #[test]

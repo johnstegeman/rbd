@@ -43,8 +43,9 @@ serves that path or the honesty of it:
 - `rbd --version` prints `rbd 0.1.0 (<short commit>)`, `unknown` when built without a `.git`
   directory or without git.
 - `THIRDPARTY-NOTICES.md` committed at the repository root, generated offline and locked from
-  the dependency tree: name, version, licence for every crate; the full licence text for relate
-  and every Apache-2.0 crate.
+  the dependency tree: name, version, licence for every crate; the full licence text for every
+  licence family named by a crate (Apache-2.0, MIT, BSD-2-Clause, Unicode-3.0, BSL-1.0, Zlib,
+  Unlicense, MIT-0), taken from the crate's licence files or a canonical embedded copy.
 - The `rbd-dist` tool behind the tasks packages (its `package` subcommand, testable without
   a release build), fails when a required file is missing, and writes `SHA256SUMS`.
 - `install.sh` (POSIX sh) and `install.ps1` at the repository root, shipped as release assets,
@@ -95,8 +96,8 @@ serves that path or the honesty of it:
   `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`; `dist` must not fail for lack of a `LICENSE` file,
   and a test must make `dist` fail when `THIRDPARTY-NOTICES.md` is missing.
 - `THIRDPARTY-NOTICES.md` stays because relate (Apache-2.0) is linked statically; generate it
-  from the dependency tree (name, version, licence; full licence text for relate and every
-  Apache-2.0 crate), offline and locked, and ship it in the archive.
+  from the dependency tree (name, version, licence; full licence text for every licence family
+  named by a linked crate), offline and locked, and ship it in the archive.
 - `dist` and `notices` run offline and locked; nothing reaches the network at build time except
   crates already fetched.
 - Status wording: v0.1 implemented, "Windows CI: not yet run", no claim that Windows works.
@@ -159,8 +160,8 @@ five release targets, unions packages by (name, version), skips workspace member
 `license` (or `license_file`, or `unknown`) and the licence text files beside each
 `manifest_path` in the cargo registry source. Output is deterministic: a heading, a table of
 `crate version licence` sorted by name then version, then one section per distinct licence text
-used by relate or any crate whose licence expression contains `Apache-2.0`, listing the crates
-that use it. A test compares the committed file with a fresh generation and fails when it is
+used by any linked crate, for every licence family its licence expression names, listing the
+crates that use it. A test compares the committed file with a fresh generation and fails when it
 stale; a dist test verifies dist fails when the file is missing.
 
 **`dist` fails on any missing input.** Before archiving, `rbd-dist dist` checks the binary,
@@ -267,10 +268,11 @@ resolve graph of `cargo metadata`, because workspace feature unification turns `
 dev-dependency on `rmcp`'s client features into normal edges of the resolve; `cargo metadata`
 supplies the licence fields and manifest paths. Dev-only crates (test-only features, the `rmcp`
 client) are not listed; `serde_norway` is a normal dependency through relate and is listed. When
-an Apache-2.0 crate ships no licence file beside its `manifest_path` (the `relate-*` sub-crates,
-`rstar`), the canonical Apache-2.0 text is used: relate's own `LICENSE` when present, otherwise a
-copy embedded in `rbd-dist`.
-Sections are deduplicated by text, so Apache-2.0 appears once with every crate that uses it.
+a crate names a licence family but ships no licence file carrying that family's body beside its
+`manifest_path` (the `relate-*` sub-crates, `rstar`, `saphyr`), a canonical copy of that family's
+text embedded in `rbd-dist` is used. Sections are deduplicated by normalized text, so a canonical
+text appears once with every crate that uses it, while a crate-specific text (an MIT licence with
+its own copyright line) gets its own section.
 
 **`rbd-dist` subcommands.** `dist [--target t]` runs `cargo build --release --offline --locked
 [--target t]` and then packages the repository root; `package --root <dir> --binary <path>
@@ -340,9 +342,9 @@ lint` and `mise run test`; commit with jj.
 
 - `--version` prints `rbd 0.1.0 (<7+ hex>)` or `rbd 0.1.0 (unknown)`; the commit helper returns
   `unknown` for a directory without `.git` and honours `RBD_GIT_COMMIT`.
-- `rbd-dist notices` reproduces the committed `THIRDPARTY-NOTICES.md`; it lists relate with its
-  full Apache-2.0 text and every Apache-2.0 crate with a full text; no network (all commands run
-  `--offline --locked`).
+- `rbd-dist notices` reproduces the committed `THIRDPARTY-NOTICES.md`; it carries the full licence
+  text for every licence family named by a linked crate (relate and every Apache-2.0 crate
+  included); no network (all commands run `--offline --locked`).
 - `rbd-dist dist` on a fixture staging directory writes `dist/rbd-0.1.0-<target>.tar.gz` with
   the four files under the `rbd-0.1.0-<target>/` prefix, and a `SHA256SUMS` line that verifies;
   two archives give two sorted lines; a missing `THIRDPARTY-NOTICES.md` (or README, CHANGELOG,
@@ -390,8 +392,8 @@ lint` and `mise run test`; commit with jj.
 ## Settled by the builder check
 
 The builder check returned six questions; none needed the owner, and each was settled and
-written into the calls above: the licence-text fallback for Apache-2.0 crates that ship no
-licence file (canonical text, deduplicated by text); the notices scope (normal dependency
+written into the calls above: the licence-text fallback for crates that ship no licence file
+carrying the family's body (canonical text per family, deduplicated by text); the notices scope (normal
 edges of the workspace members across the five targets, no dev-only crates); the smoke test's
 binary (debug in `mise run test`, release via `mise run smoke`); the split between `rbd-dist
 dist` (builds then packages) and `package` (packaging only, for fixtures); the release
