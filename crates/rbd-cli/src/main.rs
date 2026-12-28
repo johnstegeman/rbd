@@ -24,7 +24,12 @@ use rbd_core::{
 #[derive(Parser)]
 #[command(
     name = "rbd",
-    version,
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("RBD_GIT_COMMIT"),
+        ")"
+    ),
     about = "relate beads: a graph-native issue tracker"
 )]
 struct Cli {
@@ -1787,6 +1792,9 @@ fn report(err: &Error, json: bool) {
         eprintln!("error: {err}");
     }
 }
+
+#[cfg(test)]
+mod commit;
 
 fn main() -> ExitCode {
     let json = std::env::args().any(|arg| arg == "--json");

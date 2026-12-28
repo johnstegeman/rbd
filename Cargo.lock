@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "rbd-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "rbd-core",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "rbd-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "relate",
  "serde",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "rbd-mcp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rbd-core",
  "rmcp",

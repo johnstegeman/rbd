@@ -1,0 +1,69 @@
+// The commit string printed by `rbd --version`.
+//
+// This file is both a module of the CLI test build and `include!`d by
+// `build.rs`, so it must not use crate-internal paths.
+
+use std::path::Path;
+use std::process::Command;
+
+/// The commit for a build: the override when given, else the short commit of
+/// `dir`, else `"unknown"`.
+pub fn resolve_with(dir: &Path, override_value: Option<&str>) -> String {
+    if let Some(value) = override_value {
+        return value.to_string();
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "unknown".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Resolve from `RBD_GIT_COMMIT`, else from the git checkout at `dir`.
+// Used by `build.rs`; the CLI compiles this module only for tests.
+#[allow(dead_code)]
+pub fn resolve(dir: &Path) -> String {
+    resolve_with(dir, std::env::var("RBD_GIT_COMMIT").ok().as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn override_wins() {
+        assert_eq!(resolve_with(Path::new("."), Some("abc1234")), "abc1234");
+    }
+
+    #[test]
+    fn unknown_without_git() {
+        let dir = std::env::temp_dir().join(format!("rbd-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(resolve_with(&dir, None), "unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_repo_commit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let got = resolve_with(root, None);
+        assert!(
+            got == "unknown" || (got.len() >= 7 && got.chars().all(|c| c.is_ascii_hexdigit())),
+            "got {got:?}"
+        );
+    }
+}

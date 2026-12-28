@@ -1,0 +1,16 @@
+#[test]
+fn version_prints_semver_and_commit() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbd"))
+        .arg("--version")
+        .output()
+        .expect("run rbd --version");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("utf-8");
+    let text = text.trim();
+    assert!(text.starts_with("rbd 0.1.0 ("), "got {text:?}");
+    let inner = &text["rbd 0.1.0 (".len()..text.len() - 1];
+    assert!(
+        inner == "unknown" || (inner.len() >= 7 && inner.chars().all(|c| c.is_ascii_hexdigit())),
+        "commit part {inner:?}"
+    );
+}

@@ -4,7 +4,7 @@ members = ["crates/rbd-core", "crates/rbd-cli", "crates/rbd-mcp"]
 exclude = ["spikes/0-rust-binding", "spikes/1-pull-cost"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 publish = false
