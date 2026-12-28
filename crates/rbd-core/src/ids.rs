@@ -421,6 +421,31 @@ fn padded_base36(bytes: &[u8]) -> String {
     format!("{:0>width$}", encoded, width = PADDED_BASE36_LEN)
 }
 
+/// The base-36 SHA-256 digest of a domain-separated tuple of parts, cut to its
+/// last `length` characters. Each part's bytes are hashed with one `0u8`
+/// separator before every part after the first, and when `attempt > 0` the
+/// digest also covers a `0u8` and the big-endian attempt bytes, so attempts
+/// differ. The length is clamped to at least one and at most the padded
+/// digest's length.
+#[allow(dead_code)] // the convert-from-bd command uses it
+pub(crate) fn domain_digest_suffix(parts: &[&str], attempt: u32, length: usize) -> String {
+    let mut hasher = Sha256::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    if attempt > 0 {
+        hasher.update([0u8]);
+        hasher.update(attempt.to_be_bytes());
+    }
+    let padded = padded_base36(&hasher.finalize());
+    let length = length.clamp(1, padded.len());
+    let start = padded.len() - length;
+    padded[start..].to_string()
+}
+
 /// Big-endian base-36 encoding of a byte string, lowercased.
 fn base36(bytes: &[u8]) -> String {
     let mut digits: Vec<u8> = Vec::new();
@@ -828,5 +853,49 @@ mod tests {
         assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd").is_some());
         assert_eq!(label_shape_reason("Gate", "gate-12345678", "rbd"), None);
         assert!(label_shape_reason("Gate", "gate-1234567", "rbd").is_some());
+    }
+
+    #[test]
+    fn mint_short_id_golden_values_do_not_change() {
+        let at = "2026-12-23T10:00:00.000Z";
+        let nonce = [7u8; 16];
+        assert_eq!(
+            mint_short_id("gate", "rbd-abc", "alice", at, &nonce, 0),
+            "gate-ud3auyvn"
+        );
+        assert_eq!(
+            mint_short_id("cmt", "rbd-abc", "alice", at, &nonce, 0),
+            "cmt-ud3auyvn"
+        );
+        assert_eq!(
+            mint_short_id("gate", "rbd-abc", "alice", at, &nonce, 1),
+            "gate-s1shakb6"
+        );
+        assert_eq!(
+            mint_short_id("cmt", "rbd-a-longer-id", "bob", at, &[9u8; 16], 0),
+            "cmt-vnax2vti"
+        );
+    }
+
+    #[test]
+    fn domain_digest_suffix_is_deterministic_attempt_sensitive_and_nul_separated() {
+        let a = domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 0, 8);
+        assert_eq!(
+            a,
+            domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 0, 8)
+        );
+        assert_eq!(a.len(), 8);
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert_ne!(
+            a,
+            domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 1, 8)
+        );
+        assert_ne!(
+            domain_digest_suffix(&["a", "bc"], 0, 8),
+            domain_digest_suffix(&["ab", "c"], 0, 8)
+        );
+        assert_eq!(domain_digest_suffix(&["a"], 0, 0).len(), 1);
     }
 }
