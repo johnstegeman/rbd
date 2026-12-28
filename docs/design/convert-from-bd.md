@@ -216,6 +216,7 @@ One bead, rbd-gg9k (this design is its contract). Suggested split inside it, in 
 - **Sync**: after conversion and `rbd sync`, a clone sees the same issues, gates and comments and no wisps; merging a second clone's converted data of the same fixture gives zero conflicts (deterministic gate and comment ids).
 - **Windows**: the CRLF and BOM export, the `bd.exe` lookup, and path separators in `--report`.
 - **Scale**: 2,000 issues with 3,000 edges converts in under 10 seconds (an `#[ignore]`d perf probe, like the others).
+- **Derivation and time helpers**: golden tests pin the exact `gate add` and `comment add` ids the current `mint_short_id` produces for fixed inputs and keep passing unchanged (existing stores hold those ids); `parse_rfc3339_any_millis` truncates fractions beyond milliseconds (never rounds) and converts offsets to UTC, tested with a nanosecond fraction, a negative offset that crosses midnight into the next UTC day, and a plain `Z`.
 
 ## 13. Builder checks (answer in the bead before coding)
 

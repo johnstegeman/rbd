@@ -167,9 +167,17 @@ asserts they behave exactly as before.
 - `ids::domain_digest_suffix(parts, attempt, length) -> String`: the last `length` characters of
   the left-padded base-36 SHA-256 digest of the NUL-separated parts, with the attempt counter
   appended only when above zero. Behind `gate_id`, `comment_id` and the wisp hash.
+  **Existing derivations do not change.** `ids::mint_short_id` (the `gate add` and `comment add`
+  ids) keeps its exact input layout — issue id, actor, created_at, nonce, attempt, with the attempt
+  always hashed — and is not refactored onto the new helper unless the bytes come out identical.
+  Before `domain_digest_suffix` is added, golden tests pin the exact ids `gate add` and
+  `comment add` produce today for fixed inputs (fixed issue id, actor, created_at, nonce and
+  attempt), and they keep passing unchanged: existing stores already contain those ids.
 - `time::parse_rfc3339_any_millis(text) -> Option<u128>`: general RFC 3339 (any fraction
-  length, `Z` or `±HH:MM`) to epoch milliseconds; bd's second-precision timestamps become
-  `2026-12-28T18:55:54.000Z`.
+  length, `Z` or `±HH:MM`) to epoch milliseconds. A fraction beyond milliseconds is truncated,
+  never rounded, and an offset is converted to UTC; bd's second-precision timestamps become
+  `2026-12-28T18:55:54.000Z`. Tests: a nanosecond fraction (truncated), a negative offset that
+  crosses midnight into the next UTC day, and a plain `Z`.
 
 ### Report
 
@@ -275,6 +283,11 @@ run, source, sync, Windows, scale), plus:
 - A dotted child with two bd parents keeps the dotted parent (rule 4 tie-break), the other
   becomes `RELATED`.
 - A new edge that closes a cycle with an existing store edge is downgraded to `RELATED`.
+- Golden ids for the existing derivation: fixed issue id, actor, created_at, nonce and attempt
+  through `mint_short_id`, pinning the exact `gate add` and `comment add` ids, unchanged after the
+  conversion helpers land.
+- `parse_rfc3339_any_millis`: a nanosecond fraction (truncated, never rounded), a negative offset
+  that crosses midnight into the next UTC day, and a plain `Z`.
 
 ## Documentation
 
