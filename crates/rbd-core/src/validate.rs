@@ -233,7 +233,10 @@ pub(crate) fn note_files(data: &Path, label: &str) -> Result<Vec<String>> {
             Error::Unexpected(format!("cannot read {}: {err}", directory.display()))
         })?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if GENERATED_VIEWS.contains(&file_name.as_str()) || !directory.join(&file_name).is_file() {
+        let generated_view = GENERATED_VIEWS
+            .iter()
+            .any(|view| file_name.eq_ignore_ascii_case(view));
+        if generated_view || !directory.join(&file_name).is_file() {
             continue;
         }
         if file_name.ends_with(".md") {

@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 mod common;
 
-use common::{create_issue, issue_note_with, run_as, Fixture, Run};
+use common::{create_issue, issue_note_with, run_as, seed_scale_graph, Fixture, Run};
 use relate::Value;
 
 /// A timestamp used for every seeded row: the graph checks print no timestamps,
@@ -355,6 +356,138 @@ fn notes_reports_an_unparseable_note() {
 }
 
 #[test]
+fn notes_names_a_note_that_makes_the_store_open_fail() {
+    let (f, cwd) = store("doctor-notes-open-fail");
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    std::fs::write(
+        issue_dir.join("rbd-zzzz.md"),
+        "---\ntype: Issue\nname: rbd-zzzz\ntitle: Broken: title\n---\n",
+    )
+    .expect("write the unparseable note");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "sidecar"), "error");
+    assert_eq!(status(&run, "notes"), "error");
+    assert!(
+        message(&run, "notes").contains("Issue/rbd-zzzz.md"),
+        "{:?}",
+        message(&run, "notes")
+    );
+}
+
+#[test]
+fn notes_reports_a_bad_gate_id() {
+    let (f, cwd) = store("doctor-notes-bad-gate-id");
+    let gate_dir = data_dir(&f).join("Gate");
+    std::fs::create_dir_all(&gate_dir).expect("create the Gate directory");
+    std::fs::write(
+        gate_dir.join("gate-123.md"),
+        "---\ntype: Gate\nname: gate-123\n---\n",
+    )
+    .expect("write the bad gate note");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    let text = message(&run, "notes");
+    assert!(text.contains("bad id Gate/gate-123.md"), "{text:?}");
+}
+
+#[test]
+fn notes_reports_a_case_only_collision() {
+    let (f, cwd) = store("doctor-notes-case-collision");
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    std::fs::write(
+        issue_dir.join("rbd-aaaa.md"),
+        issue_note_with("rbd-aaaa", AT, "ada", "Lowercase", AT),
+    )
+    .expect("write the lowercase note");
+    std::fs::write(
+        issue_dir.join("RBD-AAAA.md"),
+        issue_note_with("RBD-AAAA", AT, "ada", "Uppercase", AT),
+    )
+    .expect("write the uppercase note");
+    let names: Vec<String> = std::fs::read_dir(&issue_dir)
+        .expect("read the Issue directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    if !names.contains(&"rbd-aaaa.md".to_string()) || !names.contains(&"RBD-AAAA.md".to_string()) {
+        eprintln!("skipping: this file system folds the two case variants together");
+        return;
+    }
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    let text = message(&run, "notes");
+    assert!(text.contains("case-only collision in Issue"), "{text:?}");
+    assert!(text.contains("rbd-aaaa.md"), "{text:?}");
+    assert!(text.contains("RBD-AAAA.md"), "{text:?}");
+    assert!(
+        !text.contains("was not loaded"),
+        "a case-only pair is not also a not-loaded finding: {text:?}"
+    );
+}
+
+#[test]
+fn notes_reports_a_note_file_the_open_did_not_load() {
+    let (f, cwd) = store("doctor-notes-not-loaded");
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    // Relate walks visible files only, so a hidden note is in the directory
+    // listing but not among the nodes the read-only open loaded.
+    std::fs::write(
+        issue_dir.join(".hidden.md"),
+        "---\ntype: Issue\nname: .hidden\ntitle: Hidden\n---\n",
+    )
+    .expect("write the hidden note");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    let text = message(&run, "notes");
+    assert!(text.contains("Issue/.hidden.md"), "{text:?}");
+    assert!(text.contains("was not loaded"), "{text:?}");
+}
+
+#[test]
+fn notes_warns_with_the_skip_reason_when_the_store_does_not_open() {
+    let (f, cwd) = store("doctor-notes-skip");
+    std::fs::remove_dir_all(data_dir(&f).join(".relate")).expect("remove the sidecar");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "sidecar"), "error");
+    assert_eq!(status(&run, "notes"), "warn");
+    let text = message(&run, "notes");
+    assert!(
+        text.contains("loaded-node comparison skipped (no sidecar)"),
+        "{text:?}"
+    );
+
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    std::fs::write(
+        issue_dir.join("bad.md"),
+        issue_note_with("bad", AT, "ada", "Bad id", AT),
+    )
+    .expect("write the bad id note");
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    let text = message(&run, "notes");
+    assert!(text.contains("bad id Issue/bad.md"), "{text:?}");
+    assert!(
+        text.contains("loaded-node comparison skipped (no sidecar)"),
+        "{text:?}"
+    );
+}
+
+#[test]
 fn links_reports_a_stub() {
     let (f, cwd) = store("doctor-links-stub");
     let kept = create_issue(&f, &cwd, "Kept issue", "ada");
@@ -686,5 +819,50 @@ fn stale_claims_reports_a_wisp_with_an_unparseable_claimed_at() {
             .contains("1 in-progress claim(s) have an unparseable claimed_at"),
         "{:?}",
         message(&run, "stale_claims")
+    );
+}
+
+#[test]
+#[ignore = "slow (2,000 issues); run with `mise run perf-doctor`"]
+fn perf_doctor_at_2000_issues_stays_under_2s() {
+    let (f, cwd) = store("doctor-scale");
+    let data_path = data_dir(&f);
+    rbd_core::with_store_write(&data_path, |conn| seed_scale_graph(conn, AT))
+        .expect("seed 2,000 issues and 2,500 edges");
+
+    // Warm run: the first `doctor` warms the sidecar and the page cache.
+    run_as(&f, &cwd, &["doctor"], "ada").ok();
+
+    let started = Instant::now();
+    let args = vec!["--json".to_string(), "doctor".to_string()];
+    let env = [
+        ("RBD_ACTOR".to_string(), "ada".to_string()),
+        ("RBD_DOCTOR_TIMINGS".to_string(), "1".to_string()),
+    ];
+    let output = f.rbd(&args, &cwd, &f.home, &env).expect("run rbd doctor");
+    let run = Run::from_output(output);
+    let elapsed = started.elapsed();
+    run.ok();
+    let data = run.json()["data"].clone();
+    assert_eq!(
+        data["summary"],
+        serde_json::json!({"ok": 14, "warn": 0, "error": 0, "fixed": 0})
+    );
+    let per_check = run
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("doctor ") && !line.starts_with("doctor checks total"))
+        .count();
+    assert_eq!(per_check, CHECK_ORDER.len(), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("doctor checks total:"),
+        "{}",
+        run.stderr
+    );
+    eprintln!("{}", run.stderr.trim_end());
+    eprintln!("doctor CLI total at 2,000 issues: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "doctor took {elapsed:?}, over the 2 s budget"
     );
 }

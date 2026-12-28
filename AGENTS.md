@@ -54,6 +54,7 @@ Run from `main/`:
 - `mise run perf-ready` — step 4's budget: seeds the same 2,000-issue, 2,500-edge graph and times a warm `rbd ready` (release build, must stay under 500 ms). Not part of `test` or `ci`.
 - `mise run perf-sync` — step 6's budget: seeds the 2,000-issue, 2,500-edge graph, publishes it to a local bare remote, changes one issue in a second clone and times `rbd sync` on the first clone after that one remote change (release build, must stay under 10 s; prints `sync_ms=<value>`). Not part of `test` or `ci`.
 - `mise run perf-prime` — step 7a's budget: seeds the 2,000-issue, 2,500-edge graph and checks `rbd prime` stays within its 6,000-character budget and under 500 ms (release build). Not part of `test` or `ci`.
+- `mise run perf-doctor` — step 7a follow-up (rbd-220w): seeds the 2,000-issue, 2,500-edge graph, runs `rbd doctor` (release build) and prints each check's time and the total; the whole command must stay under 2 s. Not part of `test` or `ci`.
 
 Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. The spike tasks and `lint-spikes` are not part of `test` or `ci`; run them locally when changing anything under `spikes/`.
 

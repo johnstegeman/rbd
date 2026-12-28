@@ -131,7 +131,7 @@ Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this o
 | `merge_state` | `MERGE_HEAD` present | none (error: run `rbd sync`) |
 | `symlinks` | tracked non-regular note paths | none (error) |
 | `sidecar` | store opens read-only; `.relate/` readable | deletes `.relate/` and rebuilds by a writable open |
-| `notes` | every note parses; every id matches its label shape (`bad_id`); case-only collisions in the work tree | none (reports) |
+| `notes` | every note parses and every note file is among the nodes the sidecar's read-only open loaded (no per-note relate open); every id matches its label shape (`bad_id`); case-only collisions in the work tree | none (reports) |
 | `links` | stubs, dangling targets, durable-to-wisp edges | the validation fixes |
 | `graph` | cycles over BLOCKS/WAITS_FOR/PARENT_OF, issues with two parents | the validation fixes |
 | `claims` | claim fields inconsistent with status (the normalisation rule) | the validation fix |
@@ -145,6 +145,8 @@ Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_co
 `doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
 
 Corrected in the step 7a build: relate leaves `.relate.lock` and `.relate.writer` beside every healthy sidecar (it never unlinks the writer lease on close, and the read-only open requires `.relate.lock`), so `locks` is `ok` in a healthy store and warns only when one of those files is present beside a missing `.relate/` sidecar, where the `sidecar` check reports the `error`. A directory without `config.yaml` is not a store to resolution, so `rbd doctor` exits 3 there before the `layout` check runs; from the CLI the check reports `data/` that is not a git work tree or not on the configured branch, and its `config.yaml` arm is reached by a direct `rbd-core` call. `doctor --fix` is a write into the data work tree, so it refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists, before any check runs (an error envelope, not a report); `doctor` without `--fix` still reports `merge_state` as an `error`.
+
+Corrected in rbd-220w: `notes` reuses the single read-only open the `sidecar` check already makes and does no per-note relate open; it compares the directory listing with the loaded nodes (a case-only pair is reported once as a collision, and only a remaining unmatched note file is a not-loaded finding), falls back to a per-note parse only for a note the cheap pass flags (git conflict markers) or a parse open failure that names no note, and names the note when the open fails because a note will not parse. When the store does not open for a non-parse reason, `notes` still runs the listing checks and warns with the skip reason; the whole `rbd doctor` budget is 2 s at 2,000 issues (`mise run perf-doctor`).
 
 `doctor conflicts [--json]` prints the entries (`ts, kind, id, fields...`, oldest first). `doctor --clear-conflicts --yes` truncates the file after printing how many entries were removed; without `--yes` it is exit 2.
 

@@ -83,6 +83,8 @@ impl Drop for TempVault {
 /// the target node's own label and name as relate read them: the target's
 /// label is never defaulted.
 pub fn read_note(file: &Path, rel: &Path) -> Result<Note> {
+    #[cfg(test)]
+    READ_NOTE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let (label, name) = note_identity(rel)?;
     let bytes = std::fs::read(file)
         .map_err(|err| Error::Validation(format!("cannot read note {}: {err}", rel.display())))?;
@@ -550,10 +552,29 @@ fn target_ref_parts<'a>(target: &'a str, shown: &str) -> Result<(&'a str, &'a st
 /// True when any line opens or closes a git conflict block. Git's `=======`
 /// separator is deliberately not consulted: on its own it is a markdown
 /// setext heading underline.
-fn has_conflict_markers(bytes: &[u8]) -> bool {
+pub(crate) fn has_conflict_markers(bytes: &[u8]) -> bool {
     bytes
         .split(|byte| *byte == b'\n')
         .any(|line| line.starts_with(b"<<<<<<<") || line.starts_with(b">>>>>>>"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this test thread entered [`read_note`], so the doctor's
+    /// notes check can assert a healthy store opens relate for no note.
+    static READ_NOTE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset this test thread's [`read_note`] call counter.
+#[cfg(test)]
+pub(crate) fn reset_read_note_calls() {
+    READ_NOTE_CALLS.with(|calls| calls.set(0));
+}
+
+/// This test thread's [`read_note`] call count.
+#[cfg(test)]
+pub(crate) fn read_note_calls() -> u64 {
+    READ_NOTE_CALLS.with(|calls| calls.get())
 }
 
 /// A relate failure while reading a note: `Error::Validation` naming the note,

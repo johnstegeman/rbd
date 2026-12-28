@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use relate::Connection;
 use serde::Serialize;
@@ -19,7 +20,7 @@ use crate::conflicts::{append_conflicts, conflicts_path, read_conflicts, Conflic
 use crate::deps::{
     dependency_cycle_message, find_cycles, find_two_parents, parent_edges, precedence_edges,
 };
-use crate::driver::read_note;
+use crate::driver::{has_conflict_markers, read_note};
 use crate::error::{Error, Result};
 use crate::git::{first_tracked_symlink, git_stdout_allow_failure};
 use crate::ids::label_shape_reason;
@@ -160,6 +161,17 @@ impl Default for DoctorOptions {
 /// the clock `stale_claims` compares against, and `actor` is the actor those
 /// records carry.
 pub fn doctor(store: &Path, opts: &DoctorOptions, actor: &str, now: &str) -> Result<DoctorReport> {
+    Ok(doctor_timed(store, opts, actor, now)?.0)
+}
+
+/// Like [`doctor`], also returning the time each check took, in report order.
+/// The perf probe reads the timings; the report is identical to [`doctor`]'s.
+pub fn doctor_timed(
+    store: &Path,
+    opts: &DoctorOptions,
+    actor: &str,
+    now: &str,
+) -> Result<(DoctorReport, Vec<(String, Duration)>)> {
     let data = store.join("data");
     let config = Config::load(store);
 
@@ -180,28 +192,46 @@ pub fn doctor(store: &Path, opts: &DoctorOptions, actor: &str, now: &str) -> Res
         crate::store::refuse_unfinished_merge(&data)?;
     }
 
-    let mut checks: Vec<Check> = vec![
-        layout_check(&data, &config),
-        ontology_check(&data, opts.fix),
-        git_config_check(&data, opts.fix),
-        merge_state_check(&data),
-        symlinks_check(&data),
-    ];
+    let mut checks: Vec<Check> = Vec::new();
+    let mut timings: Vec<(String, Duration)> = Vec::new();
+
+    let started = Instant::now();
+    let layout = layout_check(&data, &config);
+    push_timed(&mut checks, &mut timings, started, layout);
+
+    let started = Instant::now();
+    let ontology = ontology_check(&data, opts.fix);
+    push_timed(&mut checks, &mut timings, started, ontology);
+
+    let started = Instant::now();
+    let git_config = git_config_check(&data, opts.fix);
+    push_timed(&mut checks, &mut timings, started, git_config);
+
+    let started = Instant::now();
+    let merge_state = merge_state_check(&data);
+    push_timed(&mut checks, &mut timings, started, merge_state);
+
+    let started = Instant::now();
+    let symlinks = symlinks_check(&data);
+    push_timed(&mut checks, &mut timings, started, symlinks);
 
     // The sidecar check and the read-only open are the same act. A missing
     // `.relate/` is reported here and rebuilt only with `--fix`.
-    let (sidecar, opened) = sidecar_check(&data, opts.fix, &deadline);
-    checks.push(sidecar);
+    let started = Instant::now();
+    let (sidecar, opened, open_failure) = sidecar_check(&data, opts.fix, &deadline);
+    push_timed(&mut checks, &mut timings, started, sidecar);
 
     let prefix = config.as_ref().ok().map(|config| config.prefix.as_str());
-    checks.push(notes_check(&data, prefix));
-
     let had_store = opened.is_some();
     let mut connection = match &opened {
         Some(store) => Some(store.connect()?),
         None => None,
     };
-    let mut graph = graph_checks(&mut connection, &data, opts.stale_days, now);
+    let started = Instant::now();
+    let notes = notes_check(&data, prefix, &mut connection, open_failure.as_ref());
+    push_timed(&mut checks, &mut timings, started, notes);
+
+    let mut graph = graph_checks(&mut connection, &data, opts.stale_days, now, &mut timings);
     drop(connection);
     if let Some(store) = opened {
         store.close()?;
@@ -230,10 +260,26 @@ pub fn doctor(store: &Path, opts: &DoctorOptions, actor: &str, now: &str) -> Res
     }
     checks.extend(graph);
 
-    checks.push(locks_check(&data));
-    checks.push(conflicts_check(store));
+    let started = Instant::now();
+    let locks = locks_check(&data);
+    push_timed(&mut checks, &mut timings, started, locks);
 
-    Ok(build_report(checks))
+    let started = Instant::now();
+    let conflicts = conflicts_check(store);
+    push_timed(&mut checks, &mut timings, started, conflicts);
+
+    Ok((build_report(checks), timings))
+}
+
+/// Record one timed check in report order.
+fn push_timed(
+    checks: &mut Vec<Check>,
+    timings: &mut Vec<(String, Duration)>,
+    started: Instant,
+    check: Check,
+) {
+    timings.push((check.check.clone(), started.elapsed()));
+    checks.push(check);
 }
 
 /// The five graph checks against one connection, in report order.
@@ -242,16 +288,30 @@ fn graph_checks(
     data: &Path,
     stale_days: i64,
     now: &str,
+    timings: &mut Vec<(String, Duration)>,
 ) -> Vec<Check> {
     vec![
-        connection_check("links", connection, |conn| links_check(conn, data)),
-        connection_check("graph", connection, graph_check),
-        connection_check("claims", connection, claims_check),
-        connection_check("stale_claims", connection, |conn| {
+        timed_graph_check(connection, timings, "links", |conn| links_check(conn, data)),
+        timed_graph_check(connection, timings, "graph", graph_check),
+        timed_graph_check(connection, timings, "claims", claims_check),
+        timed_graph_check(connection, timings, "stale_claims", |conn| {
             stale_claims_check(conn, stale_days, now)
         }),
-        connection_check("orphans", connection, orphans_check),
+        timed_graph_check(connection, timings, "orphans", orphans_check),
     ]
+}
+
+/// Run one graph check and record how long it took.
+fn timed_graph_check(
+    connection: &mut Option<Connection>,
+    timings: &mut Vec<(String, Duration)>,
+    name: &str,
+    check: impl FnOnce(&mut Connection) -> Result<Check>,
+) -> Check {
+    let started = Instant::now();
+    let result = connection_check(name, connection, check);
+    timings.push((result.check.clone(), started.elapsed()));
+    result
 }
 
 /// True for the three checks section 7 repairs through the validation rules.
@@ -278,7 +338,8 @@ fn validation_fix(
 
     let opened = open_store(data, OpenMode::ReadOnly)?;
     let mut connection = Some(opened.connect()?);
-    let mut after = graph_checks(&mut connection, data, stale_days, now);
+    let mut ignored = Vec::new();
+    let mut after = graph_checks(&mut connection, data, stale_days, now, &mut ignored);
     drop(connection);
     opened.close()?;
     for check in &mut after {
@@ -636,7 +697,45 @@ fn compare_vault_file(data: &Path, name: &str, want: &str, problems: &mut Vec<St
 /// Without `fix` a missing or unreadable `.relate/` is reported and never
 /// rebuilt. With `fix` the cache is deleted and rebuilt from the notes by a
 /// writable open (`.relate/` holds no note file).
-fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Option<Store>) {
+/// Why the sidecar's one read-only open did not give doctor a store.
+#[derive(Debug, Clone)]
+enum OpenFailure {
+    NoSidecar,
+    Locked,
+    Parse(String),
+    Other,
+}
+
+impl OpenFailure {
+    /// The short reason a skipped loaded-node comparison prints.
+    fn reason(&self) -> &'static str {
+        match self {
+            OpenFailure::NoSidecar => "no sidecar",
+            OpenFailure::Locked => "locked",
+            OpenFailure::Parse(_) => "parse error",
+            OpenFailure::Other => "open failed",
+        }
+    }
+}
+
+/// Classify a failed store open: a `malformed` relate failure is a note parse
+/// failure (whose message usually names the note), a lock is `Busy`, anything
+/// else is another open failure.
+fn classify_open_failure(err: &Error) -> OpenFailure {
+    match err {
+        Error::Busy(_) => OpenFailure::Locked,
+        Error::Unexpected(message) if message.contains("malformed") => {
+            OpenFailure::Parse(message.clone())
+        }
+        _ => OpenFailure::Other,
+    }
+}
+
+fn sidecar_check(
+    data: &Path,
+    fix: bool,
+    deadline: &LockDeadline,
+) -> (Check, Option<Store>, Option<OpenFailure>) {
     let missing = !data.join(".relate").is_dir();
     if !fix {
         if missing {
@@ -650,6 +749,7 @@ fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Opt
                     ),
                 ),
                 None,
+                Some(OpenFailure::NoSidecar),
             );
         }
         return open_read_only_check(data);
@@ -664,6 +764,7 @@ fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Opt
                         "the .relate sidecar is present and the store opens read-only".to_string(),
                     ),
                     Some(store),
+                    None,
                 );
             }
             // A store some other process holds open is not a broken sidecar:
@@ -679,12 +780,14 @@ fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Opt
                         ),
                     ),
                     None,
+                    Some(OpenFailure::Locked),
                 );
             }
             Err(_) => {}
         }
     }
     if let Err(err) = rebuild_sidecar(data, deadline) {
+        let failure = classify_open_failure(&err);
         return (
             Check::new(
                 "sidecar",
@@ -696,9 +799,10 @@ fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Opt
                 ),
             ),
             None,
+            Some(failure),
         );
     }
-    let (mut check, store) = open_read_only_check(data);
+    let (mut check, store, failure) = open_read_only_check(data);
     if store.is_some() && check.status == CheckStatus::Ok {
         check.message = format!(
             "the .relate sidecar at {} was rebuilt from the notes by `doctor --fix`",
@@ -706,11 +810,11 @@ fn sidecar_check(data: &Path, fix: bool, deadline: &LockDeadline) -> (Check, Opt
         );
         check.fixed = true;
     }
-    (check, store)
+    (check, store, failure)
 }
 
 /// The `sidecar` check over a read-only open of the store.
-fn open_read_only_check(data: &Path) -> (Check, Option<Store>) {
+fn open_read_only_check(data: &Path) -> (Check, Option<Store>, Option<OpenFailure>) {
     match open_store(data, OpenMode::ReadOnly) {
         Ok(store) => (
             Check::new(
@@ -719,6 +823,7 @@ fn open_read_only_check(data: &Path) -> (Check, Option<Store>) {
                 "the .relate sidecar is present and the store opens read-only".to_string(),
             ),
             Some(store),
+            None,
         ),
         Err(err) => (
             Check::new(
@@ -731,6 +836,7 @@ fn open_read_only_check(data: &Path) -> (Check, Option<Store>) {
                 ),
             ),
             None,
+            Some(classify_open_failure(&err)),
         ),
     }
 }
@@ -789,39 +895,63 @@ fn symlinks_check(data: &Path) -> Check {
     }
 }
 
-/// `notes`: every note parses, every id matches its label shape and no two
-/// names collide case-insensitively in a label directory. The check reads the
-/// work tree only; it needs no connection, so it runs even when the store does
-/// not open.
-fn notes_check(data: &Path, prefix: Option<&str>) -> Check {
+/// `notes`: every note parses, every id matches its label shape, no two names
+/// collide case-insensitively in a label directory and every note file is
+/// among the nodes the read-only open loaded. It reuses the one read-only open
+/// the `sidecar` check already made, so a healthy store does no per-note relate
+/// open; only a note the cheap pass flags (conflict markers in its bytes) falls
+/// back to [`read_note`]. A note that makes the store fail to open is named in
+/// the check's error; a non-parse open failure still runs the listing checks
+/// and warns that the loaded-node comparison was skipped.
+fn notes_check(
+    data: &Path,
+    prefix: Option<&str>,
+    connection: &mut Option<Connection>,
+    open_failure: Option<&OpenFailure>,
+) -> Check {
     let mut problems: Vec<String> = Vec::new();
     let mut parsed = 0usize;
     let mut seen = 0usize;
+    let mut skip_reason: Option<&'static str> = None;
+
+    let mut listings: Vec<(&str, Vec<String>)> = Vec::new();
     for label in NOTE_LABELS {
+        match note_files(data, label) {
+            Ok(files) => listings.push((label, files)),
+            Err(err) => problems.push(err.message().to_string()),
+        }
+    }
+
+    if connection.is_none() {
+        match open_failure {
+            Some(OpenFailure::Parse(detail)) => {
+                if let Some(rel) = note_named_in(detail, &listings) {
+                    problems.push(format!("unparseable note {rel}: {detail}"));
+                } else if let Some((rel, err)) = find_first_unparseable(data, &listings) {
+                    problems.push(format!("unparseable note {rel}: {}", err.message()));
+                } else {
+                    problems.push(format!("the store did not open read-only: {detail}"));
+                }
+            }
+            Some(failure) => skip_reason = Some(failure.reason()),
+            None => skip_reason = Some("the store did not open"),
+        }
+    }
+
+    for (label, files) in &listings {
         let directory = data.join(label);
-        let files = match note_files(data, label) {
-            Ok(files) => files,
-            Err(err) => {
-                problems.push(err.message().to_string());
-                continue;
-            }
+        let collision_files = collect_case_collisions(label, files, &mut problems);
+        let loaded: Option<BTreeSet<String>> = match connection.as_mut() {
+            Some(conn) => match node_names(conn, label) {
+                Ok(names) => Some(names.into_iter().collect()),
+                Err(err) => {
+                    problems.push(format!("cannot check notes: {}", err.message()));
+                    None
+                }
+            },
+            None => None,
         };
-        let mut by_lowercase: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for file_name in &files {
-            by_lowercase
-                .entry(file_name.to_lowercase())
-                .or_default()
-                .push(file_name.clone());
-        }
-        for group in by_lowercase.values() {
-            if group.len() > 1 {
-                problems.push(format!(
-                    "case-only collision in {label}: {}",
-                    group.join(", ")
-                ));
-            }
-        }
-        for file_name in &files {
+        for file_name in files {
             seen += 1;
             let name = &file_name[..file_name.len() - ".md".len()];
             if let Some(prefix) = prefix {
@@ -830,21 +960,122 @@ fn notes_check(data: &Path, prefix: Option<&str>) -> Check {
                 }
             }
             let rel = format!("{label}/{file_name}");
-            match read_note(&directory.join(file_name), Path::new(&rel)) {
-                Ok(_) => parsed += 1,
-                Err(err) => problems.push(format!("unparseable note {rel}: {}", err.message())),
+            if let Some(loaded) = &loaded {
+                if !collision_files.contains(file_name) && !loaded.contains(name) {
+                    problems.push(format!("note {rel} was not loaded by the store open"));
+                }
+            }
+            let path = directory.join(file_name);
+            match std::fs::read(&path) {
+                Ok(bytes) if has_conflict_markers(&bytes) => {
+                    match read_note(&path, Path::new(&rel)) {
+                        Ok(_) => parsed += 1,
+                        Err(err) => {
+                            problems.push(format!("unparseable note {rel}: {}", err.message()))
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if loaded.as_ref().is_some_and(|loaded| loaded.contains(name)) {
+                        parsed += 1;
+                    }
+                }
+                Err(err) => problems.push(format!("cannot read note {rel}: {err}")),
             }
         }
     }
-    if problems.is_empty() {
+    let skip = skip_reason.map(|reason| format!("loaded-node comparison skipped ({reason})"));
+    if !problems.is_empty() {
+        if let Some(skip) = skip {
+            problems.push(skip);
+        }
+        Check::new("notes", CheckStatus::Error, problems.join("; "))
+    } else if let Some(skip) = skip {
+        Check::new(
+            "notes",
+            CheckStatus::Warn,
+            format!("listed {seen} note(s); ids and case are clean; {skip}"),
+        )
+    } else {
         Check::new(
             "notes",
             CheckStatus::Ok,
             format!("{parsed} of {seen} note(s) parse; ids and case are clean"),
         )
-    } else {
-        Check::new("notes", CheckStatus::Error, problems.join("; "))
     }
+}
+
+/// The note path in `detail` when relate's open failure names one of the
+/// listing's notes; the longest match wins so a path that is a suffix of
+/// another never shadows it.
+fn note_named_in(detail: &str, listings: &[(&str, Vec<String>)]) -> Option<String> {
+    let mut named: Option<String> = None;
+    for (label, files) in listings {
+        for file_name in files {
+            let rel = format!("{label}/{file_name}");
+            if !detail.contains(&rel) {
+                continue;
+            }
+            let better = match &named {
+                Some(existing) => rel.len() > existing.len(),
+                None => true,
+            };
+            if better {
+                named = Some(rel);
+            }
+        }
+    }
+    named
+}
+
+/// The slow path of a parse open failure whose message names no note: try
+/// `read_note` on the listing's notes until one fails. Only a broken store
+/// reaches this.
+fn find_first_unparseable(
+    data: &Path,
+    listings: &[(&str, Vec<String>)],
+) -> Option<(String, Error)> {
+    for (label, files) in listings {
+        let directory = data.join(label);
+        for file_name in files {
+            let rel = format!("{label}/{file_name}");
+            if let Err(err) = read_note(&directory.join(file_name), Path::new(&rel)) {
+                return Some((rel, err));
+            }
+        }
+    }
+    None
+}
+
+/// Record every case-only collision among one label directory's note file
+/// names, keeping the sorted file order in the message, and return the names
+/// in a collision so the loaded-node comparison skips them (relate loads both
+/// files as one node).
+fn collect_case_collisions(
+    label: &str,
+    files: &[String],
+    problems: &mut Vec<String>,
+) -> BTreeSet<String> {
+    let mut by_lowercase: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file_name in files {
+        by_lowercase
+            .entry(file_name.to_lowercase())
+            .or_default()
+            .push(file_name.clone());
+    }
+    let mut collided = BTreeSet::new();
+    for group in by_lowercase.values() {
+        if group.len() > 1 {
+            for file_name in group {
+                collided.insert(file_name.clone());
+            }
+            problems.push(format!(
+                "case-only collision in {label}: {}",
+                group.join(", ")
+            ));
+        }
+    }
+    collided
 }
 
 /// `links`: no stub node (a node with no note file), no edge whose target is a
@@ -1313,6 +1544,121 @@ mod tests {
     }
 
     static NEXT_STORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn issue_note(name: &str, title: &str) -> String {
+        format!(
+            "---\ntype: Issue\nname: {name}\ntitle: {title}\nstatus: open\npriority: 2\n\
+             created_at: 2026-01-01T00:00:00.000Z\nupdated_at: 2026-01-01T00:00:00.000Z\n\
+             created_by: ada\n---\n"
+        )
+    }
+
+    fn vault_with_notes(tag: &str, notes: &[(&str, String)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rbd-doctor-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_STORE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the store dir");
+        std::fs::write(data.join(ONTOLOGY_FILE), DATA_ONTOLOGY).expect("write ontology");
+        for (rel, content) in notes {
+            let path = data.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create label dir");
+            }
+            std::fs::write(&path, content).expect("write note");
+        }
+        data
+    }
+
+    #[test]
+    fn case_only_names_collide_in_lowercase() {
+        let mut problems = Vec::new();
+        let collided = collect_case_collisions(
+            "Issue",
+            &[
+                "RBD-AAAA.md".to_string(),
+                "other.md".to_string(),
+                "rbd-aaaa.md".to_string(),
+            ],
+            &mut problems,
+        );
+        assert_eq!(
+            problems,
+            vec!["case-only collision in Issue: RBD-AAAA.md, rbd-aaaa.md"]
+        );
+        assert!(collided.contains("RBD-AAAA.md"), "{collided:?}");
+        assert!(collided.contains("rbd-aaaa.md"), "{collided:?}");
+        assert!(!collided.contains("other.md"), "{collided:?}");
+        let mut clean = Vec::new();
+        let no_collision = collect_case_collisions(
+            "Issue",
+            &["rbd-aaaa.md".to_string(), "rbd-bbbb.md".to_string()],
+            &mut clean,
+        );
+        assert!(clean.is_empty(), "{clean:?}");
+        assert!(no_collision.is_empty(), "{no_collision:?}");
+    }
+
+    #[test]
+    fn a_healthy_store_runs_no_per_note_read_note() {
+        let data = vault_with_notes(
+            "healthy",
+            &[
+                ("Issue/rbd-aaaa.md", issue_note("rbd-aaaa", "One")),
+                ("Issue/rbd-bbbb.md", issue_note("rbd-bbbb", "Two")),
+            ],
+        );
+        open_store(&data, OpenMode::Writable)
+            .expect("build the sidecar")
+            .close()
+            .expect("close writable");
+        let opened = open_store(&data, OpenMode::ReadOnly).expect("open read-only");
+        let mut connection = Some(opened.connect().expect("connect"));
+        crate::driver::reset_read_note_calls();
+        let check = notes_check(&data, Some("rbd"), &mut connection, None);
+        let calls = crate::driver::read_note_calls();
+        drop(connection);
+        opened.close().expect("close read-only");
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+        assert_eq!(calls, 0, "notes_check called read_note {calls} times");
+        let _ = std::fs::remove_dir_all(data.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn a_parse_open_failure_without_a_named_note_falls_back_to_read_note() {
+        let data = vault_with_notes(
+            "parse-fallback",
+            &[
+                ("Issue/rbd-aaaa.md", issue_note("rbd-aaaa", "One")),
+                ("Issue/rbd-bbbb.md", issue_note("rbd-bbbb", "Two")),
+            ],
+        );
+        open_store(&data, OpenMode::Writable)
+            .expect("build the sidecar")
+            .close()
+            .expect("close writable");
+        std::fs::write(
+            data.join("Issue/rbd-bbbb.md"),
+            "---\ntitle: Broken: title\n---\n",
+        )
+        .expect("write the unparseable note");
+        let failure = OpenFailure::Parse("folder codec 'markdown': malformed: unnamed".to_string());
+        let mut connection = None;
+        crate::driver::reset_read_note_calls();
+        let check = notes_check(&data, Some("rbd"), &mut connection, Some(&failure));
+        let calls = crate::driver::read_note_calls();
+        assert_eq!(check.status, CheckStatus::Error, "{check:?}");
+        assert!(
+            check.message.contains("Issue/rbd-bbbb.md"),
+            "{:?}",
+            check.message
+        );
+        assert!(calls > 0, "the parse fallback did not call read_note");
+        let _ = std::fs::remove_dir_all(data.parent().expect("temp root"));
+    }
 
     #[test]
     fn a_store_without_config_reports_a_layout_error() {

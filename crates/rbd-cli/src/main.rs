@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
     create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
-    doctor_conflicts, export_lines, forget, git_user_name, init_store, list_comments, list_gates,
-    list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
+    doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
+    list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
     sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
@@ -1123,7 +1123,20 @@ fn cmd_doctor(cli: &Cli, fix: bool, stale_days: i64) -> Result<u8, Error> {
     let options = DoctorOptions { fix, stale_days };
     let actor = actor(cli);
     let now = now_rfc3339_millis();
-    let report = doctor(&where_out.store, &options, &actor, &now)?;
+    let report = if std::env::var_os("RBD_DOCTOR_TIMINGS").is_some() {
+        let (report, timings) = doctor_timed(&where_out.store, &options, &actor, &now)?;
+        for (name, elapsed) in &timings {
+            eprintln!("doctor {name}: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+        }
+        let total: std::time::Duration = timings.iter().map(|(_, elapsed)| *elapsed).sum();
+        eprintln!(
+            "doctor checks total: {:.3} ms",
+            total.as_secs_f64() * 1000.0
+        );
+        report
+    } else {
+        doctor(&where_out.store, &options, &actor, &now)?
+    };
     if cli.json {
         println!("{}", Envelope::success(&report).to_json());
     } else {
