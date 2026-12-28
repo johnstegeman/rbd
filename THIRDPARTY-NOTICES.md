@@ -7494,7 +7494,7 @@ Applies to: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windo
    See the License for the specific language governing permissions and
    limitations under the License.
 
-### BSD-2-Clause
+### BSD-2-Clause OR Apache-2.0 OR MIT
 
 Applies to: zerocopy 0.8.66
 

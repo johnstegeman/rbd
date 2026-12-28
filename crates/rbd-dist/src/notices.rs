@@ -336,20 +336,36 @@ fn canonical_text(identifier: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `text` carries the body of the licence family `identifier`. A pointer
-/// notice (naming the real files in a subdirectory) and a one-line stub are rejected.
+/// The body markers that prove a text carries a licence family's body rather than a
+/// pointer notice or a one-line stub. Each outer entry is one acceptable alternative;
+/// every marker in an inner slice must appear (case-insensitive). `None` for licence
+/// identifiers with no distinct marker (SPDX exceptions). Shared with the tests.
+pub fn licence_body_markers(identifier: &str) -> Option<&'static [&'static [&'static str]]> {
+    match identifier {
+        "Apache-2.0" => Some(&[&["Apache License", APACHE_BODY_MARKER]]),
+        "MIT" | "MIT-0" => Some(&[&["Permission is hereby granted"]]),
+        "BSD-2-Clause" => Some(&[&["Redistribution and use in source and binary forms"]]),
+        "Unicode-3.0" => Some(&[
+            &["UNICODE LICENSE V3"],
+            &["COPYRIGHT AND PERMISSION NOTICE"],
+        ]),
+        "BSL-1.0" => Some(&[&["Boost Software License", "Permission is hereby granted"]]),
+        "Zlib" => Some(&[&["altered source versions"]]),
+        "Unlicense" => Some(&[&["free and unencumbered software"]]),
+        _ => None,
+    }
+}
+
+/// Whether `text` carries the body of the licence family `identifier`.
 fn carries_body(identifier: &str, text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    match identifier {
-        "Apache-2.0" => text.contains("Apache License") && text.contains(APACHE_BODY_MARKER),
-        "MIT" | "MIT-0" => text.contains("Permission is hereby granted"),
-        "BSD-2-Clause" => text.contains("Redistribution and use in source and binary forms"),
-        "Unicode-3.0" => lower.contains("unicode") && lower.contains("license"),
-        "BSL-1.0" => text.contains("Boost Software License"),
-        "Zlib" => lower.contains("altered source versions") || lower.contains("zlib license"),
-        "Unlicense" => lower.contains("free and unencumbered software"),
-        _ => false,
-    }
+    licence_body_markers(identifier).is_some_and(|alternatives| {
+        alternatives.iter().any(|markers| {
+            markers
+                .iter()
+                .all(|marker| lower.contains(&marker.to_ascii_lowercase()))
+        })
+    })
 }
 
 /// The licence text for the family `identifier` shipped beside a crate's `Cargo.toml`,

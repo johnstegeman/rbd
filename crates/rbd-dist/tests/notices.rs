@@ -85,22 +85,6 @@ fn licence_identifiers(expression: &str) -> Vec<String> {
     out
 }
 
-/// The body markers that prove a section carries a family's licence rather than a
-/// pointer notice or a one-line stub. `None` for identifiers with no distinct marker
-/// (SPDX exceptions), which any section naming the crate covers.
-fn body_markers(identifier: &str) -> Option<Vec<&'static str>> {
-    match identifier {
-        "Apache-2.0" => Some(vec!["Apache License", APACHE_BODY]),
-        "MIT" | "MIT-0" => Some(vec!["Permission is hereby granted"]),
-        "BSD-2-Clause" => Some(vec!["Redistribution and use in source and binary forms"]),
-        "Unicode-3.0" => Some(vec!["unicode", "license"]),
-        "BSL-1.0" => Some(vec!["Boost Software License"]),
-        "Zlib" => Some(vec!["altered source versions"]),
-        "Unlicense" => Some(vec!["free and unencumbered software"]),
-        _ => None,
-    }
-}
-
 const APACHE_BODY: &str = "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION";
 
 #[test]
@@ -170,13 +154,15 @@ fn every_licence_family_has_its_text() {
         let user = format!("{name} {version}");
         let bodies = section_bodies(&sections, &user);
         for identifier in licence_identifiers(licence) {
-            match body_markers(&identifier) {
-                Some(markers) => {
+            match rbd_dist::notices::licence_body_markers(&identifier) {
+                Some(alternatives) => {
                     let found = bodies.iter().any(|body| {
                         let lower = body.to_ascii_lowercase();
-                        markers
-                            .iter()
-                            .all(|marker| lower.contains(&marker.to_ascii_lowercase()))
+                        alternatives.iter().any(|markers| {
+                            markers
+                                .iter()
+                                .all(|marker| lower.contains(&marker.to_ascii_lowercase()))
+                        })
                     });
                     assert!(
                         found,
