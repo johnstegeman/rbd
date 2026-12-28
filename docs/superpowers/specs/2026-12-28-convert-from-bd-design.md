@@ -92,6 +92,19 @@ validate and sync exactly like hand-made data.
    counted under `notes.extra_parent`. A child that already has a `PARENT_OF` parent in the
    store (from an earlier run) keeps it, and new candidate edges become `RELATED` the same way;
    existing edges are never modified.
+10. **Validation hash floor of 3 for existing ids (ruling 2026-12-28, contract section 3a).**
+    bd's default ids have a 3-character hash (`bd-lci`) while rbd mints at least 4
+    (`MIN_HASH_LEN`, ADR 0005). The two are separated: `ids::label_shape_reason` — the shape
+    check used by `validate_store` rule 6, doctor's notes check and the conversion preflight —
+    accepts a hash of 3 or more, through a separate named constant for the validation floor;
+    `MIN_HASH_LEN = 4` stays for minting and ADR 0005 is unchanged. It applies to Issue and Wisp
+    validation alike (dotted children count the hash before the `.n` suffix, as now). Preflight
+    `bad_id` uses `label_shape_reason` itself, so preflight and doctor can never disagree; a hash
+    under 3 is still a `bad_id` problem. Tests: `bd-lci` validates, a 2-character hash fails,
+    every id rbd mints is still at least 4 characters, the real bd fixture converts with no
+    `bad_id` problems and doctor reports no errors afterwards, and sync's validation of a
+    converted store appends no `bad_id` record. Id resolution is not widened: `show bd-lci`
+    works, and the bare hash `lci` resolves too (exact bare-hash match, no floor).
 9. **Builder checks (contract section 13).** Dotted child ids pass the prefix check without a
    store lookup; `gate-<8>` and `cmt-<8>` pass `validate_id` and the shape check; the stored
    timestamp format is `time::format_rfc3339_millis`; no label rule rejects a colon and relate's
@@ -275,6 +288,10 @@ run, source, sync, Windows, scale), plus:
   check stays `Ok`; a two-clone sync of the converted fixture has zero conflicts.
 - `--skip-invalid`: exit 0, the dropped records stay in `problems`, and the last text line is
   `converted (N records dropped); run rbd sync to publish`.
+- Validation floor of 3 for existing ids: `bd-lci` validates under `label_shape_reason`, a
+  2-character hash fails, ids rbd mints stay at least 4 characters, the real bd fixture converts
+  with zero `bad_id` problems and doctor reports no errors, sync validation of a converted store
+  appends no `bad_id` record, and `show bd-lci` (and the bare hash `lci`) resolves.
 - `--from`: missing file exit 3; unreadable file exit 1 with the path and the OS error in
   `error.details`.
 - `--report`: existing path exit 2 before any read or write (also in `--dry-run`); the file is

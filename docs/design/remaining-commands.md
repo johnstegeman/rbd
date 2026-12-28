@@ -30,7 +30,7 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 
 The digest a Gate or Comment id is cut from includes the attempt counter: a colliding id retries with a new nonce and the next attempt inside the transaction, so the two attempts cannot hash to the same 8 characters.
 
-- Validation (`bad_id`) checks an `Issue` or `Wisp` id against the ADR 0005 floor (`MIN_HASH_LEN`, 4) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
+- Validation (`bad_id`) checks an `Issue` or `Wisp` id against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
 
 - Text arguments that take free text accept `-` for "read stdin" (UTF-8, trailing newline kept as given).
 - Comments, gates, wisps and memories reuse the sync rules unchanged (ADR 0011): comments and gates have `created_at`, so a same-path add/add with differing `created_at` or `created_by` is an `id_collision`; Memory has no `created_at` and takes the scalar rule (section 2.4 of `sync.md`).

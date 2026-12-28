@@ -54,11 +54,13 @@ Problems:
 
 | Code | Condition |
 |---|---|
-| `bad_id` | The id fails `validate_id` for its label, including the store prefix check. Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
+| `bad_id` | The id fails the same shape check `doctor` and `sync` validation use (`label_shape_reason`), including the store prefix check and the validation hash floor of 3 (section 3a). Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. Preflight and `doctor` must never disagree. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
 | `duplicate_id` | The same id twice in the input. |
 | `bad_priority` | Priority outside 0 to 4. |
 | `bad_timestamp` | `created_at` missing or unparsable. |
 | `bad_text` | A memory over 2,048 bytes. Never truncated. |
+
+**3a. Hash floor (ruling 2026-12-28).** bd's default ids have a 3-character hash (`bd-lci`), while rbd mints at least 4 (ADR 0005, `MIN_HASH_LEN`). The two are separated: ids rbd mints keep the floor of 4, and the shape check that validates an existing id (`label_shape_reason`, used by `validate_store` rule 6, `doctor` and this preflight) accepts a hash of 3 or more. A converted store therefore passes `doctor`, and a hash under 3 is a `bad_id` problem. The change applies to Issue and Wisp validation alike and to nothing that mints ids.
 
 Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem.
 
