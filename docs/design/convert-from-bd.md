@@ -30,9 +30,9 @@ rbd convert-from-bd [--from <file|->] [--bd-dir <path>] [--dry-run] [--skip-inva
 - The command is available in the CLI only. It is not an MCP tool (a migration is a human action).
 - The store is resolved as for every other command. A missing store is exit 3 (`rbd init` first). The store's `config.yaml` prefix decides which bd ids are valid (section 3).
 
-Output (text): the counts block of section 8, then one line per problem class with the first five ids and `(+n more)`. `--json`: the envelope with `data` set to the report object of section 8.
+Output (text): the counts block of section 8, then one line per problem class with the first five ids and `(+n more)`. `--json`: the envelope with `data` set to the report object of section 8. When preflight fails (exit 6) the report is still printed — with `--json`, a success envelope carrying the report, as `rbd doctor` does — and `--report` is still written; nothing is written to the store.
 
-Exit codes: 0 converted (or dry-run complete), also when records were skipped by design; 2 usage (bd missing, bad flags, empty input); 5 busy; 6 preflight validation failure (nothing written); 1 unexpected. No new exit codes or error codes.
+Exit codes: 0 converted (or dry-run complete), also when records were skipped by design or by `--skip-invalid`; 2 usage (bd missing, bad flags, empty input, an existing `--report` path); 3 missing store or missing `--from` file; 5 busy; 6 preflight validation failure (nothing written); 1 unexpected. No new exit codes or error codes.
 
 ## 2. Reading the export
 
@@ -54,7 +54,7 @@ Problems:
 
 | Code | Condition |
 |---|---|
-| `bad_id` | The id fails `validate_id` for its label, including the store prefix check. The report names the prefixes found in the export and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
+| `bad_id` | The id fails `validate_id` for its label, including the store prefix check. Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
 | `duplicate_id` | The same id twice in the input. |
 | `bad_priority` | Priority outside 0 to 4. |
 | `bad_timestamp` | `created_at` missing or unparsable. |
@@ -160,7 +160,7 @@ Wisp ids are **minted**, not kept: bd wisp ids (`bd-wisp-...`) do not have the r
 
 **Comments.** Each bd comment on a converted Issue becomes an rbd `Comment`: `name` `cmt-<8>` cut from the SHA-256 of (`"convert-from-bd"`, issue id, bd comment id), `author` and `created_at` from bd, the text as the body, an `ON` edge to the issue. Comments on wisps, skipped issues and gates are dropped and counted. An empty text is dropped and counted.
 
-**Memories.** For each memory line: the key is kept when it matches `^[a-z0-9]+(-[a-z0-9]+)*$` and is at most 60 characters. Otherwise the key is derived as `remember` derives one (lowercase, runs of other characters to one dash, truncated at 58 characters, collision suffix `-2` to `-9`), counted under `notes.memory_key_changed` with old and new keys in the report. An existing memory with that key is never changed: same text is a no-op (counted as skipped-existing), different text is a skip and is listed under `conflicts`. Over 2,048 bytes is a preflight problem (`bad_text`).
+**Memories.** For each memory line: the key is kept when it matches `^[a-z0-9]+(-[a-z0-9]+)*$` and is at most 60 characters. Otherwise the key is derived as `remember` derives one (lowercase, runs of other characters to one dash, truncated at 58 characters, collision suffix `-2` to `-9`), counted under `notes.memory_key_changed` with old and new keys in the report. A memory is written through the same writer `remember` uses, with no `updated_at` (bd memory lines carry no timestamp and no "now" is invented). An existing memory with that key is never changed: same text is a no-op (counted as skipped-existing), different text is a skip and is listed under `conflicts`. Over 2,048 bytes is a preflight problem (`bad_text`).
 
 **Report** (`--json` `data`, also the text counts):
 
@@ -173,14 +173,14 @@ Wisp ids are **minted**, not kept: bd wisp ids (`bd-wisp-...`) do not have the r
   "skipped": {"infra": {"total": 0, "by_type": {}}, "orphan_gates": [], "unknown_type": 0},
   "gates": {"by_await_type": {}},
   "dropped": {"edges": {"dangling": 0, "wisp": 0, "identity": 0, "self": 0, "duplicate": 0}, "fields": {}, "labels": 0, "comments": 0},
-  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": []},
+  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": [], "empty_title": 0},
   "templates": 0,
   "problems": [{"code": "bad_id", "id": "...", "detail": "..."}],
-  "conflicts": []
+  "conflicts": [{"key": "...", "detail": "..."}]
 }
 ```
 
-Maps are keyed by the observed value and sorted; arrays are sorted by id. The report is deterministic for one input and one store state.
+Maps are keyed by the observed value and sorted. Arrays are sorted: `problems` by code then id, `orphan_gates` by id, `cycle_downgraded` by edge text, `memory_key_changed` by old then new key, `conflicts` by key. A `conflicts` entry is `{"key": "<memory key>", "detail": "..."}` (an existing memory has different text); a `cycle_downgraded` entry is an edge-text string like `"BLOCKS bd-a -> bd-b"`. `source.prefixes` is the sorted set of prefixes seen on Issue-classified records (never wisps or gates). The report is deterministic for one input and one store state.
 
 ## 9. Writing, idempotence, atomicity
 
@@ -188,7 +188,7 @@ Maps are keyed by the observed value and sorted; arrays are sorted by id. The re
 - **Existing ids are skipped, never modified**: an Issue or Wisp whose id already exists, a Gate or Comment whose derived id already exists, an edge already present, a memory key already present. A re-run after more bd work adds only what is new. This is deliberately not a merge: an issue edited in bd after the first conversion is not updated in rbd. Re-converting after rbd-side changes is safe; re-converting to pick up bd-side edits is not supported (convert into a fresh store instead).
 - An edge whose endpoint exists only in the store from an earlier run is valid (the target is looked up in the store as well as the plan).
 - Creation order inside the transaction: issues and wisps, then gates and comments, then edges, then memories. `updated_at` and all timestamps are the bd values, never "now": a converted issue sorts and merges exactly as the bd data says. No converted note gets a "now" timestamp.
-- The command never writes outside the store, never runs `rbd sync`, and never touches git or jj. The report says the next step in its last text line: `converted; run rbd sync to publish`. No version-control step is prescribed in this document or in the command's output beyond that line.
+- The command never writes outside the store, never runs `rbd sync`, and never touches git or jj. The report says the next step in its last text line: `converted; run rbd sync to publish`, or `converted (<N> records dropped); run rbd sync to publish` when `--skip-invalid` dropped N records. No version-control step is prescribed in this document or in the command's output beyond that line.
 - Windows: `bd` is run by name (`bd`, `bd.exe`), paths use the platform separator, and the export is read as UTF-8 with a leading BOM tolerated.
 
 ## 10. Spec and doc changes
