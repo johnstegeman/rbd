@@ -996,3 +996,118 @@ fn doctor_reports_no_errors_after_conversion() {
         .expect("the notes check");
     assert_eq!(notes.status, CheckStatus::Ok, "{notes:?}");
 }
+
+/// One `blocks` dependency object: `dependent` depends on `blocker`, so bd
+/// means the blocker blocks the dependent.
+fn blocks_dependency(dependent: usize, blocker: usize) -> String {
+    let dependent_id = format!("bd-{dependent:04}");
+    let blocker_id = format!("bd-{blocker:04}");
+    format!(
+        concat!(
+            r#"{{"issue_id":"{}","depends_on_id":"{}","type":"blocks","#,
+            r#""created_at":"2026-01-01T00:00:00Z","created_by":"perf","metadata":"{{}}"}}"#
+        ),
+        dependent_id, blocker_id
+    )
+}
+
+/// The scale probe's export: 2,000 issues (`bd-0000` .. `bd-1999`) and 3,000
+/// `blocks` edges. Every edge points from a lower id to a higher one, so the
+/// graph has no cycle for the cycle rule to downgrade. bd stores every edge on
+/// the dependent issue.
+fn scale_export_2000() -> String {
+    let mut out = String::new();
+    for dependent in 0..2000usize {
+        let mut dependencies: Vec<String> = Vec::new();
+        // Every issue but the first depends on its predecessor: 1,999 edges.
+        if dependent >= 1 {
+            dependencies.push(blocks_dependency(dependent, dependent - 1));
+        }
+        // The first 1,001 dependents also depend on the issue before that:
+        // 1,001 more, 3,000 in all.
+        if (2..=1002).contains(&dependent) {
+            dependencies.push(blocks_dependency(dependent, dependent - 2));
+        }
+        let id = format!("bd-{dependent:04}");
+        out.push_str(&format!(
+            concat!(
+                r#"{{"_type":"issue","id":"{}","title":"Issue {}","#,
+                r#""status":"open","priority":2,"issue_type":"task","#,
+                r#""created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","#,
+                r#""created_by":"perf","dependencies":[{}]}}"#
+            ),
+            id,
+            dependent,
+            dependencies.join(",")
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+/// The planning budget: the dry run reads, parses, maps and preflights the
+/// 2,000 issues and 3,000 edges and writes nothing, so it times the work this
+/// conversion's own code does (the read, the edge rules, the cycle rule).
+const PLAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The conversion budget: relate writes one note file per changed note at
+/// checkpoint, each with a durable write around the rename (ADR 0001: about
+/// 9.5 ms per note on APFS, about 0.9 ms on Linux), so 2,000 notes cost about
+/// 20 s on macOS before this crate's code has run. The budget leaves room for
+/// that floor; the dry run above guards the rest.
+const CONVERT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[test]
+#[ignore = "slow (2,000 issues); run with `mise run perf-convert`"]
+fn perf_convert_2000_issues() {
+    let (_store, data) = convert_store("perf-convert");
+    let input = temp_input("perf-convert", &scale_export_2000());
+
+    // A dry run over the same export: the planning with no note writes.
+    let plan_started = std::time::Instant::now();
+    let dry = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(input.clone()),
+        true,
+        false,
+    ))
+    .expect("plan 2,000 issues and 3,000 edges");
+    let plan_elapsed = plan_started.elapsed();
+    eprintln!("plan_ms={}", plan_elapsed.as_millis());
+    assert!(dry.report.problems.is_empty(), "{:?}", dry.report.problems);
+    assert_eq!(dry.report.created.issues, 2_000);
+    assert_eq!(dry.report.created.edges.blocks, 3_000);
+    assert!(
+        plan_elapsed < PLAN_BUDGET,
+        "planning took {plan_elapsed:?}, over the {PLAN_BUDGET:?} budget"
+    );
+
+    // The whole conversion: the same plan, written in one transaction and
+    // checkpointed into a fresh store.
+    let started = std::time::Instant::now();
+    let outcome = convert_from_bd(&request(&data, ConvertInput::File(input), false, false))
+        .expect("convert 2,000 issues and 3,000 edges");
+    let elapsed = started.elapsed();
+
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert_eq!(outcome.report.source.records, 2_000);
+    assert_eq!(outcome.report.created.issues, 2_000);
+    assert_eq!(outcome.report.created.edges.blocks, 3_000);
+    assert!(
+        outcome.report.notes.cycle_downgraded.is_empty(),
+        "{:?}",
+        outcome.report.notes.cycle_downgraded
+    );
+
+    let convert_ms = elapsed.as_millis();
+    eprintln!("convert_ms={convert_ms}");
+    eprintln!("converting 2,000 issues and 3,000 edges took {elapsed:?}");
+    assert!(
+        elapsed < CONVERT_BUDGET,
+        "conversion took {elapsed:?}, over the {CONVERT_BUDGET:?} budget"
+    );
+}

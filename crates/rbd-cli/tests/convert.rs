@@ -1006,3 +1006,56 @@ fn two_clones_convert_and_sync_with_zero_conflicts() {
         "no wisp note is committed: {tracked}"
     );
 }
+
+/// The checkout this test binary was built in: the repository's own bd store
+/// sits in (or above) it, so `bd export` run in that directory has records.
+fn checkout_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the checkout root")
+}
+
+#[test]
+#[ignore = "needs the real bd on PATH; runs `bd export --all --include-memories` on the checkout"]
+fn converts_a_real_bd_export_dry_run() {
+    let f = Fixture::new("convert-real-bd").expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    // The checkout's own ids carry the `rbd` prefix.
+    run_as(&f, &cwd, &["init", "--local", "--prefix", "rbd"], ACTOR_A).ok();
+
+    let bd_dir = checkout_root();
+    let bd_dir_arg = bd_dir.display().to_string();
+    let run = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "convert-from-bd",
+            "--bd-dir",
+            &bd_dir_arg,
+            "--dry-run",
+        ],
+        ACTOR_A,
+    );
+    assert!(
+        run.code == 0 || run.code == 6,
+        "expected exit 0 (converted) or 6 (preflight problems), got {}\nstdout: {:?}\nstderr: {:?}",
+        run.code,
+        run.stdout,
+        run.stderr
+    );
+    let envelope = run.json();
+    assert_eq!(envelope["ok"], json!(true), "{envelope}");
+    let data = &envelope["data"];
+    assert_eq!(data["mode"], json!("dry_run"), "{envelope}");
+    assert_eq!(data["source"]["kind"], json!("bd_export"), "{envelope}");
+    assert!(
+        data["source"]["records"]
+            .as_u64()
+            .expect("the record count")
+            > 0,
+        "the checkout's bd export has records: {envelope}"
+    );
+}
