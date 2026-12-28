@@ -564,7 +564,7 @@ impl EdgeCounts {
             "PARENT_OF" => self.parent_of += 1,
             "RELATED" => self.related += 1,
             "DISCOVERED_FROM" => self.discovered_from += 1,
-            _ => {}
+            other => debug_assert!(false, "not an edge label: {other}"),
         }
     }
 }
@@ -664,11 +664,16 @@ pub struct EdgeOutcome {
     pub self_edge: usize,
     /// Edges that collapse onto one already kept (`dropped.edges.duplicate`).
     pub duplicate: usize,
-    /// Second parents downgraded to `RELATED` (`notes.extra_parent`).
+    /// Second parents downgraded to `RELATED` (`notes.extra_parent`), one
+    /// count per downgraded edge. The downgrade is counted whether or not the
+    /// downgraded `RELATED` edge then turns out to be one the store already
+    /// holds; that store hit is counted in `existing_skipped` as well.
     pub extra_parent: usize,
     /// The precedence edges downgraded to `RELATED` by the cycle rule, each
     /// named as `"<RBD TYPE> <from> -> <to>"` in the order they were walked;
-    /// the report sorts them (`notes.cycle_downgraded`).
+    /// the report sorts them (`notes.cycle_downgraded`). A downgraded edge the
+    /// store already holds is still named here and is counted in
+    /// `existing_skipped` as well.
     pub cycle_downgraded: Vec<String>,
     /// Unknown bd dependency types by name (`notes.unknown_dep_type`).
     pub unknown_dep_type: BTreeMap<String, usize>,
@@ -757,9 +762,8 @@ fn report_order(a: &WorkingEdge, b: &WorkingEdge) -> std::cmp::Ordering {
 /// already has a parent for keeps that parent — and each loser becomes
 /// `RELATED` with `bd_type: parent-child` and counts under `extra_parent`.
 /// The precedence edges then go in that walk order against `state.precedence`
-/// plus the accepted ones: an edge that would close a cycle, or repeat a
-/// precedence pair the blocking relation already holds, becomes `RELATED` with
-/// its bd type, is named in `cycle_downgraded`, and is not added to the
+/// plus the accepted ones: an edge that would close a cycle becomes `RELATED`
+/// with its bd type, is named in `cycle_downgraded`, and is not added to the
 /// precedence set. The downgraded edges are deduplicated and checked against
 /// the store again, and the result comes back sorted by `(type, from, to)`
 /// with `created` counting it by label.
@@ -913,16 +917,16 @@ fn resolve_parents(
 }
 
 /// Rule 4 of the contract: the precedence edges are added in walk order, and
-/// one that would close a cycle — or add a precedence pair the store or an
-/// earlier edge already holds — becomes `RELATED` with its bd type and is not
-/// added to the precedence set.
+/// one that would close a cycle becomes `RELATED` with its bd type and is not
+/// added to the precedence set. A pair the blocking relation already holds but
+/// that closes no cycle keeps its edge: the contract downgrades only edges
+/// that would close a cycle.
 fn resolve_cycles(
     edges: Vec<WorkingEdge>,
     state: &StoreState,
     outcome: &mut EdgeOutcome,
 ) -> Vec<WorkingEdge> {
     let mut precedence = state.precedence.clone();
-    let mut held: BTreeSet<(String, String)> = state.precedence.iter().cloned().collect();
     let mut accepted: Vec<WorkingEdge> = Vec::with_capacity(edges.len());
     for mut edge in edges {
         let Some((dep_name, bd_type)) = precedence_type(edge.type_) else {
@@ -933,14 +937,13 @@ fn resolve_cycles(
             accepted.push(edge);
             continue;
         };
-        if held.contains(&pair) || find_cycle(&precedence, &pair).is_some() {
+        if find_cycle(&precedence, &pair).is_some() {
             outcome
                 .cycle_downgraded
                 .push(format!("{} {} -> {}", edge.type_, edge.from, edge.to));
             edge.type_ = "RELATED";
             edge.bd_type = Some(bd_type.to_string());
         } else {
-            held.insert(pair.clone());
             precedence.push(pair);
         }
         accepted.push(edge);
@@ -1741,6 +1744,12 @@ mod tests {
             merge_metadata(Some(&raw), None).as_deref(),
             Some("not json")
         );
+        // A metadata value that is not a JSON object is replaced by the
+        // object holding `bd_type` alone.
+        assert_eq!(
+            merge_metadata(Some(&raw), Some("tracks")).as_deref(),
+            Some(r#"{"bd_type":"tracks"}"#)
+        );
     }
 
     #[test]
@@ -2004,6 +2013,39 @@ mod tests {
     }
 
     #[test]
+    fn a_downgraded_parent_edge_the_store_holds_is_skipped() {
+        // The second parent's downgraded RELATED edge is already in the store:
+        // the downgrade is still counted, and the store hit is counted too, so
+        // the edge is not planned twice.
+        let mut state = StoreState::default();
+        state.edges.insert((
+            "RELATED".to_string(),
+            "bd-p2".to_string(),
+            "bd-c".to_string(),
+        ));
+        let out = plan_edges(
+            &[
+                candidate("bd-c", "bd-p1", "parent-child", T1),
+                candidate("bd-c", "bd-p2", "parent-child", T2),
+            ],
+            &state,
+            &id_set(&["bd-c", "bd-p1", "bd-p2"]),
+            &id_set(&[]),
+            &id_set(&[]),
+        );
+        assert_eq!(out.extra_parent, 1);
+        assert_eq!(out.existing_skipped, 1);
+        assert_eq!(out.created.parent_of, 1);
+        assert_eq!(out.created.related, 0);
+        assert_eq!(out.edges.len(), 1);
+        assert_eq!(out.edges[0].type_, "PARENT_OF");
+        assert_eq!(
+            (out.edges[0].from.as_str(), out.edges[0].to.as_str()),
+            ("bd-p1", "bd-c")
+        );
+    }
+
+    #[test]
     fn a_cycle_against_the_store_is_downgraded() {
         let mut state = StoreState::default();
         state
@@ -2066,12 +2108,13 @@ mod tests {
 
     #[test]
     fn a_waits_for_cycle_is_found_in_precedence_order() {
-        // Both edges say bd-a precedes bd-b, so the second adds nothing to the
-        // blocking relation and is downgraded.
+        // BLOCKS bd-a -> bd-b holds the precedence pair (bd-a, bd-b); the
+        // WAITS_FOR bd-a -> bd-b edge means bd-b precedes bd-a, which closes
+        // the cycle in the blocking relation.
         let out = edge_outcome(
             &[
                 candidate("bd-b", "bd-a", "blocks", T1),
-                candidate("bd-b", "bd-a", "waits-for", T2),
+                candidate("bd-a", "bd-b", "waits-for", T2),
             ],
             &["bd-a", "bd-b"],
         );
@@ -2085,7 +2128,7 @@ mod tests {
             .expect("one RELATED edge");
         assert_eq!(
             (related.from.as_str(), related.to.as_str()),
-            ("bd-b", "bd-a")
+            ("bd-a", "bd-b")
         );
         assert_eq!(
             related.metadata.as_deref(),
@@ -2093,8 +2136,26 @@ mod tests {
         );
         assert_eq!(
             out.cycle_downgraded,
-            vec!["WAITS_FOR bd-b -> bd-a".to_string()]
+            vec!["WAITS_FOR bd-a -> bd-b".to_string()]
         );
+    }
+
+    #[test]
+    fn a_repeated_precedence_pair_is_not_a_cycle() {
+        // Both edges say bd-a precedes bd-b: the same precedence pair twice,
+        // which closes no cycle, so both edges are created.
+        let out = edge_outcome(
+            &[
+                candidate("bd-b", "bd-a", "blocks", T1),
+                candidate("bd-b", "bd-a", "waits-for", T2),
+            ],
+            &["bd-a", "bd-b"],
+        );
+        assert_eq!(out.created.blocks, 1);
+        assert_eq!(out.created.waits_for, 1);
+        assert_eq!(out.created.related, 0);
+        assert!(out.cycle_downgraded.is_empty());
+        assert_eq!(out.edges.len(), 2);
     }
 
     #[test]
@@ -2128,6 +2189,7 @@ mod tests {
             .find(|edge| edge.from == "bd-a")
             .expect("the conditional-blocks edge");
         assert_eq!(downgraded.type_, "RELATED");
+        assert_eq!(downgraded.created_by.as_deref(), Some("dev"));
         assert_eq!(
             downgraded.metadata.as_deref(),
             Some(r#"{"a":1,"bd_type":"conditional-blocks"}"#)
