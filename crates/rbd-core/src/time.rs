@@ -83,6 +83,90 @@ pub fn parse_rfc3339_millis(text: &str) -> Option<u128> {
     Some(days as u128 * 86_400_000 + millis_of_day as u128)
 }
 
+/// Parse a general RFC 3339 timestamp — any fraction width, and `Z` or `±HH:MM`
+/// offset — to milliseconds since the Unix epoch in UTC. Fractions beyond
+/// milliseconds are truncated, never rounded. `None` for malformed input, a
+/// missing offset, a space instead of `T`, or any instant before 1970-01-01.
+pub fn parse_rfc3339_any_millis(text: &str) -> Option<u128> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let separators = [(4, b'-'), (7, b'-'), (13, b':'), (16, b':')];
+    if separators.iter().any(|&(index, byte)| bytes[index] != byte) {
+        return None;
+    }
+    if bytes[10] != b'T' && bytes[10] != b't' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u64> {
+        let digits = bytes.get(range)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    };
+    let year = number(0..4)? as i64;
+    let month = number(5..7)? as u32;
+    let day = number(8..10)? as u32;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut index = 19;
+    let mut milli = 0u64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        let digits = &bytes[fraction_start..index];
+        if digits.is_empty() {
+            return None;
+        }
+        for (position, digit) in digits.iter().take(3).enumerate() {
+            milli += u64::from(digit - b'0') * 10u64.pow(2 - position as u32);
+        }
+    }
+    let offset_byte = *bytes.get(index)?;
+    let offset_seconds: i64 = match offset_byte {
+        b'Z' | b'z' => {
+            if index + 1 != bytes.len() {
+                return None;
+            }
+            0
+        }
+        b'+' | b'-' => {
+            if bytes.len() != index + 6 || bytes[index + 3] != b':' {
+                return None;
+            }
+            let offset_hours = number(index + 1..index + 3)?;
+            let offset_minutes = number(index + 4..index + 6)?;
+            if offset_hours > 23 || offset_minutes > 59 {
+                return None;
+            }
+            let sign = if offset_byte == b'-' { -1 } else { 1 };
+            sign * (offset_hours as i64 * 3_600 + offset_minutes as i64 * 60)
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(year, month, day);
+    let time_of_day = ((hour * 60 + minute) * 60 + second) as i64;
+    let seconds = days * 86_400 + time_of_day - offset_seconds;
+    if seconds < 0 {
+        return None;
+    }
+    Some(seconds as u128 * 1_000 + milli as u128)
+}
+
 /// Days since 1970-01-01 from a proleptic Gregorian (year, month, day), the
 /// inverse of [`civil_from_days`] (Howard Hinnant's `days_from_civil`).
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -174,6 +258,53 @@ mod tests {
             "not-a-timestamp-at-allZ",
         ] {
             assert_eq!(parse_rfc3339_millis(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_general_rfc3339_into_utc_milliseconds() {
+        let utc = |text: &str| parse_rfc3339_any_millis(text).map(format_rfc3339_millis);
+        assert_eq!(
+            utc("2026-12-28T18:55:54Z").as_deref(),
+            Some("2026-12-28T18:55:54.000Z")
+        );
+        assert_eq!(
+            utc("2026-12-28T18:55:54.987654321Z").as_deref(),
+            Some("2026-12-28T18:55:54.987Z")
+        );
+        assert_eq!(
+            utc("2026-12-28T18:55:54.999999999Z").as_deref(),
+            Some("2026-12-28T18:55:54.999Z")
+        );
+        assert_eq!(
+            utc("2026-12-28T18:55:54.5Z").as_deref(),
+            Some("2026-12-28T18:55:54.500Z")
+        );
+        assert_eq!(
+            utc("2026-12-28T23:30:00-02:00").as_deref(),
+            Some("2026-12-29T01:30:00.000Z")
+        );
+        assert_eq!(
+            utc("2026-12-28T01:30:00+02:00").as_deref(),
+            Some("2026-12-27T23:30:00.000Z")
+        );
+    }
+
+    #[test]
+    fn rejects_anything_that_is_not_a_complete_rfc3339_timestamp() {
+        for bad in [
+            "",
+            "2026-12-28T18:55:54",
+            "2026-12-28T18:55:54.5",
+            "2026-12-28 18:55:54Z",
+            "not-a-timestamp-at-allZ",
+            "2026-13-01T00:00:00Z",
+            "2026-12-28T18:55:54.XYZ",
+            "2026-12-28T18:55:54.Z",
+            "1969-12-31T23:59:59Z",
+            "0001-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_any_millis(bad), None, "{bad:?}");
         }
     }
 }

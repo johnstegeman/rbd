@@ -90,7 +90,9 @@ pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, 
 pub use sync::{
     settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,
 };
-pub use time::{format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_millis};
+pub use time::{
+    format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_any_millis, parse_rfc3339_millis,
+};
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
 pub use wisps::{
