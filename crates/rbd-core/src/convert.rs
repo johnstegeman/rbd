@@ -13,15 +13,27 @@
 //! the conversion layer built on top of these functions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
 
+use relate::Connection;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::deps::{find_cycle, precedence_edge};
 use crate::error::{Error, Result};
 use crate::ids::{domain_digest_suffix, hash_length, label_shape_reason, SHORT_ID_LEN};
-use crate::issues::{DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES};
+use crate::issues::{
+    list_of_strings, opt_str, params, run, text, texts, DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES,
+};
+use crate::lock::{exclusive, sleep_short_random, LockDeadline};
 use crate::memories::{derive_key, is_valid_key, MAX_KEY_LEN, MAX_MEMORY_BYTES};
+use crate::store::{
+    is_write_conflict, map_relate_error, open_within, refuse_unfinished_merge, OpenMode,
+    WRITE_CONFLICT_RETRIES,
+};
 use crate::time::{format_rfc3339_millis, parse_rfc3339_any_millis};
 /// The domain tag every id and digest a conversion derives hashes with, so a
 /// converted record's derived id is deterministic and a re-run finds it.
@@ -892,15 +904,19 @@ fn resolve_parents(
     }
     for (child, parents) in parents_by_child {
         // A child that already has a parent in the store keeps it; a new edge
-        // never replaces an existing one.
-        let store_parent = state
-            .parent_of
-            .get(&child)
-            .is_some_and(|parents| !parents.is_empty());
+        // never replaces an existing one. The existing parent's own candidate
+        // edge stays `PARENT_OF` so the store check skips it as existing
+        // (downgrading it would create a second, `RELATED`, edge on a re-run).
+        let store_parents: Vec<String> = state.parent_of.get(&child).cloned().unwrap_or_default();
         // The edges arrive in walk order, so the first is the earliest
         // `created_at`, with the smaller parent id on a tie. The parent the
         // child's dotted id names wins while it is one of them.
-        let keep = if store_parent {
+        let keep = if let Some(existing) = parents
+            .iter()
+            .find(|edge| store_parents.contains(&edge.from))
+        {
+            Some(existing.from.clone())
+        } else if !store_parents.is_empty() {
             None
         } else {
             child
@@ -2171,6 +2187,570 @@ fn json_kind(value: &Value) -> &'static str {
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
     }
+}
+// --- store and process layer ------------------------------------------------
+
+/// Where the bd export comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConvertInput {
+    /// Run `bd export --all --include-memories` in this directory.
+    Bd {
+        /// The working directory the bd command runs in.
+        dir: PathBuf,
+    },
+    /// Read a saved export from this file.
+    File(PathBuf),
+    /// Read a saved export from standard input.
+    Stdin,
+}
+
+/// One `rbd convert-from-bd` request: the store, its prefix, the input, the
+/// two switches and the actor validation records carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertRequest {
+    /// The store's data directory (relate's markdown vault).
+    pub data: PathBuf,
+    /// The store's issue id prefix, which decides which bd ids are valid.
+    pub prefix: String,
+    /// Where the export is read from.
+    pub input: ConvertInput,
+    /// Plan under a shared lock and write nothing.
+    pub dry_run: bool,
+    /// Drop problem records and their dependents instead of blocking.
+    pub skip_invalid: bool,
+    /// The actor validation records carry.
+    pub actor: String,
+}
+
+// The `cfg(test)` atomicity seam: when set, `write_plan` fails after the
+// issue and wisp writes with this message, so a test can prove the whole
+// transaction rolls back.
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_ISSUES: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Set the `cfg(test)` atomicity seam for the current thread (`None` clears
+/// it). Compile-time only: never an environment variable.
+#[cfg(test)]
+pub(crate) fn fail_after_issues(message: Option<&'static str>) {
+    FAIL_AFTER_ISSUES.with(|cell| cell.set(message));
+}
+
+/// The program name `bd` is run by: `bd.exe` on Windows, `bd` elsewhere.
+pub fn bd_program() -> &'static str {
+    if cfg!(windows) {
+        "bd.exe"
+    } else {
+        "bd"
+    }
+}
+
+/// Run `bd export --all --include-memories` in `dir` and return its stdout.
+///
+/// This is the only bd command rbd ever runs (bd is read-only). A missing bd
+/// program is exit 2 with the documented hint; a non-zero exit is exit 1 with
+/// the stderr text in `error.details`.
+pub fn run_bd_export(dir: &Path) -> Result<String> {
+    let output = match Command::new(bd_program())
+        .args(["export", "--all", "--include-memories"])
+        .current_dir(dir)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Usage(
+                "bd not found on PATH; pass --from <export.jsonl>".to_string(),
+            ));
+        }
+        Err(err) => {
+            return Err(Error::Unexpected(format!(
+                "cannot run {}: {err}",
+                bd_program()
+            )));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(Error::Unexpected(format!(
+            "{} export failed: {}",
+            bd_program(),
+            output.status
+        ))
+        .with_details(serde_json::json!({ "stderr": stderr })));
+    }
+    decode(&output.stdout)
+}
+
+/// Decode export bytes as UTF-8, stripping one leading BOM. Invalid UTF-8 is
+/// exit 6.
+fn decode(bytes: &[u8]) -> Result<String> {
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|err| Error::Validation(format!("the bd export is not valid UTF-8: {err}")))?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
+/// Read the export text and its source kind: `bd_export` when bd was run,
+/// `file` for a saved export (stdin included).
+///
+/// A missing `--from` file is exit 3; any other read error is exit 1 with the
+/// path and OS error in `error.details`.
+pub fn read_input(input: &ConvertInput) -> Result<(String, &'static str)> {
+    match input {
+        ConvertInput::Bd { dir } => Ok((run_bd_export(dir)?, "bd_export")),
+        ConvertInput::File(path) => {
+            let bytes = std::fs::read(path).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::NotFound(format!("{} not found", path.display()))
+                }
+                _ => Error::Unexpected(format!("cannot read {}: {err}", path.display()))
+                    .with_details(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "os_error": err.to_string(),
+                    })),
+            })?;
+            Ok((decode(&bytes)?, "file"))
+        }
+        ConvertInput::Stdin => {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|err| Error::Unexpected(format!("cannot read stdin: {err}")))?;
+            Ok((decode(&bytes)?, "file"))
+        }
+    }
+}
+
+/// Read the store state the plan needs: existing note names, the wisp
+/// `bd-id:` labels, each gate's issue and reason, the memories, the
+/// Issue-to-Issue edges, the existing `PARENT_OF` parents and the blocking
+/// precedence pairs.
+fn read_state(conn: &mut Connection) -> Result<StoreState> {
+    let mut state = StoreState {
+        issue_ids: crate::validate::node_names(conn, "Issue")?
+            .into_iter()
+            .collect(),
+        comment_ids: crate::validate::node_names(conn, "Comment")?
+            .into_iter()
+            .collect(),
+        ..StoreState::default()
+    };
+
+    let wisps = run(
+        conn,
+        "MATCH (w:Wisp) RETURN w.name, w.labels",
+        BTreeMap::new(),
+    )?;
+    for row in &wisps.rows {
+        let Some(name) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        for label in row.get(1).map(list_of_strings).unwrap_or_default() {
+            if label.starts_with("bd-id:") {
+                state.wisp_bd_ids.insert(label, name.clone());
+            }
+        }
+        state.wisp_ids.insert(name);
+    }
+
+    let gates = run(
+        conn,
+        "MATCH (g:Gate) OPTIONAL MATCH (g)-[:GATES]->(i:Issue) \
+         RETURN g.name, i.name, g.reason",
+        BTreeMap::new(),
+    )?;
+    for row in &gates.rows {
+        let Some(name) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        state.gate_ids.insert(
+            name,
+            ExistingGate {
+                issue: row.get(1).and_then(opt_str).unwrap_or_default(),
+                reason: row.get(2).and_then(opt_str),
+            },
+        );
+    }
+
+    let memories = run(
+        conn,
+        "MATCH (m:Memory) RETURN m.name, m.description",
+        BTreeMap::new(),
+    )?;
+    for row in &memories.rows {
+        let Some(key) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        state
+            .memory_texts
+            .insert(key, row.get(1).and_then(opt_str).unwrap_or_default());
+    }
+
+    let edges = run(
+        conn,
+        "MATCH (a:Issue)-[r]->(b:Issue) RETURN type(r), a.name, b.name",
+        BTreeMap::new(),
+    )?;
+    for row in &edges.rows {
+        let (Some(type_), Some(from), Some(to)) = (
+            row.first().and_then(opt_str),
+            row.get(1).and_then(opt_str),
+            row.get(2).and_then(opt_str),
+        ) else {
+            continue;
+        };
+        state.edges.insert((type_, from, to));
+    }
+
+    let parents = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) RETURN c.name, p.name",
+        BTreeMap::new(),
+    )?;
+    for row in &parents.rows {
+        let (Some(child), Some(parent)) =
+            (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
+        else {
+            continue;
+        };
+        state.parent_of.entry(child).or_default().push(parent);
+    }
+
+    state.precedence = crate::deps::precedence_edges(conn)?;
+    Ok(state)
+}
+
+/// Write one planned conversion inside the caller's transaction, in the
+/// contract's order: issues and wisps, then gates and comments, then edges,
+/// then memories. Returns every `(label, name)` node created, which
+/// [`crate::validate::validate_store`] needs as its created set.
+fn write_plan(conn: &mut Connection, plan: &Plan) -> Result<BTreeSet<(String, String)>> {
+    let mut created = BTreeSet::new();
+    for note in &plan.notes {
+        write_note(conn, note)?;
+        created.insert((note.label.to_string(), note.id.clone()));
+    }
+    #[cfg(test)]
+    if let Some(message) = FAIL_AFTER_ISSUES.with(|cell| cell.get()) {
+        return Err(Error::Unexpected(message.to_string()));
+    }
+    for gate in &plan.gates {
+        write_gate(conn, gate)?;
+        created.insert(("Gate".to_string(), gate.id.clone()));
+    }
+    for comment in &plan.comments {
+        write_comment(conn, comment)?;
+        created.insert(("Comment".to_string(), comment.id.clone()));
+    }
+    for edge in &plan.edges {
+        write_edge(conn, edge)?;
+    }
+    for memory in &plan.memories {
+        crate::memories::create_memory(conn, &memory.key, &memory.text, None)?;
+        created.insert(("Memory".to_string(), memory.key.clone()));
+    }
+    Ok(created)
+}
+
+/// Push a property only when its optional value is set: a converted note
+/// carries only the properties bd had (no "now" and no absent fields).
+fn push_opt<'a>(props: &mut Vec<(&'a str, relate::Value)>, key: &'a str, value: &Option<String>) {
+    if let Some(value) = value {
+        props.push((key, text(value)));
+    }
+}
+
+/// Write one new node of `label` with the given properties.
+fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value)]) -> Result<()> {
+    let assignments: Vec<String> = props
+        .iter()
+        .map(|(key, _)| format!("{key}: ${key}"))
+        .collect();
+    let bound: BTreeMap<String, relate::Value> = props
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect();
+    run(
+        conn,
+        &format!("CREATE (n:{label} {{{}}})", assignments.join(", ")),
+        bound,
+    )?;
+    Ok(())
+}
+
+/// Write one Issue or Wisp note with every property of its [`PlannedNote`].
+fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
+    let mut props: Vec<(&str, relate::Value)> = vec![
+        ("name", text(&note.id)),
+        ("title", text(&note.title)),
+        ("status", text(&note.status)),
+        ("priority", relate::Value::Int(note.priority)),
+        ("type", text(&note.type_)),
+        ("created_at", text(&note.created_at)),
+        ("updated_at", text(&note.updated_at)),
+    ];
+    push_opt(&mut props, "assignee", &note.assignee);
+    if !note.labels.is_empty() {
+        props.push(("labels", relate::Value::List(Arc::new(texts(&note.labels)))));
+    }
+    push_opt(&mut props, "created_by", &note.created_by);
+    push_opt(&mut props, "closed_at", &note.closed_at);
+    push_opt(&mut props, "close_reason", &note.close_reason);
+    push_opt(&mut props, "claimed_by", &note.claimed_by);
+    push_opt(&mut props, "claimed_at", &note.claimed_at);
+    push_opt(&mut props, "external_ref", &note.external_ref);
+    push_opt(&mut props, "description", &note.description);
+    push_opt(&mut props, "design", &note.design);
+    push_opt(&mut props, "acceptance", &note.acceptance);
+    push_opt(&mut props, "notes", &note.notes);
+    create_node(conn, note.label, &props)
+}
+
+/// Write one Gate note and its `GATES` edge to the converted issue (no edge
+/// properties).
+fn write_gate(conn: &mut Connection, gate: &PlannedGate) -> Result<()> {
+    let mut props: Vec<(&str, relate::Value)> = vec![
+        ("name", text(&gate.id)),
+        ("type", text("human")),
+        ("state", text(gate.state)),
+        ("reason", text(&gate.reason)),
+        ("created_at", text(&gate.created_at)),
+        ("updated_at", text(&gate.updated_at)),
+    ];
+    push_opt(&mut props, "checked_at", &gate.checked_at);
+    push_opt(&mut props, "created_by", &gate.created_by);
+    let assignments: Vec<String> = props
+        .iter()
+        .map(|(key, _)| format!("{key}: ${key}"))
+        .collect();
+    let mut bound: BTreeMap<String, relate::Value> = props
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect();
+    bound.insert("issue".to_string(), text(&gate.issue));
+    run(
+        conn,
+        &format!(
+            "MATCH (i:Issue {{name: $issue}}) \
+             CREATE (g:Gate {{{}}})-[:GATES]->(i)",
+            assignments.join(", ")
+        ),
+        bound,
+    )?;
+    Ok(())
+}
+
+/// Write one Comment note and its `ON` edge to the converted issue.
+fn write_comment(conn: &mut Connection, comment: &PlannedComment) -> Result<()> {
+    run(
+        conn,
+        "MATCH (i:Issue {name: $issue}) \
+         CREATE (c:Comment {name: $name, author: $author, created_at: $created_at, \
+         description: $text})-[:ON]->(i)",
+        params(&[
+            ("issue", text(&comment.issue)),
+            ("name", text(&comment.id)),
+            ("author", text(&comment.author)),
+            ("created_at", text(&comment.created_at)),
+            ("text", text(&comment.text)),
+        ]),
+    )?;
+    Ok(())
+}
+
+/// Write one Issue-to-Issue edge with its `created_at`, optional `created_by`
+/// and optional `metadata`.
+fn write_edge(conn: &mut Connection, edge: &PlannedEdge) -> Result<()> {
+    let mut props: Vec<(&str, relate::Value)> = vec![("created_at", text(&edge.created_at))];
+    push_opt(&mut props, "created_by", &edge.created_by);
+    push_opt(&mut props, "metadata", &edge.metadata);
+    let assignments: Vec<String> = props
+        .iter()
+        .map(|(key, _)| format!("{key}: ${key}"))
+        .collect();
+    let mut bound: BTreeMap<String, relate::Value> = props
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect();
+    bound.insert("from".to_string(), text(&edge.from));
+    bound.insert("to".to_string(), text(&edge.to));
+    run(
+        conn,
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{}{{{}}}]->(b)",
+            edge.type_,
+            assignments.join(", ")
+        ),
+        bound,
+    )?;
+    Ok(())
+}
+
+/// Run one conversion: read and parse the export, then either plan the dry
+/// run under the shared lock or write the whole plan in one transaction under
+/// the exclusive lock.
+///
+/// Preflight problems without `--skip-invalid` block the conversion: the
+/// outcome carries `blocked: true` and nothing is written. In a conversion any
+/// [`crate::validate::validate_store`] record is a bug: the transaction rolls
+/// back and the error carries the records in `error.details`.
+pub fn convert_from_bd(request: &ConvertRequest) -> Result<ConversionOutcome> {
+    let (text, kind) = read_input(&request.input)?;
+    let records = parse_export(&text)?;
+    if records.is_empty() {
+        return Err(Error::Usage("the bd export is empty".to_string()));
+    }
+    if request.dry_run {
+        return crate::store::with_store_read(&request.data, |conn| {
+            let state = read_state(conn)?;
+            let plan = planned(&records, &state, request, kind, "dry_run");
+            let blocked = !plan.report.problems.is_empty() && !request.skip_invalid;
+            Ok(ConversionOutcome {
+                report: plan.report,
+                blocked,
+            })
+        });
+    }
+    convert_write(request, &records, kind)
+}
+
+/// Plan the records and stamp the report's mode and source kind.
+fn planned(
+    records: &[Record],
+    state: &StoreState,
+    request: &ConvertRequest,
+    kind: &str,
+    mode: &str,
+) -> Plan {
+    let mut plan = plan(records, state, &request.prefix, request.skip_invalid);
+    plan.report.mode = mode.to_string();
+    plan.report.source.kind = kind.to_string();
+    plan
+}
+
+/// The write path: mirror [`crate::store::with_store_write`], retrying a
+/// relate write-write conflict the whole command up to
+/// [`WRITE_CONFLICT_RETRIES`] times.
+fn convert_write(
+    request: &ConvertRequest,
+    records: &[Record],
+    kind: &str,
+) -> Result<ConversionOutcome> {
+    refuse_unfinished_merge(&request.data)?;
+    let deadline = LockDeadline::start()?;
+    let mut retries = 0;
+    loop {
+        match convert_once(request, records, kind, &deadline) {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if is_write_conflict(&err) && retries < WRITE_CONFLICT_RETRIES => {
+                retries += 1;
+                sleep_short_random();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// One attempt of the write path: exclusive lock, writable open, one
+/// transaction, explicit checkpoint, close, release.
+fn convert_once(
+    request: &ConvertRequest,
+    records: &[Record],
+    kind: &str,
+    deadline: &LockDeadline,
+) -> Result<ConversionOutcome> {
+    let guard = exclusive(&request.data, deadline)?;
+    let mut store = open_within(&request.data, OpenMode::Writable, deadline)?;
+    let mut conn = store.connect()?;
+    conn.begin().map_err(map_relate_error)?;
+
+    let state = match read_state(&mut conn) {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = conn.rollback();
+            return Err(err);
+        }
+    };
+    let plan = planned(records, &state, request, kind, "convert");
+    if !plan.report.problems.is_empty() && !request.skip_invalid {
+        // Preflight blocks the conversion: nothing is written.
+        let _ = conn.rollback();
+        return Ok(ConversionOutcome {
+            report: plan.report,
+            blocked: true,
+        });
+    }
+    if plan.notes.is_empty()
+        && plan.gates.is_empty()
+        && plan.comments.is_empty()
+        && plan.edges.is_empty()
+        && plan.memories.is_empty()
+    {
+        // Nothing new to create: a re-run leaves every file byte-identical, so
+        // there is no commit and no checkpoint to rewrite the notes.
+        let _ = conn.rollback();
+        drop(conn);
+        store.close()?;
+        drop(guard);
+        return Ok(ConversionOutcome {
+            report: plan.report,
+            blocked: false,
+        });
+    }
+    match write_and_validate(&request.data, &mut conn, &plan, request) {
+        Ok(outcome) => {
+            if let Err(err) = conn.commit() {
+                let _ = conn.rollback();
+                return Err(map_relate_error(err));
+            }
+            drop(conn);
+            store.checkpoint_explicit()?;
+            store.close()?;
+            drop(guard);
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = conn.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// Write the plan in the caller's transaction and run validation over it with
+/// the created set. Any validation record rolls the transaction back through
+/// the caller and is returned in `error.details.records`.
+fn write_and_validate(
+    data: &Path,
+    conn: &mut Connection,
+    plan: &Plan,
+    request: &ConvertRequest,
+) -> Result<ConversionOutcome> {
+    let created = write_plan(conn, plan)?;
+    let at = crate::time::now_rfc3339_millis();
+    let records = crate::validate::validate_store(
+        conn,
+        data,
+        &request.prefix,
+        &request.actor,
+        &at,
+        &created,
+    )?;
+    if !records.is_empty() {
+        let count = records.len();
+        return Err(Error::Unexpected(format!(
+            "conversion validation reported {count} record(s); nothing was written"
+        ))
+        .with_details(serde_json::json!({ "records": records })));
+    }
+    Ok(ConversionOutcome {
+        report: plan.report.clone(),
+        blocked: false,
+    })
 }
 
 #[cfg(test)]
@@ -4927,5 +5507,60 @@ mod tests {
             .find(|note| note.id == "bd-ddd")
             .unwrap();
         assert!(pinned.labels.contains(&"pinned".to_string()));
+    }
+
+    #[test]
+    fn the_atomicity_seam_rolls_the_whole_conversion_back() {
+        let root = std::env::temp_dir().join(format!("rbd-convert-seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp store");
+        std::fs::write(
+            data.join(crate::init::ONTOLOGY_FILE),
+            crate::init::DATA_ONTOLOGY,
+        )
+        .expect("write the ontology");
+        let request = ConvertRequest {
+            data: data.clone(),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/convert-from-bd/bd-export.jsonl"),
+            ),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+
+        fail_after_issues(Some("boom"));
+        let err = convert_from_bd(&request).expect_err("the seam fails the conversion");
+        fail_after_issues(None);
+        assert_eq!(err.exit_code(), 1, "{err:?}");
+        assert_eq!(err.message(), "boom");
+
+        // No converted note was written...
+        for label in ["Issue", "Wisp", "Gate", "Comment", "Memory"] {
+            assert!(
+                !data.join(label).exists(),
+                "no {label} note after the rollback"
+            );
+        }
+        // ...and no converted node exists.
+        let counts = crate::store::with_store_read(&data, |conn| {
+            let mut counts = Vec::new();
+            for label in ["Issue", "Wisp", "Gate", "Comment", "Memory"] {
+                let rows = conn
+                    .query(&format!("MATCH (n:{label}) RETURN count(n)"))
+                    .map_err(|err| Error::Unexpected(err.to_string()))?;
+                counts.push(match rows.rows.first().and_then(|row| row.first()) {
+                    Some(relate::Value::Int(count)) => *count,
+                    _ => 0,
+                });
+            }
+            Ok(counts)
+        })
+        .expect("query the rolled-back store");
+        assert_eq!(counts, vec![0, 0, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
