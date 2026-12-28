@@ -7,8 +7,10 @@ fn version_prints_semver_and_commit() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).expect("utf-8");
     let text = text.trim();
-    assert!(text.starts_with("rbd 0.1.0 ("), "got {text:?}");
-    let inner = &text["rbd 0.1.0 (".len()..text.len() - 1];
+    let inner = text
+        .strip_prefix("rbd 0.1.0 (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("got {text:?}"));
     assert!(
         inner == "unknown" || (inner.len() >= 7 && inner.chars().all(|c| c.is_ascii_hexdigit())),
         "commit part {inner:?}"

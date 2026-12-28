@@ -1794,6 +1794,7 @@ fn report(err: &Error, json: bool) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 mod commit;
 
 fn main() -> ExitCode {
