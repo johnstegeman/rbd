@@ -444,7 +444,6 @@ fn padded_base36(bytes: &[u8]) -> String {
 /// digest also covers a `0u8` and the big-endian attempt bytes, so attempts
 /// differ. The length is clamped to at least one and at most the padded
 /// digest's length.
-#[allow(dead_code)] // the convert-from-bd command uses it
 pub(crate) fn domain_digest_suffix(parts: &[&str], attempt: u32, length: usize) -> String {
     let mut hasher = Sha256::new();
     for (index, part) in parts.iter().enumerate() {
