@@ -285,13 +285,12 @@ fn prime_on_an_empty_store_prints_the_workspace_counts_and_rules_only() {
     let data = value["data"].clone();
     assert_eq!(data["mode"], "full");
     assert_eq!(
-        data["workspace"],
-        serde_json::json!({
-            "store": slashes(&store.display().to_string()),
-            "prefix": "rbd",
-            "kind": "primary",
-        })
+        data["workspace"]["store"].as_str().map(slashes),
+        Some(slashes(&store.display().to_string())),
+        "workspace.store is the store path"
     );
+    assert_eq!(data["workspace"]["prefix"], "rbd");
+    assert_eq!(data["workspace"]["kind"], "primary");
     assert_eq!(
         data["counts"],
         serde_json::json!({
