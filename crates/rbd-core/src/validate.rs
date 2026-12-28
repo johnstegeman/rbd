@@ -30,7 +30,7 @@
 //!   node are left alone, and `detail` says why the name breaks its label's
 //!   id shape (`{label, reason}`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use relate::Connection;
@@ -94,16 +94,19 @@ pub(crate) const GENERATED_VIEWS: [&str; 2] = ["index.md", "log.md"];
 /// set and `sync` empty; the caller commits, checkpoints and fills `sync`.
 /// `data` is the store's data directory (the vault): a node is a stub when
 /// `<data>/<Label>/<name>.md` is not a file. `prefix` is the store's issue id
-/// prefix, which every `Issue` and `Wisp` id starts with.
+/// prefix, which every `Issue` and `Wisp` id starts with. `created` holds the
+/// `(label, name)` nodes created in this transaction: relate writes note files
+/// only at checkpoint, so rule 1 treats those nodes as present.
 pub fn validate_store(
     conn: &mut Connection,
     data: &Path,
     prefix: &str,
     actor: &str,
     at: &str,
+    created: &BTreeSet<(String, String)>,
 ) -> Result<Vec<ConflictRecord>> {
     let mut records = Records::new(actor, at);
-    remove_stubs(conn, data, &mut records)?;
+    remove_stubs(conn, data, created, &mut records)?;
     remove_wisp_edges(conn, &mut records)?;
     fix_cycles(conn, &mut records)?;
     fix_two_parents(conn, &mut records)?;
@@ -163,10 +166,20 @@ fn note_path(data: &Path, label: &str, name: &str) -> PathBuf {
 
 /// Rule 1: delete every node with no note file in its label directory, with
 /// its edges. Such a node is the property-less stub a deleted note or a link
-/// to a missing note leaves behind (ADR 0002 decision 4).
-fn remove_stubs(conn: &mut Connection, data: &Path, records: &mut Records) -> Result<()> {
+/// to a missing note leaves behind (ADR 0002 decision 4). A node created in
+/// this transaction is not a stub: relate writes its note file only at the
+/// checkpoint, so `created` names the `(label, name)` pairs to keep.
+fn remove_stubs(
+    conn: &mut Connection,
+    data: &Path,
+    created: &BTreeSet<(String, String)>,
+    records: &mut Records,
+) -> Result<()> {
     for label in NOTE_LABELS {
         for name in node_names(conn, label)? {
+            if created.contains(&(label.to_string(), name.clone())) {
+                continue;
+            }
             if note_path(data, label, &name).is_file() {
                 continue;
             }

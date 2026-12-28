@@ -5,7 +5,7 @@
 //! checkpoint, so a node without a note file is still recognisable as a stub.
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use common::{fresh, params, text};
@@ -104,7 +104,10 @@ fn seed(data: &Path, mut f: impl FnMut(&mut Connection)) {
 /// Run validation in one write transaction, as `sync` does, and return the
 /// records it appended to the one it returns.
 fn validate(data: &Path) -> Vec<ConflictRecord> {
-    with_store_write(data, |conn| validate_store(conn, data, PREFIX, ACTOR, AT)).expect("validate")
+    with_store_write(data, |conn| {
+        validate_store(conn, data, PREFIX, ACTOR, AT, &BTreeSet::new())
+    })
+    .expect("validate")
 }
 
 fn query_strings(data: &Path, cypher: &str, pairs: &[(&str, Value)]) -> Vec<Vec<String>> {
@@ -176,7 +179,7 @@ fn a_node_without_a_note_file_is_deleted_with_its_edges() {
     let (records, nodes, edges) = with_store_write(&data, |conn| {
         create_node(conn, "Issue", "rbd-stub", &[]);
         create_edge(conn, "BLOCKS", "Issue", "rbd-aaaa", "Issue", "rbd-stub", T1);
-        let records = validate_store(conn, &data, PREFIX, ACTOR, AT)?;
+        let records = validate_store(conn, &data, PREFIX, ACTOR, AT, &BTreeSet::new())?;
         let count = |conn: &mut Connection, cypher: &str| -> rbd_core::Result<i64> {
             let rows = conn
                 .query(cypher)
@@ -633,4 +636,33 @@ fn a_bad_id_is_reported_and_left_alone() {
         "the node is left alone"
     );
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_node_created_in_this_transaction_is_not_a_stub() {
+    let data = fresh("validate-created-set");
+    // Both nodes are created in the same transaction as the validation, the
+    // way the conversion writes them: relate writes a note file only at the
+    // checkpoint, so rbd-aaaa would look like a stub without the created set.
+    let created: BTreeSet<(String, String)> = [("Issue".to_string(), "rbd-aaaa".to_string())]
+        .into_iter()
+        .collect();
+    let records = with_store_write(&data, |conn| {
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        create_node(conn, "Issue", "rbd-bbbb", &[]);
+        validate_store(conn, &data, PREFIX, ACTOR, AT, &created)
+    })
+    .expect("validate");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind, "stub_removed");
+    assert_eq!(records[0].id, "rbd-bbbb");
+    let names = query_strings(&data, "MATCH (i:Issue) RETURN i.name", &[]);
+    assert!(
+        names.iter().flatten().any(|name| name == "rbd-aaaa"),
+        "the node in the created set is kept: {names:?}"
+    );
+    assert!(
+        !names.iter().flatten().any(|name| name == "rbd-bbbb"),
+        "the other stub is removed: {names:?}"
+    );
 }
