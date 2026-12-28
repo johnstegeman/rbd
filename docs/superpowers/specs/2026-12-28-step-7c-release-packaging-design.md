@@ -34,10 +34,10 @@ serves that path or the honesty of it:
 
 ## Goals
 
-- `mise run dist [--target t]`: `cargo build --release --locked --target t` (without `--target`
-  for the host), then `dist/rbd-<version>-<target>.tar.gz` (`.zip` on Windows) holding the `rbd`
-  binary, `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`, and a sorted
-  `dist/SHA256SUMS` with one line per archive present in `dist/`.
+- `mise run dist [--target t]`: `cargo build --release --offline --locked --target t` (without
+  `--target` for the host), then `dist/rbd-<version>-<target>.tar.gz` (`.zip` on Windows) holding the
+  `rbd` binary, `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md` (`LICENSE` too when the
+  repository root has one), and a sorted `dist/SHA256SUMS` with one line per archive present in `dist/`.
 - `mise run dist-linux` (Docker) for the Linux targets; the other targets are built by the
   release workflow.
 - `rbd --version` prints `rbd 0.1.0 (<short commit>)`, `unknown` when built without a `.git`
@@ -126,13 +126,15 @@ arguments to the task run line) and `RBD_TARGET=<t>` as the environment alternat
 means the host. The mise task is `cargo run --offline --locked --quiet -p rbd-dist -- dist`.
 `mise run dist-linux` is a Docker wrapper (the `test-linux` pattern) that runs the same inside
 `rust:<pinned version>` with `--platform linux/arm64` or `linux/amd64` chosen from the target;
-inside the container cargo fetches crates like `test-linux` does, while on the host `dist` is
-`--offline --locked`.
+inside the container `cargo fetch --locked` runs first (as `test-linux` fetches), then `cargo
+run --locked -p rbd-dist -- dist`; the `dist` build itself is `--offline --locked` on host and
+container alike, and the release workflow runs `cargo fetch --locked` before `mise run dist`.
 
 **Archive layout.** A top-level directory `rbd-<version>-<target>/` holding `rbd` (`rbd.exe` on
-Windows), `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`; tar entries and zip entries
-carry that prefix. The install scripts extract into a temporary directory and copy the binary
-into place; they do not execute it (the install tests run the installed binary on Unix).
+Windows), `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`, plus `LICENSE` when the
+repository root has one; tar entries and zip entries carry that prefix. The install scripts extract
+into a temporary directory and copy the binary into place; they do not execute it (the install
+tests run the installed binary on Unix).
 
 **`SHA256SUMS` format.** `sha256sum` text format: lowercase hex, two spaces, bare file name
 (no directory), one line per `dist/rbd-*` archive, sorted by file name, written after each
@@ -163,7 +165,8 @@ stale; a dist test verifies dist fails when the file is missing.
 
 **`dist` fails on any missing input.** Before archiving, `rbd-dist dist` checks the binary,
 `README.md`, `CHANGELOG.md` and `THIRDPARTY-NOTICES.md`; a missing one exits non-zero with a
-message naming the file. A `LICENSE` file is optional and never expected.
+message naming the file. A `LICENSE` file is optional: archived when the root has one, and its
+absence never fails.
 
 **Install script fetch mechanism.** Both scripts compute
 `<base>/v<version>/<archive>` and `<base>/v<version>/SHA256SUMS` where `<base>` is
@@ -183,10 +186,13 @@ destination; otherwise `$HOME/.local/bin`. Prints `installed rbd <version> to <p
 the destination is not on `PATH`, the `export PATH="...:$PATH"` line. A `--help` prints usage.
 
 **`install.ps1` details.** PowerShell 5.1+ compatible (`$ErrorActionPreference = 'Stop'`).
-Architecture from `[Runtime.InteropServices.RuntimeInformation]::OSArchitecture`: `X64` →
+Architecture from `[Runtime.InteropServices.RuntimeInformation]::OSArchitecture`, falling back to
+`$env:PROCESSOR_ARCHITECTURE` (`AMD64` → `X64`) where that type is unavailable: `X64` →
 `x86_64-pc-windows-msvc`; anything else refused with a message (no arm64 Windows archive in
-v0.1). Destination defaults to `%LOCALAPPDATA%\rbd\bin`, `-Dir` overrides. Download via
-`Invoke-WebRequest` (or `Copy-Item` for local paths / `file://`). Checksum with `Get-FileHash
+v0.1). Every refusal is a `Write-Error`, which terminates the script with a non-zero exit code
+under `$ErrorActionPreference = 'Stop'`. Destination defaults to `%LOCALAPPDATA%\rbd\bin`, `-Dir`
+overrides. Download via `Invoke-WebRequest` (or `Copy-Item` for local paths / `file://`). Checksum
+with `Get-FileHash
 -Algorithm SHA256`, compared case-insensitively; mismatch exits non-zero with the message and
 removes the download. Prints the PATH hint with `setx`/session guidance when the destination is
 not on `PATH`. Extract with `Expand-Archive`.
@@ -254,20 +260,25 @@ ADR 0013 and the owner rulings cover the decisions; if the builder finds a depar
 goes in the same change).
 
 **Notices scope and licence-text fallback (from the builder check).** The notices list covers
-the crates reachable from the workspace members' normal (non-dev) dependency edges, unioned
-across the five release targets — what the shipped binary links — read from `cargo metadata`
-resolve edges whose `dep_kinds[].kind` is absent. Dev-only crates (test-only features,
-`serde_norway`, the `rmcp` client) are not listed. When an Apache-2.0 crate ships no licence
-file beside its `manifest_path` (the `relate-*` sub-crates, `rstar`), the canonical Apache-2.0
-text is used: relate's own `LICENSE` when present, otherwise a copy embedded in `rbd-dist`.
+the crates reachable from the shipped binary's normal (non-dev) dependency tree — what the
+shipped binary links — read from `cargo tree -p rbd-cli --edges normal` for each of the five
+release targets and unioned across them. `cargo tree` is the source of the set rather than the
+resolve graph of `cargo metadata`, because workspace feature unification turns `rbd-cli`'s
+dev-dependency on `rmcp`'s client features into normal edges of the resolve; `cargo metadata`
+supplies the licence fields and manifest paths. Dev-only crates (test-only features, the `rmcp`
+client) are not listed; `serde_norway` is a normal dependency through relate and is listed. When
+an Apache-2.0 crate ships no licence file beside its `manifest_path` (the `relate-*` sub-crates,
+`rstar`), the canonical Apache-2.0 text is used: relate's own `LICENSE` when present, otherwise a
+copy embedded in `rbd-dist`.
 Sections are deduplicated by text, so Apache-2.0 appears once with every crate that uses it.
 
-**`rbd-dist` subcommands.** `dist [--target t]` runs `cargo build --release --locked [--target
-t]` and then packages the repository root; `package --root <dir> --binary <path> --version <v>
---target <t> --out-dir <dir>` does the packaging only (the fixture tests and the missing-file
-checks drive this); `sums <dir>` writes the sorted `dist/SHA256SUMS` from the archives present;
-`notices` renders `THIRDPARTY-NOTICES.md`. Every cargo invocation the tool makes is `--offline
---locked`, except the `cargo build` that `dist` runs itself, which is `--locked`.
+**`rbd-dist` subcommands.** `dist [--target t]` runs `cargo build --release --offline --locked
+[--target t]` and then packages the repository root; `package --root <dir> --binary <path>
+--version <v> --target <t> --out-dir <dir>` does the packaging only (the fixture tests and the
+missing-file checks drive this); `sums <dir>` writes the sorted `dist/SHA256SUMS` from the archives
+present;
+`notices` renders `THIRDPARTY-NOTICES.md`. Every cargo invocation the tool makes, the `cargo build`
+that `dist` runs itself included, is `--offline --locked`.
 
 **Release workflow preconditions.** Each matrix job runs `cargo fetch --locked` and, for a
 target that is not the runner's host, `rustup target add <target>` before `mise run dist --

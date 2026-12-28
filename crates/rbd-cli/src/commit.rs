@@ -40,16 +40,29 @@ pub fn resolve(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Mutex;
 
     use super::*;
 
+    /// `RBD_GIT_COMMIT` is process-wide, so every test in this module takes this lock:
+    /// one test sets the variable while the others read the repository or the environment.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn override_wins() {
+        let _guard = lock_env();
         assert_eq!(resolve_with(Path::new("."), Some("abc1234")), "abc1234");
     }
 
     #[test]
     fn empty_override_is_ignored() {
+        let _guard = lock_env();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let got = resolve_with(root, Some(""));
         assert!(
@@ -60,6 +73,7 @@ mod tests {
 
     #[test]
     fn unknown_without_git() {
+        let _guard = lock_env();
         let dir = std::env::temp_dir().join(format!("rbd-commit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(resolve_with(&dir, None), "unknown");
@@ -68,6 +82,7 @@ mod tests {
 
     #[test]
     fn resolve_honours_the_env_override() {
+        let _guard = lock_env();
         let previous = std::env::var_os("RBD_GIT_COMMIT");
         std::env::set_var("RBD_GIT_COMMIT", "feed123");
         let got = resolve(Path::new("."));
@@ -80,6 +95,7 @@ mod tests {
 
     #[test]
     fn reads_the_repo_commit() {
+        let _guard = lock_env();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let got = resolve_with(root, None);
         assert!(

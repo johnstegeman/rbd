@@ -35,15 +35,26 @@ if (-not $Dir) {
     $localAppData = $env:LOCALAPPDATA
     if (-not $localAppData) {
         Write-Error 'LOCALAPPDATA is not set; pass -Dir <path>'
-        exit 1
     }
     $Dir = Join-Path (Join-Path $localAppData 'rbd') 'bin'
 }
 
-$rawArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-if ($rawArch.ToString() -ne 'X64') {
-    Write-Error "unsupported architecture: $($rawArch.ToString()) for rbd v$RbdVersion"
-    exit 1
+# OSArchitecture needs .NET 4.7.1; on a host where that type is unavailable fall back
+# to PROCESSOR_ARCHITECTURE. Every refusal is a Write-Error, which terminates the
+# script under $ErrorActionPreference = 'Stop' with a non-zero exit code, so none of
+# them needs an `exit 1` after it.
+$arch = $null
+try {
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+} catch {
+    $arch = $null
+}
+if (-not $arch) {
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') { 'X64' } else { $env:PROCESSOR_ARCHITECTURE }
+}
+if ($arch -ne 'X64') {
+    $archLabel = if ($arch) { $arch } else { 'unknown' }
+    Write-Error "unsupported architecture: $archLabel for rbd v$RbdVersion"
 }
 $target = 'x86_64-pc-windows-msvc'
 $archive = "rbd-$RbdVersion-$target.zip"
@@ -83,19 +94,16 @@ try {
     }
     if (-not $expected) {
         Write-Error "no checksum for $archive in SHA256SUMS"
-        exit 1
     }
     $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
         Write-Error "checksum mismatch for $archive"
-        exit 1
     }
 
     Expand-Archive -LiteralPath $archivePath -DestinationPath $tmp -Force
     $source = Join-Path (Join-Path $tmp "rbd-$RbdVersion-$target") 'rbd.exe'
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         Write-Error "archive did not contain rbd-$RbdVersion-$target/rbd.exe"
-        exit 1
     }
     [System.IO.Directory]::CreateDirectory($Dir) | Out-Null
     $destFile = Join-Path $Dir 'rbd.exe'

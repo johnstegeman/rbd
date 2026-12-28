@@ -25,8 +25,8 @@ fn workspace_version() -> String {
         if !in_package {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("version") {
-            if let Some(value) = rest.trim_start().strip_prefix('=') {
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == "version" {
                 return value.trim().trim_matches('"').to_string();
             }
         }

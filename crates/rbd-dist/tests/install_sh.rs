@@ -16,8 +16,10 @@ const VERSION: &str = "0.1.0";
 const BINARY: &str = "#!/bin/sh\necho \"rbd 0.1.0 (test)\"\n";
 
 /// The tools `install.sh` needs: sh, uname, tar, cp, mkdir, chmod, mktemp, rm and a
-/// SHA-256 tool (`sha256sum` on Linux, `shasum` on macOS). Nothing from a user's PATH
-/// (curl, wget) is reachable, so a remote fetch cannot happen.
+/// SHA-256 tool (`sha256sum` on Linux, `shasum` on macOS). This PATH is deliberately
+/// small, but it does not by itself rule out a remote fetch: on macOS `/usr/bin` holds
+/// curl, and on Windows Git Bash has its own tools. Every test points `RBD_RELEASE_BASE`
+/// at a local directory, so `install.sh` never fetches.
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 fn workspace_root() -> &'static Path {
@@ -181,8 +183,7 @@ fn run_install(
     cmd.env("RBD_RELEASE_BASE", release_base)
         .env("RBD_VERSION", VERSION)
         .env("HOME", &fixture.home)
-        .env("PATH", path_env)
-        .env_remove("RBD_DIR");
+        .env("PATH", path_env);
     cmd.output().expect("run sh install.sh")
 }
 
@@ -388,4 +389,100 @@ fn help_prints_usage_without_installing() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("Usage: install.sh"), "stdout: {stdout}");
+    assert!(
+        !fixture.home.join(".local/bin/rbd").exists(),
+        "--help installed rbd into the default destination"
+    );
+    assert_eq!(
+        fs::read_dir(&fixture.home)
+            .expect("read the fixture home")
+            .count(),
+        0,
+        "--help wrote into the fixture home"
+    );
+}
+
+#[test]
+fn missing_archive_is_refused() {
+    if skip_on_windows() {
+        return;
+    }
+    let fixture = Fixture::new("missing-archive");
+    let name = fixture.archive_name();
+    fs::remove_file(fixture.archive_path()).expect("remove the fixture archive");
+    let dest = fixture.dest();
+    let release_base = fixture.release_base.clone().into_os_string();
+    let out = run_install(&fixture, Some(&dest), &system_path(), &release_base);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "install.sh installed from a release without the archive"
+    );
+    assert!(stderr.contains(&name), "stderr: {stderr}");
+    assert!(
+        !dest.join("rbd").exists(),
+        "rbd was installed from a missing archive"
+    );
+}
+
+#[test]
+fn missing_release_directory_is_refused() {
+    if skip_on_windows() {
+        return;
+    }
+    let fixture = Fixture::new("missing-release-dir");
+    let version_dir = fixture.release_base.join(format!("v{VERSION}"));
+    fs::remove_dir_all(&version_dir).expect("remove the fixture release directory");
+    let dest = fixture.dest();
+    let release_base = fixture.release_base.clone().into_os_string();
+    let out = run_install(&fixture, Some(&dest), &system_path(), &release_base);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "install.sh installed from a missing release directory"
+    );
+    assert!(
+        stderr.contains("release directory not found"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !dest.join("rbd").exists(),
+        "rbd was installed from a missing release directory"
+    );
+}
+
+#[test]
+fn trailing_slash_in_dir_is_normalised() {
+    if skip_on_windows() {
+        return;
+    }
+    let fixture = Fixture::new("slash");
+    let dest = fixture.dest();
+    let dest_with_slash = format!("{}/", dest.display());
+    let release_base = fixture.release_base.clone().into_os_string();
+    let path_env = OsString::from(format!("{}:{SYSTEM_PATH}", dest.display()));
+    let out = run_install(
+        &fixture,
+        Some(Path::new(&dest_with_slash)),
+        &path_env,
+        &release_base,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "install.sh failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dest.join("rbd").is_file(), "rbd was not installed");
+    assert!(
+        stdout.contains(&format!(
+            "installed rbd {VERSION} to {}/rbd",
+            dest.display()
+        )),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("export PATH="),
+        "PATH hint printed although {dest:?} is on PATH: {stdout}"
+    );
 }

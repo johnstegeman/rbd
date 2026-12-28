@@ -7,8 +7,8 @@ rbd keeps the core of what [beads](https://github.com/steveyegge/beads) offers f
 ## Status
 
 v0.1 is implemented: the command set below, the MCP server (`rbd mcp`), release archives with
-`SHA256SUMS` and the install scripts. Windows CI: not yet run — see [Limits](#limits) for what has
-not been run.
+`SHA256SUMS` and the install scripts. Windows CI: not yet run — [Limits](#limits) lists what has
+not been run or released.
 
 ## Getting started
 
@@ -32,8 +32,9 @@ verify the archive's SHA-256 against `SHA256SUMS` and refuse a mismatch without 
 anything. They copy the binary into `$HOME/.local/bin` on macOS and Linux
 (`%LOCALAPPDATA%\rbd\bin` on Windows), or into the directory named by `--dir <path>`
 (`-Dir <path>`), and print a PATH hint when that directory is not on `PATH`. `RBD_VERSION` picks
-another version and `RBD_RELEASE_BASE` another download base. Until the placeholder is filled in,
-build from source instead (see [Contributing](#contributing)).
+another version and `RBD_RELEASE_BASE` another download base. No release has been published yet,
+so there is nothing to download until the owner tags one; until the placeholder is filled in and a
+release exists, build from source instead (see [Contributing](#contributing)).
 
 ### Create a store
 
@@ -92,9 +93,11 @@ in git. When both sides changed the same note, the driver keeps every field only
 and, where both changed the same thing, takes the side with the later `updated_at` (status and
 claim move as whole groups; equal clocks break the tie deterministically). Every conflict it had to
 settle is appended to `.rbd/conflicts.jsonl`, which `rbd doctor conflicts` lists. Validation then
-repairs what rbd can (stub nodes, cycles, a second parent, claim consistency, a case-only id
-collision); a merge that leaves something a person must resolve stops `rbd sync` with exit 6
-naming the path, and the next `rbd sync` resumes there.
+repairs what rbd can (stub nodes, cycles, a second parent, claim consistency); a case-only id
+collision is settled earlier, in git's index before the store opens (the lowercase note wins, the
+other is dropped and kept in `conflicts.jsonl`; see `docs/design/sync.md` §4.1 and ADR 0011). A
+merge that leaves something a person must resolve stops `rbd sync` with exit 6 naming the path,
+and the next `rbd sync` resumes there.
 
 ## Worktree and store layout
 
@@ -274,13 +277,14 @@ The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memor
 
 ## Limits
 
-- **No license yet.** rbd has no license yet; it is not licensed for reuse until one is added; see
-  [License](#license).
+- **No license yet.** See [License](#license).
 - **Windows CI: not yet run.** The Windows legs of the lint and test workflows exist and are
   required matrix entries, but they have not run yet. Nothing here claims Windows works.
-- **Cross-built archives are built but not smoke-tested.** `aarch64-unknown-linux-gnu` is
-  cross-built on an x86_64 runner and `x86_64-apple-darwin` on the arm64 runner; both are built in
-  CI but neither is smoke-tested there. Do not assume every archive was run.
+- **No archive is smoke-tested by the release workflow.** The workflow builds the five archives
+  and publishes them without running `scripts/smoke.sh` on any of them; the end-to-end check runs
+  in CI against the debug binary and locally through `mise run smoke`. `aarch64-unknown-linux-gnu`
+  (cross-built on an x86_64 runner) and `x86_64-apple-darwin` (cross-built on the arm64 runner)
+  are built but never run on their own architecture. Do not assume any archive was run.
 - **Network file systems are unsupported.** Stores on NFS, SMB or cloud-sync folders are not
   supported: `flock` semantics there are unreliable and relate's own writer lease has the same
   limit.
@@ -296,7 +300,8 @@ The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memor
 ## Measured costs
 
 Measured on macOS arm64 with a release build on this machine, unless marked as a budget. Budgets
-are ceilings the tests check, not measurements.
+are ceilings, not measurements: the `#[ignore]`d perf tests check them through `mise run perf-*`,
+and `mise run test` skips those tests.
 
 | What | Value | Kind |
 |---|---|---|

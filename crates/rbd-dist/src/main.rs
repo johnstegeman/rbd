@@ -115,7 +115,7 @@ fn dist(target: Option<String>) -> Result<(), String> {
     // A host build needs no `--target` and lands in `target/release`; a cross target lands
     // in `target/<target>/release`. `CARGO_TARGET_DIR` moves the target directory itself.
     let cross = target != host;
-    let mut args = vec!["build", "--release", "--locked"];
+    let mut args = vec!["build", "--release", "--offline", "--locked"];
     if cross {
         args.push("--target");
         args.push(&target);

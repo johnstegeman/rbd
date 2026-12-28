@@ -54,6 +54,13 @@ if [ -z "$dest" ]; then
   dest="$HOME/.local/bin"
 fi
 
+# Drop a trailing slash so the PATH comparison sees `/tmp/bin` for `--dir /tmp/bin/`;
+# the root directory itself keeps its slash.
+case "$dest" in
+  /) ;;
+  *) dest=${dest%/} ;;
+esac
+
 release_base=${RBD_RELEASE_BASE:-https://github.com/$RBD_REPO/releases/download}
 
 os_name=$(uname -s)
@@ -167,7 +174,7 @@ cp "$source_bin" "$dest/rbd"
 chmod 755 "$dest/rbd"
 echo "installed rbd $RBD_VERSION to $dest/rbd"
 
-case ":$PATH:" in
+case ":${PATH:-}:" in
   *":$dest:"*) ;;
   *)
     echo "export PATH=\"$dest:\$PATH\""

@@ -13,8 +13,8 @@ case "$BIN" in
   *) BIN="$PWD/$BIN" ;;
 esac
 
-if [ ! -f "$BIN" ]; then
-  echo "smoke: rbd binary not found at $BIN (build it with \`mise run build\` or set RBD_BIN)" >&2
+if [ ! -x "$BIN" ]; then
+  echo "smoke: rbd binary not found or not executable at $BIN (build it with \`mise run build\` or set RBD_BIN)" >&2
   exit 1
 fi
 
@@ -22,7 +22,8 @@ TMP="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 1' HUP INT TERM
 
 fail() {
   echo "smoke: $1" >&2
@@ -66,11 +67,11 @@ cat > "$TMP/mcp.in" <<'EOF'
 EOF
 "$BIN" --dir "$TMP/project/.rbd" mcp < "$TMP/mcp.in" > "$TMP/mcp.out" 2> "$TMP/mcp.err" \
   || fail "rbd mcp exited non-zero: $(cat "$TMP/mcp.err")"
-grep -q '"name":"ready"' "$TMP/mcp.out" \
+grep -Eq '"name": *"ready"' "$TMP/mcp.out" \
   || fail "the mcp tools/list does not name ready"
-grep -q '"name":"discover_tools"' "$TMP/mcp.out" \
+grep -Eq '"name": *"discover_tools"' "$TMP/mcp.out" \
   || fail "the mcp tools/list does not name discover_tools"
-grep -q '"isError":false' "$TMP/mcp.out" \
+grep -Eq '"isError": *false' "$TMP/mcp.out" \
   || fail "the mcp ready tool call did not succeed"
 
 echo "smoke ok"

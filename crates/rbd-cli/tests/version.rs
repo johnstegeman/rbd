@@ -7,8 +7,9 @@ fn version_prints_semver_and_commit() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).expect("utf-8");
     let text = text.trim();
+    let prefix = concat!("rbd ", env!("CARGO_PKG_VERSION"), " (");
     let inner = text
-        .strip_prefix("rbd 0.1.0 (")
+        .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(')'))
         .unwrap_or_else(|| panic!("got {text:?}"));
     assert!(

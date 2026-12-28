@@ -10,6 +10,17 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+/// Tests in this binary that read or change a process-wide environment variable take this
+/// lock, so `set_var` in one test does not race another test's subprocess or lookup.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lock, recovered when an earlier holder panicked.
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 const VERSION: &str = "0.1.0";
 const DARWIN: &str = "aarch64-apple-darwin";
 const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -268,6 +279,72 @@ fn no_license_file_is_required() {
 }
 
 #[test]
+fn license_file_is_archived_when_present() {
+    let fixture = Fixture::new("license");
+    let license = b"rbd has no license yet; it is not licensed for reuse until one is added.\n";
+    fs::write(fixture.root.join("LICENSE"), license).expect("write LICENSE");
+    let archive = fixture.package(DARWIN);
+    let entries = tar_entries(&archive);
+    assert_eq!(
+        names(&entries),
+        vec![
+            "rbd-0.1.0-aarch64-apple-darwin/CHANGELOG.md",
+            "rbd-0.1.0-aarch64-apple-darwin/LICENSE",
+            "rbd-0.1.0-aarch64-apple-darwin/README.md",
+            "rbd-0.1.0-aarch64-apple-darwin/THIRDPARTY-NOTICES.md",
+            "rbd-0.1.0-aarch64-apple-darwin/rbd",
+        ],
+        "a LICENSE file in the repository root is archived beside the three documents"
+    );
+    assert_eq!(
+        body_of(&entries, "rbd-0.1.0-aarch64-apple-darwin/LICENSE"),
+        Some(license.as_slice()),
+        "the LICENSE entry carries the file from the repository root"
+    );
+    assert_eq!(
+        mode_of(&entries, "rbd-0.1.0-aarch64-apple-darwin/LICENSE"),
+        Some(0o644),
+        "the archived LICENSE carries the document mode"
+    );
+}
+
+#[test]
+fn a_failed_package_leaves_no_archive_behind() {
+    let fixture = Fixture::new("failed-write");
+    let name = "rbd-0.1.0-aarch64-apple-darwin.tar.gz";
+    // A directory where the archive would land makes the final rename fail.
+    fs::create_dir_all(fixture.out_dir.join(name)).expect("create the blocking directory");
+    let err = rbd_dist::package(
+        &fixture.root,
+        &fixture.binary,
+        VERSION,
+        DARWIN,
+        &fixture.out_dir,
+    )
+    .expect_err("packaging over a directory must fail");
+    assert!(err.contains(name), "the error names the archive: {err}");
+    let leftovers: Vec<String> = fs::read_dir(&fixture.out_dir)
+        .expect("read the output directory")
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|entry| entry.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the temporary archive is removed on failure: {leftovers:?}"
+    );
+    assert!(
+        !fixture.out_dir.join("SHA256SUMS").exists(),
+        "SHA256SUMS is only written once the archive has landed"
+    );
+}
+
+#[test]
 fn windows_target_is_a_zip_with_rbd_exe() {
     let fixture = Fixture::new("windows");
     let archive = fixture.package(WINDOWS);
@@ -392,6 +469,7 @@ fn sums_command_rewrites_the_file_from_the_archives_present() {
 
 #[test]
 fn host_target_is_one_of_the_release_targets() {
+    let _guard = lock_env();
     let host = rbd_dist::host_target().expect("the host target from rustc -vV");
     assert!(
         rbd_dist::RELEASE_TARGETS.contains(&host.as_str()),
@@ -403,6 +481,8 @@ fn host_target_is_one_of_the_release_targets() {
 /// triple comes from plain `rustc` then instead of `dist` failing.
 #[test]
 fn host_target_survives_a_wrapper_in_rustc() {
+    // The lock keeps the RUSTC override from racing the other tests in this binary.
+    let _guard = lock_env();
     let saved = std::env::var_os("RUSTC");
     // A binary whose `-vV` is not rustc's: it exits non-zero and prints no `host:` line.
     std::env::set_var("RUSTC", env!("CARGO_BIN_EXE_rbd-dist"));
@@ -420,6 +500,7 @@ fn host_target_survives_a_wrapper_in_rustc() {
 
 #[test]
 fn release_version_is_the_workspace_version() {
+    let _guard = lock_env();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)

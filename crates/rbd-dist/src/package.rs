@@ -37,8 +37,10 @@ pub fn binary_name(target: &str) -> &'static str {
 /// refreshing `out_dir/SHA256SUMS`. Returns the archive path.
 ///
 /// Every required input is checked first, so a missing file fails with
-/// `missing required file: <path>` before anything is written. No `LICENSE` file is
-/// required or archived.
+/// `missing required file: <path>` before anything is written. A `LICENSE` file in `root`
+/// is archived when present; it is never required. The archive is written under a
+/// temporary name inside `out_dir` and renamed into place on success, so a failed write
+/// leaves no `rbd-*` file that `SHA256SUMS` would list.
 pub fn package(
     root: &Path,
     binary: &Path,
@@ -47,7 +49,7 @@ pub fn package(
     out_dir: &Path,
 ) -> Result<PathBuf, String> {
     let prefix = format!("rbd-{version}-{target}");
-    let files: [(&str, PathBuf, u32); 4] = [
+    let mut files: Vec<(&str, PathBuf, u32)> = vec![
         (binary_name(target), binary.to_path_buf(), BINARY_MODE),
         ("README.md", root.join("README.md"), DOCUMENT_MODE),
         ("CHANGELOG.md", root.join("CHANGELOG.md"), DOCUMENT_MODE),
@@ -62,14 +64,34 @@ pub fn package(
             return Err(format!("missing required file: {}", path.display()));
         }
     }
+    let license = root.join("LICENSE");
+    if license.is_file() {
+        files.push(("LICENSE", license, DOCUMENT_MODE));
+    }
 
-    let archive = out_dir.join(archive_name(version, target));
+    let name = archive_name(version, target);
+    let archive = out_dir.join(&name);
+    // The temp name starts with a dot and ends in `.tmp`, so `write_sums` cannot mistake
+    // it for an archive while it is being written.
+    let temp = out_dir.join(format!(".{name}.{}.tmp", std::process::id()));
     fs::create_dir_all(out_dir)
         .map_err(|err| format!("cannot create {}: {err}", out_dir.display()))?;
-    if is_windows(target) {
-        write_zip(&archive, &prefix, &files)?;
+    let written = if is_windows(target) {
+        write_zip(&temp, &prefix, &files)
     } else {
-        write_tar_gz(&archive, &prefix, &files)?;
+        write_tar_gz(&temp, &prefix, &files)
+    };
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temp, &archive) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "cannot rename {} to {}: {err}",
+            temp.display(),
+            archive.display()
+        ));
     }
     write_sums(out_dir)?;
     Ok(archive)
@@ -115,9 +137,9 @@ fn archive_name(version: &str, target: &str) -> String {
     }
 }
 
-/// The four files as tar entries under `rbd-<version>-<target>/`, each streaming from its
-/// source path with the mode the files table carries (no uid, gid or mtime), so the archive
-/// is byte-reproducible for a given set of inputs.
+/// The archived files as tar entries under `rbd-<version>-<target>/`, each streaming from
+/// its source path with the mode the files table carries (no uid, gid or mtime), so the
+/// archive is byte-reproducible for a given set of inputs.
 fn write_tar_gz(
     archive: &Path,
     prefix: &str,

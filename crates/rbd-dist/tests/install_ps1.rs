@@ -1,7 +1,8 @@
 //! `install.ps1` against a local release fixture. Runs on `windows-latest` and
-//! `ubuntu-latest` in CI (both carry PowerShell or pwsh); skips locally when
-//! PowerShell is absent, and on hosts that cannot report the x64 architecture the
-//! fixture targets.
+//! `ubuntu-latest` in CI (both carry PowerShell or pwsh). Locally it skips when
+//! PowerShell is absent or the host is not x86_64. In CI a missing PowerShell fails the
+//! test, and so does a non-x86_64 host other than a macOS runner (a macOS runner is arm64
+//! and is not one of the two hosts the fixture is required on).
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -85,9 +86,10 @@ fn ci_is_set() -> bool {
     }
 }
 
-/// The PowerShell to run with, or `None` when the test must skip. Missing PowerShell
-/// fails in CI; the macOS and non-x64 skips cover hosts whose OSArchitecture the
-/// x86_64 Windows fixture cannot exercise.
+/// The PowerShell to run with, or `None` when the test may skip. A missing PowerShell
+/// fails in CI. A host that is not x86_64 skips locally, and skips on a macOS CI runner
+/// too; on any other CI host it fails, because windows-latest and ubuntu-latest are the
+/// two hosts that must run this fixture.
 fn powershell_or_skip(test: &str) -> Option<String> {
     let Some(ps) = find_powershell() else {
         if ci_is_set() {
@@ -100,12 +102,22 @@ fn powershell_or_skip(test: &str) -> Option<String> {
         eprintln!("skipping install_ps1::{test} on macOS: the fixture targets {TARGET}");
         return None;
     }
-    if !cfg!(target_arch = "x86_64") {
+    // The fixture targets x86_64 Windows, and the two CI hosts that must run it are
+    // windows-latest and ubuntu-latest (both x86_64). Any other non-x86_64 host skips
+    // locally and fails in CI, except a macOS runner, which is arm64 and is not one of
+    // the two hosts this test is required on.
+    if !cfg!(target_arch = "x86_64") && (cfg!(target_os = "macos") || !ci_is_set()) {
         eprintln!(
             "skipping install_ps1::{test}: the fixture targets {TARGET} and this host reports {} architecture",
             std::env::consts::ARCH
         );
         return None;
+    }
+    if !cfg!(target_arch = "x86_64") {
+        panic!(
+            "install_ps1::{test} requires an x86_64 host: the fixture targets {TARGET} and this host reports {} architecture",
+            std::env::consts::ARCH
+        );
     }
     Some(ps)
 }
@@ -164,15 +176,19 @@ impl Drop for Fixture {
     }
 }
 
-fn run_install(ps: &str, dir: &Path, release_base: &OsStr) -> Output {
-    Command::new(ps)
-        .args(["-NoProfile", "-File"])
+/// Run `install.ps1` with `-Dir dir`; `path_env` replaces the inherited `PATH` when set.
+fn run_install(ps: &str, dir: &Path, release_base: &OsStr, path_env: Option<&OsStr>) -> Output {
+    let mut cmd = Command::new(ps);
+    cmd.args(["-NoProfile", "-File"])
         .arg(install_script())
         .arg("-Dir")
         .arg(dir)
         .env("RBD_RELEASE_BASE", release_base)
-        .env("RBD_VERSION", VERSION)
-        .output()
+        .env("RBD_VERSION", VERSION);
+    if let Some(path) = path_env {
+        cmd.env("PATH", path);
+    }
+    cmd.output()
         .unwrap_or_else(|err| panic!("run {ps} install.ps1: {err}"))
 }
 
@@ -192,7 +208,7 @@ fn installs_and_prints_path_hint() {
     let fixture = Fixture::new("install");
     let dest = fixture.dest();
     let release_base = fixture.release_base.clone().into_os_string();
-    let out = run_install(&ps, &dest, &release_base);
+    let out = run_install(&ps, &dest, &release_base, None);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let output = combined(&out);
     assert!(out.status.success(), "install.ps1 failed: {output}");
@@ -210,7 +226,50 @@ fn installs_and_prints_path_hint() {
         fs::read(&installed).expect("read installed rbd.exe"),
         EXE_BYTES
     );
-    assert!(output.contains("PATH"), "expected a PATH hint: {output}");
+    assert!(
+        output.contains(&format!(
+            "for this session: $env:PATH = \"{};$env:PATH\"",
+            dest.display()
+        )),
+        "expected the session PATH hint naming the destination: {output}"
+    );
+    assert!(
+        output.contains(&format!(
+            "permanently: setx PATH \"{};%PATH%\"",
+            dest.display()
+        )),
+        "expected the permanent PATH hint naming the destination: {output}"
+    );
+}
+
+#[test]
+fn no_path_hint_when_dest_is_on_path() {
+    let Some(ps) = powershell_or_skip("no_path_hint_when_dest_is_on_path") else {
+        return;
+    };
+    let fixture = Fixture::new("onpath");
+    let dest = fixture.dest();
+    let release_base = fixture.release_base.clone().into_os_string();
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path_env = std::ffi::OsString::from(format!(
+        "{}{separator}{}",
+        dest.display(),
+        inherited.to_string_lossy()
+    ));
+    let out = run_install(&ps, &dest, &release_base, Some(&path_env));
+    let output = combined(&out);
+    assert!(out.status.success(), "install.ps1 failed: {output}");
+    assert!(
+        dest.join("rbd.exe").is_file(),
+        "missing installed binary {}",
+        dest.join("rbd.exe").display()
+    );
+    assert!(
+        !output.contains("$env:PATH"),
+        "PATH hint printed although {} is on PATH: {output}",
+        dest.display()
+    );
 }
 
 #[test]
@@ -221,7 +280,7 @@ fn directory_with_spaces_works() {
     let fixture = Fixture::with_release_dir("spaces", "release dir");
     let dest = fixture.base.join("a b/bin");
     let release_base = fixture.release_base.clone().into_os_string();
-    let out = run_install(&ps, &dest, &release_base);
+    let out = run_install(&ps, &dest, &release_base, None);
     let output = combined(&out);
     assert!(out.status.success(), "install.ps1 failed: {output}");
     let installed = dest.join("rbd.exe");
@@ -245,7 +304,7 @@ fn tampered_archive_is_refused() {
     archive.write_all(b"x").expect("tamper with fixture zip");
     let dest = fixture.dest();
     let release_base = fixture.release_base.clone().into_os_string();
-    let out = run_install(&ps, &dest, &release_base);
+    let out = run_install(&ps, &dest, &release_base, None);
     let output = combined(&out);
     assert!(
         !out.status.success(),
@@ -271,7 +330,7 @@ fn missing_sums_line_is_refused() {
     fs::write(fixture.sums_path(), "").expect("empty SHA256SUMS");
     let dest = fixture.dest();
     let release_base = fixture.release_base.clone().into_os_string();
-    let out = run_install(&ps, &dest, &release_base);
+    let out = run_install(&ps, &dest, &release_base, None);
     let output = combined(&out);
     assert!(
         !out.status.success(),

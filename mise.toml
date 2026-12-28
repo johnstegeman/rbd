@@ -112,7 +112,7 @@ esac
 docker run --rm --platform "$platform" \
   -e CARGO_TARGET_DIR=/tmp/target \
   -v "$PWD":/work -w /work \
-  "rust:$version" cargo run --locked --quiet -p rbd-dist -- dist --target "$target"
+  "rust:$version" sh -c 'cargo fetch --locked && exec cargo run --locked --quiet -p rbd-dist -- dist --target "$1"' -- "$target"
 """
 
 [tasks.lint]

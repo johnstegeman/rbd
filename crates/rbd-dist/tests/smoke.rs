@@ -31,7 +31,7 @@ fn smoke_script_passes_against_the_debug_binary() {
     let binary = debug_binary();
     assert!(
         binary.is_file(),
-        "the debug binary {} is missing; run `mise run build`",
+        "the debug binary {} is missing; this test runs `target/debug/rbd`, so build it with `cargo build --workspace` (`mise run build` builds the release binary that `mise run smoke` uses, not this one)",
         binary.display()
     );
     let script = workspace_root().join("scripts").join("smoke.sh");
