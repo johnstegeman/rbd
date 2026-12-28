@@ -1,0 +1,15 @@
+# rbd active
+workspace: rbd in primary (store <store>)
+counts: 5 open (3 ready, 2 blocked), 3 in progress, 1 pending gates
+
+## Your claims
+(2 more: rbd list --status in_progress)
+
+## Ready
+(3 more: rbd ready)
+
+## Memories
+(2 memories not shown: rbd memories)
+
+## Rules
+track work in rbd; claim an issue before starting it (rbd claim <id>); close it with a reason (rbd close <id> --reason ...); record durable facts with rbd remember; do not edit files under .rbd/.

@@ -1,0 +1,832 @@
+//! Issue ids (implementation spec section 4): `<prefix>-<hash>`, lowercase
+//! base 36 of a SHA-256 digest of title, creation time and a random nonce,
+//! with children `<parent>.<n>`.
+//!
+//! The hash length adapts to the issue count: the smallest `L >= 4` with
+//! `36^L >= 1000 * (issues + 1)`, so ids stay short in small stores and grow
+//! before cross-clone collisions become likely (sync detects same-id add/add;
+//! step 6). A local collision with an existing id still grows `L` by one.
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+
+/// The longest id rbd will write (spec section 4).
+pub const MAX_ID_LEN: usize = 64;
+
+/// The shortest hash part of an id.
+pub const MIN_HASH_LEN: usize = 4;
+
+/// The length, in characters, of the hash in a Gate or Comment id.
+pub const SHORT_ID_LEN: usize = 8;
+
+/// The length of the left-padded base-36 SHA-256 digest that id hashes are
+/// cut from.
+const PADDED_BASE36_LEN: usize = 50;
+/// The base-36 alphabet (lowercase, so ids stay lowercase).
+const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Check an id against `^[a-z0-9][a-z0-9.-]*$` and the 64-character limit.
+/// Every id is validated before any write: relate treats a key containing `/`
+/// as a subdirectory and fails a case-only collision at checkpoint.
+pub fn validate_id(id: &str) -> Result<()> {
+    match id_shape_reason(id) {
+        Some(why) => Err(invalid(id, why)),
+        None => Ok(()),
+    }
+}
+
+/// Why `id` is not a well-formed id, or `None` when it is.
+pub fn id_shape_reason(id: &str) -> Option<&'static str> {
+    let mut chars = id.chars();
+    let first = match chars.next() {
+        Some(first) => first,
+        None => return Some("empty"),
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Some("must start with a lowercase letter or digit");
+    }
+    for ch in chars {
+        let ok = ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' || ch == '-';
+        if !ok {
+            return Some("only lowercase letters, digits, `.` and `-` are allowed");
+        }
+    }
+    if id.chars().count() > MAX_ID_LEN {
+        return Some("longer than 64 characters");
+    }
+    None
+}
+
+/// The longest Memory key (`docs/design/remaining-commands.md` section 1).
+pub const MAX_MEMORY_KEY_LEN: usize = 60;
+
+/// The structural shape an id must have for its label, independent of the
+/// store's prefix and its adaptive hash length: `None` when `name` has the
+/// right form.
+///
+/// - `Issue`: any well-formed id ([`id_shape_reason`]).
+/// - `Wisp`: `<prefix>-w-<hash>`, exactly two dashes so a wisp id can never
+///   read as an issue id, the middle part `w` and a hash of at least
+///   [`MIN_HASH_LEN`] base-36 characters.
+/// - `Gate`: `gate-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
+/// - `Comment`: `cmt-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
+/// - `Memory`: a slug key, `^[a-z0-9]+(-[a-z0-9]+)*$`, of at most 60
+///   characters.
+/// - any other label: `Some("unknown label")`.
+pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+    match label {
+        "Issue" => id_shape_reason(name),
+        "Wisp" => wisp_shape_reason(name),
+        "Gate" => short_id_shape_reason(name, "gate", "a Gate id is gate-<8>"),
+        "Comment" => short_id_shape_reason(name, "cmt", "a Comment id is cmt-<8>"),
+        "Memory" => memory_key_shape_reason(name),
+        _ => Some("unknown label"),
+    }
+}
+
+/// Why `name` is not a valid id for `label` in a store whose prefix is
+/// `prefix`, or `None` when the id is valid: [`structural_shape_reason`]
+/// first, then for `Issue` and `Wisp` the part before the hash must be the
+/// store's prefix. The hash length is only checked against the floor
+/// [`MIN_HASH_LEN`]: ADR 0005 mints an id at the length the store needed when
+/// it was created and never lengthens one, so a shorter pre-existing hash
+/// stays valid forever.
+pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'static str> {
+    if let Some(reason) = structural_shape_reason(label, name) {
+        return Some(reason);
+    }
+    match label {
+        "Issue" => {
+            if id_prefix(name) != prefix {
+                return Some("the prefix is not the store's prefix");
+            }
+            // A child id's hash part carries its `.n` suffix: the floor
+            // counts the hash itself, the part before the first `.`.
+            let hash = hash_part(name);
+            let hash = hash.split_once('.').map_or(hash, |(before, _)| before);
+            if hash.chars().count() < MIN_HASH_LEN {
+                return Some("the hash is too short");
+            }
+            None
+        }
+        "Wisp" => {
+            // `structural_shape_reason` already checked `<prefix>-w-<hash>`
+            // with two dashes, so the prefix is what remains and
+            // `split_once('-')` cannot fail.
+            let (wisp_prefix, _) = name
+                .split_once('-')
+                .expect("structural_shape_reason checked the two dashes");
+            if wisp_prefix != prefix {
+                return Some("the prefix is not the store's prefix");
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The prefix part of `<prefix>-...`: everything before the first `-`, or the
+/// whole name when there is none.
+fn id_prefix(name: &str) -> &str {
+    match name.split_once('-') {
+        Some((prefix, _)) => prefix,
+        None => name,
+    }
+}
+
+/// True for a lowercase base-36 character: an ASCII digit or lowercase letter.
+fn is_base36(ch: char) -> bool {
+    ch.is_ascii_lowercase() || ch.is_ascii_digit()
+}
+
+/// Why `name` is not `<prefix>-w-<hash>`: exactly two dashes, a non-empty
+/// dash-free prefix, the middle part `w` and a hash of at least
+/// [`MIN_HASH_LEN`] base-36 characters.
+fn wisp_shape_reason(name: &str) -> Option<&'static str> {
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() != 3 || parts[0].is_empty() {
+        return Some("a Wisp id is <prefix>-w-<hash> with exactly two dashes");
+    }
+    if parts[1] != "w" {
+        return Some("the middle part of a Wisp id is `w`");
+    }
+    let hash = parts[2];
+    if hash.chars().count() < MIN_HASH_LEN {
+        return Some("the hash is too short");
+    }
+    if !hash.chars().all(is_base36) {
+        return Some("the hash is not lowercase base 36");
+    }
+    None
+}
+
+/// Why `name` is not `<kind>-` plus [`SHORT_ID_LEN`] base-36 characters;
+/// `shape` is the reason returned when the name is not of that form at all.
+fn short_id_shape_reason(name: &str, kind: &str, shape: &'static str) -> Option<&'static str> {
+    let Some(hash) = name
+        .strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return Some(shape);
+    };
+    if hash.chars().count() != SHORT_ID_LEN {
+        return Some(shape);
+    }
+    if !hash.chars().all(is_base36) {
+        return Some("the hash is not lowercase base 36");
+    }
+    None
+}
+
+/// True when `key` is a valid Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at
+/// most [`MAX_MEMORY_KEY_LEN`] characters.
+pub fn is_valid_key(key: &str) -> bool {
+    memory_key_shape_reason(key).is_none()
+}
+
+/// Why `name` is not a Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at most
+/// [`MAX_MEMORY_KEY_LEN`] characters.
+fn memory_key_shape_reason(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("a Memory key is empty");
+    }
+    if name.chars().count() > MAX_MEMORY_KEY_LEN {
+        return Some("a Memory key is longer than 60 characters");
+    }
+    // Every segment must be non-empty: a key starts with one and only a digit
+    // or letter may follow a `-`.
+    let mut after_dash = true;
+    for ch in name.chars() {
+        if ch == '-' {
+            if after_dash {
+                return Some("a Memory key has no empty `-` segments");
+            }
+            after_dash = true;
+        } else if is_base36(ch) {
+            after_dash = false;
+        } else {
+            return Some("a Memory key uses only lowercase letters, digits and `-`");
+        }
+    }
+    if after_dash {
+        return Some("a Memory key does not end with `-`");
+    }
+    None
+}
+/// The hash part of an id: everything after the first `-` (the prefix has no
+/// `-`), or the whole string when there is no `-`. A child id's hash part
+/// carries its `.n` suffix.
+pub fn hash_part(id: &str) -> &str {
+    match id.split_once('-') {
+        Some((_, hash)) => hash,
+        None => id,
+    }
+}
+
+fn invalid(id: &str, why: &str) -> Error {
+    Error::Validation(format!("invalid id {id:?}: {why}"))
+}
+
+/// The hash length for a store with `issue_count` existing issues: the
+/// smallest `L >= 4` with `36^L >= 1000 * (issue_count + 1)`.
+pub fn hash_length(issue_count: u64) -> usize {
+    let target = 1_000u128 * (issue_count as u128 + 1);
+    let mut length = MIN_HASH_LEN;
+    let mut space = 36u128.pow(MIN_HASH_LEN as u32);
+    while space < target {
+        length += 1;
+        space = space.saturating_mul(36);
+    }
+    length
+}
+
+/// Generate a new top-level id: `<prefix>-<hash>` where the hash is the
+/// low-order `L` characters of the base-36 SHA-256 digest of title, creation
+/// time and nonce: the last `L` characters of the 50-character left-padded
+/// encoding, which are uniform over all 36 values (the leading characters of a
+/// 256-bit number are not — the first digit is only 0-6, so taking from the
+/// front shrinks the space about fivefold). `L` comes from [`hash_length`] and
+/// grows by one on a collision, extending the hash to the left. The prefix
+/// comes from `config.yaml` and is already validated.
+pub fn generate_id(
+    prefix: &str,
+    title: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    issue_count: u64,
+    exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<String> {
+    generate_hashed_id(
+        prefix,
+        "",
+        title,
+        created_at,
+        nonce,
+        hash_length(issue_count),
+        exists,
+    )
+}
+
+/// Generate a new wisp id: `<prefix>-w-<hash>`, the [`generate_id`] algorithm
+/// with the hash length counted over the existing wisps and room for the `-w-`
+/// infix inside [`MAX_ID_LEN`].
+pub fn generate_wisp_id(
+    prefix: &str,
+    title: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    wisp_count: u64,
+    exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<String> {
+    generate_hashed_id(
+        prefix,
+        "w-",
+        title,
+        created_at,
+        nonce,
+        hash_length(wisp_count),
+        exists,
+    )
+}
+
+/// The shared id generator behind [`generate_id`] and [`generate_wisp_id`]:
+/// `<prefix>-<tag><hash>`, where the hash is the low-order `length`
+/// characters of the base-36 SHA-256 digest of title, creation time and nonce
+/// (see [`generate_id`]). `length` comes from [`hash_length`] and grows by one
+/// on a collision, extending the hash to the left.
+fn generate_hashed_id(
+    prefix: &str,
+    tag: &str,
+    title: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    start_length: usize,
+    exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<String> {
+    let max_hash = max_hash_len(prefix, tag);
+    let mut length = start_length;
+    let mut attempt: u32 = 0;
+    loop {
+        let digits = digest_base36(title, created_at, nonce, attempt);
+        while length <= digits.len() {
+            if length > max_hash {
+                return Err(Error::Validation(format!(
+                    "cannot generate a unique id for prefix {prefix:?} within {MAX_ID_LEN} characters"
+                )));
+            }
+            let start = digits.len() - length;
+            let candidate = format!("{prefix}-{tag}{}", &digits[start..]);
+            if !exists(&candidate)? {
+                return Ok(candidate);
+            }
+            length += 1;
+        }
+        // The digest ran out of characters: hash again with the next attempt.
+        attempt += 1;
+        // Start the new digest at the width it would have grown to.
+        length = length.min(digits.len());
+    }
+}
+
+/// The longest hash that still fits in [`MAX_ID_LEN`] beside `prefix-` and `tag`.
+fn max_hash_len(prefix: &str, tag: &str) -> usize {
+    MAX_ID_LEN
+        .saturating_sub(prefix.chars().count())
+        .saturating_sub(1 + tag.chars().count())
+}
+
+/// The next child id, `<parent>.<n>`: `n` is the largest existing child
+/// number plus one (1 when there are no children yet). Ids longer than 64
+/// characters are refused.
+pub fn child_id(parent_id: &str, existing_children: &[String]) -> Result<String> {
+    let mut highest: u64 = 0;
+    for child in existing_children {
+        let Some(rest) = child.strip_prefix(parent_id) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix('.') else {
+            continue;
+        };
+        // Only plain numbers count as siblings; `<parent>.1.2` is a grandchild.
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(number) = rest.parse::<u64>() {
+                highest = highest.max(number);
+            }
+        }
+    }
+    let next = highest
+        .checked_add(1)
+        .ok_or_else(|| Error::Validation(format!("child numbering for {parent_id} overflowed")))?;
+    let candidate = format!("{parent_id}.{next}");
+    let length = candidate.chars().count();
+    if length > MAX_ID_LEN {
+        return Err(Error::Validation(format!(
+            "child id {candidate:?} would be {length} characters, over the {MAX_ID_LEN}-character limit"
+        )));
+    }
+    validate_id(&candidate)?;
+    Ok(candidate)
+}
+
+/// A 16-byte random nonce for one id: random per-thread seed keys from the
+/// standard library mixed with the clock, process id and a counter. Not a
+/// secret; only enough to make two creates of the same title differ.
+pub fn random_nonce() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let mut out = [0u8; 16];
+    for half in 0..2u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(pid);
+        hasher.write_u128(nanos);
+        hasher.write_u64(counter);
+        hasher.write_u64(half);
+        out[half as usize * 8..(half as usize + 1) * 8]
+            .copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    out
+}
+
+/// The base-36 form of the SHA-256 digest of title, creation time, nonce and
+/// attempt, left-padded to [`PADDED_BASE36_LEN`] characters so slices of any
+/// length are stable.
+fn digest_base36(title: &str, created_at: &str, nonce: &[u8; 16], attempt: u32) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(created_at.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(nonce);
+    hasher.update(attempt.to_be_bytes());
+    let digest = hasher.finalize();
+    padded_base36(&digest)
+}
+
+/// The base-36 form of a digest, left-padded to [`PADDED_BASE36_LEN`]
+/// characters so slices of any length are stable.
+fn padded_base36(bytes: &[u8]) -> String {
+    let encoded = base36(bytes);
+    format!("{:0>width$}", encoded, width = PADDED_BASE36_LEN)
+}
+
+/// Big-endian base-36 encoding of a byte string, lowercased.
+fn base36(bytes: &[u8]) -> String {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut number: Vec<u8> = bytes.to_vec();
+    while !number.is_empty() {
+        // Skip any leading zeroes of the remaining number.
+        let Some(start) = number.iter().position(|&b| b != 0) else {
+            break;
+        };
+        number.drain(..start);
+        let mut remainder: u32 = 0;
+        let mut quotient: Vec<u8> = Vec::with_capacity(number.len());
+        for &byte in &number {
+            let acc = (remainder << 8) | u32::from(byte);
+            let q = (acc / 36) as u8;
+            remainder = acc % 36;
+            if !(quotient.is_empty() && q == 0) {
+                quotient.push(q);
+            }
+        }
+        digits.push(remainder as u8);
+        number = quotient;
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    digits
+        .iter()
+        .rev()
+        .map(|&d| DIGITS[d as usize] as char)
+        .collect()
+}
+
+/// Mint a Gate (`kind` `"gate"`) or Comment (`kind` `"cmt"`) id: `kind`
+/// followed by the last [`SHORT_ID_LEN`] characters of the base-36 SHA-256
+/// digest of issue id, actor, creation time, nonce and attempt, left-padded to
+/// [`PADDED_BASE36_LEN`] characters so the slice is stable. On a collision the
+/// caller retries
+/// with the next `attempt`; inside a store transaction the retry also draws a
+/// fresh nonce.
+pub fn mint_short_id(
+    kind: &str,
+    issue_id: &str,
+    actor: &str,
+    created_at: &str,
+    nonce: &[u8; 16],
+    attempt: u32,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(issue_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(actor.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(created_at.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(nonce);
+    hasher.update(attempt.to_be_bytes());
+    let padded = padded_base36(&hasher.finalize());
+    let start = padded.len() - SHORT_ID_LEN;
+    format!("{kind}-{}", &padded[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_collision(_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[test]
+    fn validation_follows_the_regex_and_the_length_limit() {
+        for good in [
+            "rbd-a1b2",
+            "rbd-0",
+            "a",
+            "rbd-x.y",
+            "rbd-x-y",
+            "rbd-9abc",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_id(good).is_ok(), "{good:?} must be valid");
+        }
+        for bad in [
+            "",
+            "Rbd-a1b2",
+            "rbd-A1B2",
+            "-rbd",
+            ".rbd",
+            "rbd/a1b2",
+            "rbd a1b2",
+            "rbd_a1b2",
+            "rbd-a1b2\n",
+            &"a".repeat(65),
+        ] {
+            let err = validate_id(bad).expect_err("must be rejected");
+            assert_eq!(err.exit_code(), 6, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hash_length_grows_at_the_expected_issue_counts() {
+        // Below 1,000 issues the minimum of 4 characters is enough.
+        assert_eq!(hash_length(0), 4);
+        assert_eq!(hash_length(999), 4);
+        assert_eq!(hash_length(1_678), 4); // 36^4 = 1,679,616 >= 1000*1679
+        assert_eq!(hash_length(1_679), 5); // 1000*1680 = 1,680,000 > 36^4
+        assert_eq!(hash_length(60_465), 5); // 36^5 = 60,466,176 >= 1000*60466
+        assert_eq!(hash_length(60_466), 6);
+    }
+
+    #[test]
+    fn hash_length_meets_the_formula_for_a_wide_range_of_counts() {
+        for count in [
+            0u64, 1, 2, 10, 100, 500, 999, 1_000, 1_679, 1_680, 2_000, 5_000, 10_000, 60_465,
+            60_466, 100_000,
+        ] {
+            let length = hash_length(count);
+            let target = 1_000u128 * (count as u128 + 1);
+            assert!(length >= MIN_HASH_LEN);
+            let space = 36u128.checked_pow(length as u32).unwrap();
+            assert!(space >= target, "count {count}: 36^{length} < {target}");
+            if length > MIN_HASH_LEN {
+                let smaller = 36u128.pow(length as u32 - 1);
+                assert!(
+                    smaller < target,
+                    "count {count}: 36^{} >= {target}",
+                    length - 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_ids_are_lowercase_base36_with_the_prefix_and_adaptive_length() {
+        let nonce = [7u8; 16];
+        let at = "2026-12-22T17:52:01.123Z";
+        for count in [0u64, 10, 1_679, 1_680, 2_500] {
+            let id = generate_id("rbd", "A title", at, &nonce, count, &no_collision).unwrap();
+            validate_id(&id).unwrap();
+            assert!(id.starts_with("rbd-"), "{id}");
+            let hash = id.trim_start_matches("rbd-");
+            assert_eq!(hash.len(), hash_length(count), "{id} for count {count}");
+            assert!(hash.bytes().all(|b| DIGITS.contains(&b)), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_same_inputs_give_the_same_id_and_a_different_nonce_does_not() {
+        let at = "2026-12-22T17:52:01.123Z";
+        let a = generate_id("rbd", "Same", at, &[1u8; 16], 0, &no_collision).unwrap();
+        let b = generate_id("rbd", "Same", at, &[1u8; 16], 0, &no_collision).unwrap();
+        assert_eq!(a, b);
+        let c = generate_id("rbd", "Same", at, &[2u8; 16], 0, &no_collision).unwrap();
+        assert_ne!(a, c);
+        let d = generate_id("rbd", "Other", at, &[1u8; 16], 0, &no_collision).unwrap();
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn a_local_collision_grows_the_hash_by_one_character_to_the_left() {
+        let nonce = [3u8; 16];
+        let at = "2026-12-22T17:52:01.123Z";
+        let base = generate_id("rbd", "Collide", at, &nonce, 0, &no_collision).unwrap();
+        let base_hash = base.trim_start_matches("rbd-").to_string();
+        let base_len = base_hash.len();
+        // Every candidate up to the base one is taken: the next id extends the
+        // hash by one character on the left, so the old hash is its suffix.
+        let second = generate_id("rbd", "Collide", at, &nonce, 0, &|candidate| {
+            Ok(candidate.len() <= base.len())
+        })
+        .unwrap();
+        assert_eq!(second.len(), base_len + 1 + 4, "{second}");
+        let second_hash = second.trim_start_matches("rbd-");
+        assert_eq!(second_hash.len(), base_len + 1);
+        assert!(
+            second_hash.ends_with(&base_hash),
+            "{second} must extend {base} to the left"
+        );
+        validate_id(&second).unwrap();
+    }
+
+    #[test]
+    fn four_character_hashes_are_uniform_over_the_whole_space() {
+        // The hash is taken from the low-order end of the base-36 digest: over
+        // 10,000 samples every first character must appear and the number of
+        // distinct 4-character hashes must be close to the full space of
+        // 36^4 = 1,679,616 (about 9,970 distinct are expected by birthday
+        // collisions).
+        let at = "2026-12-22T17:52:01.123Z";
+        let mut first_counts = [0usize; 36];
+        let mut distinct = std::collections::BTreeSet::new();
+        for index in 0..10_000u32 {
+            let mut nonce = [0u8; 16];
+            nonce[..4].copy_from_slice(&index.to_be_bytes());
+            let id = generate_id("rbd", "Uniform", at, &nonce, 0, &no_collision).unwrap();
+            let hash = id.trim_start_matches("rbd-");
+            assert_eq!(hash.len(), 4, "{id}");
+            let first = hash.as_bytes()[0] as char;
+            let slot = DIGITS
+                .iter()
+                .position(|&digit| digit as char == first)
+                .unwrap_or_else(|| panic!("{first:?} is not a base-36 digit in {id}"));
+            first_counts[slot] += 1;
+            distinct.insert(hash.to_string());
+        }
+        assert!(
+            first_counts.iter().all(|&count| count > 0),
+            "every first character must appear: {first_counts:?}"
+        );
+        // Each first character should appear about 10,000 / 36 = 278 times.
+        let rarest = *first_counts.iter().min().expect("36 buckets");
+        assert!(
+            rarest > 120,
+            "first-character distribution looks skewed: {first_counts:?}"
+        );
+        assert!(
+            distinct.len() >= 9_900,
+            "distinct 4-character hashes: {} of 10,000 (space is 1,679,616)",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn collision_growth_stops_at_the_64_character_limit() {
+        // A prefix that leaves no room for any hash: every candidate is taken.
+        let long_prefix = "p".repeat(60);
+        let nonce = [1u8; 16];
+        let err = generate_id(
+            &long_prefix,
+            "t",
+            "2026-12-22T17:52:01.123Z",
+            &nonce,
+            0,
+            &|_| Ok(true),
+        )
+        .expect_err("no id fits");
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+    }
+
+    #[test]
+    fn random_nonces_differ() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            seen.insert(random_nonce());
+        }
+        assert!(seen.len() > 60, "nonces should not repeat: {}", seen.len());
+    }
+
+    #[test]
+    fn child_ids_count_up_from_the_highest_existing_number() {
+        assert_eq!(child_id("rbd-a1b2", &[]).unwrap(), "rbd-a1b2.1");
+        let existing = vec![
+            "rbd-a1b2.1".to_string(),
+            "rbd-a1b2.2".to_string(),
+            "rbd-a1b2.10".to_string(),
+            "rbd-other.7".to_string(),
+            "rbd-a1b2.3.1".to_string(), // a grandchild, not a sibling
+        ];
+        assert_eq!(child_id("rbd-a1b2", &existing).unwrap(), "rbd-a1b2.11");
+    }
+
+    #[test]
+    fn a_child_id_over_64_characters_is_refused() {
+        let parent = format!("rbd-{}", "a".repeat(60)); // 64 characters
+        let err = child_id(&parent, &[]).expect_err("child would be too long");
+        assert_eq!(err.exit_code(), 6, "{err:?}");
+    }
+
+    #[test]
+    fn base36_matches_known_values() {
+        assert_eq!(base36(&[0]), "0");
+        assert_eq!(base36(&[35]), "z");
+        assert_eq!(base36(&[36]), "10");
+        assert_eq!(base36(&[255]), "73");
+        assert_eq!(
+            base36(&[0, 36]),
+            "10",
+            "leading zeroes do not change the number"
+        );
+    }
+
+    #[test]
+    fn short_id_is_kind_dash_8_base36() {
+        let at = "2026-12-23T10:00:00.000Z";
+        let gate = mint_short_id("gate", "rbd-abc", "alice", at, &[7u8; 16], 0);
+        assert_eq!(gate.len(), 13);
+        assert!(gate.starts_with("gate-"));
+        assert!(gate[5..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()));
+        let cmt = mint_short_id("cmt", "rbd-abc", "alice", at, &[7u8; 16], 0);
+        assert_eq!(cmt.len(), 12);
+        assert!(cmt.starts_with("cmt-"));
+    }
+
+    #[test]
+    fn short_id_is_deterministic_and_nonce_sensitive() {
+        let a = mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 0);
+        assert_eq!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[1u8; 16], 1)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "t", &[2u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abd", "alice", "t", &[1u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "grace", "t", &[1u8; 16], 0)
+        );
+        assert_ne!(
+            a,
+            mint_short_id("gate", "rbd-abc", "alice", "u", &[1u8; 16], 0)
+        );
+    }
+
+    #[test]
+    fn wisp_id_shape() {
+        let id = generate_wisp_id(
+            "rbd",
+            "a title",
+            "2026-12-23T10:00:00.000Z",
+            &[1u8; 16],
+            0,
+            &|_| Ok(false),
+        )
+        .unwrap();
+        assert!(id.starts_with("rbd-w-"), "{id}");
+        assert_eq!(id.len(), "rbd-w-".len() + 4);
+        assert!(id["rbd-w-".len()..]
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()));
+    }
+
+    #[test]
+    fn wisp_id_grows_on_collision() {
+        let first = generate_wisp_id("rbd", "t", "now", &[1u8; 16], 0, &|_| Ok(false)).unwrap();
+        let second =
+            generate_wisp_id("rbd", "t", "now", &[1u8; 16], 0, &|id| Ok(id == first)).unwrap();
+        assert_eq!(second.len(), first.len() + 1);
+    }
+
+    #[test]
+    fn structural_shapes_are_per_label() {
+        for (label, good) in [
+            ("Issue", "rbd-abcd"),
+            ("Issue", "rbd-abcd.1"),
+            ("Wisp", "rbd-w-abcd"),
+            ("Gate", "gate-abcdef12"),
+            ("Comment", "cmt-01234567"),
+            ("Memory", "release-plan"),
+            ("Memory", "a"),
+        ] {
+            assert_eq!(structural_shape_reason(label, good), None, "{label}/{good}");
+        }
+        let long_key = "a".repeat(61);
+        for (label, bad) in [
+            ("Issue", "Bad_ID"),
+            ("Wisp", "rbd-w1"),
+            ("Wisp", "rbd-w-abc"),
+            ("Wisp", "rbd-x-abcd"),
+            ("Wisp", "rbd-w-abcd-ef"),
+            ("Wisp", "-w-abcd"),
+            ("Gate", "gate-toolongname"),
+            ("Gate", "rbd-g1"),
+            ("Comment", "cmt-1234567"),
+            ("Comment", "gate-12345678"),
+            ("Memory", "Bad Key"),
+            ("Memory", "two--dashes"),
+            ("Memory", "-leading"),
+            ("Memory", "trailing-"),
+            ("Memory", long_key.as_str()),
+        ] {
+            assert!(
+                structural_shape_reason(label, bad).is_some(),
+                "{label}/{bad} must be refused"
+            );
+        }
+        assert_eq!(structural_shape_reason("Bogus", "x"), Some("unknown label"));
+    }
+
+    #[test]
+    fn label_shape_checks_the_prefix_and_the_hash_floor() {
+        // ADR 0005 mints an id at the length the store needed at creation time
+        // and never lengthens it, so a 4-character issue hash stays valid
+        // whatever the issue count, and only a hash under the floor is refused.
+        assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd"), None);
+        assert!(label_shape_reason("Issue", "abc-x", "rbd").is_some());
+        assert!(label_shape_reason("Issue", "rbd-abc", "rbd").is_some());
+        // A child id's `.n` suffix is not part of the hash: `rbd-a.11` has a
+        // one-character hash and is refused, while `rbd-aaaa.1` is fine.
+        assert_eq!(label_shape_reason("Issue", "rbd-aaaa.1", "rbd"), None);
+        assert!(label_shape_reason("Issue", "rbd-a.11", "rbd").is_some());
+        assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd"), None);
+        assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd").is_some());
+        assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd").is_some());
+        assert_eq!(label_shape_reason("Gate", "gate-12345678", "rbd"), None);
+        assert!(label_shape_reason("Gate", "gate-1234567", "rbd").is_some());
+    }
+}

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/rbd-core", "crates/rbd-cli", "crates/rbd-mcp", "crates/rbd-dist"]
+exclude = ["spikes/0-rust-binding", "spikes/1-pull-cost"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+# ADR 0001: relate from crates.io, markdown codec only. default-features = false
+# keeps parquet, arrow and zstd-sys (the one C dependency) out of the tree.
+relate = { version = "1.7.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+rbd-core = { path = "crates/rbd-core" }
+# Issue-id hashing: SHA-256, pure Rust, no C dependency (step 3).
+sha2 = "0.10"
+# Serialising/parsing the readiness corpora in tests.
+serde_norway = "0.9"
+# ADR 0012: the MCP SDK. default-features = false keeps HTTP, auth and TLS out.
+rmcp = { version = "=3.12.0", default-features = false }
+tokio = { version = "1", default-features = false }
+rbd-mcp = { path = "crates/rbd-mcp" }
+# Step 7c: the rbd-dist packaging tool. Pure Rust only: flate2's rust_backend is
+# miniz_oxide, zip builds with deflate alone, and tar is plain Rust (no C code).
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

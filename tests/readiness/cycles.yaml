@@ -1,0 +1,179 @@
+# Cycle-rule corpus (rbd-jh3). Semantics: docs/design/readiness.md, "Cycle rules".
+#
+# Graph keys as in cases.yaml (issues are plain ids, statuses do not matter).
+#   attempt:  {from, type, to}   one `dep add <from> <type> <to>` against `graph`
+#   expect:   ok | {cycle: [ids]} | {error: <code>}
+# `cycle` is in precedence order: it starts at the node that must come first by
+# the new edge, and the last node is followed by the first. Precedence edges are
+#   BLOCKS a->b        a before b
+#   WAITS_FOR w->x     x before w        (stored the other way round)
+#   PARENT_OF p->c     p before c
+# The shortest return path is reported; ties are broken by visiting neighbours in
+# ascending id order (breadth-first search, first discovery wins).
+#
+# `validate` cases give a whole graph and the expected cycle reports of the sync
+# validation sweep: one report per strongly connected component of more than one
+# node (or with a self loop), each the shortest cycle through the component's
+# lowest id, same tie-break.
+
+attempts:
+  - name: acyclic_chain
+    graph: {blocks: [[a, b], [b, c]]}
+    attempt: {from: a, type: blocks, to: c}
+    expect: ok
+
+  - name: self_blocks
+    graph: {}
+    attempt: {from: a, type: blocks, to: a}
+    expect: {cycle: [a]}
+
+  - name: two_cycle
+    graph: {blocks: [[a, b]]}
+    attempt: {from: b, type: blocks, to: a}
+    expect: {cycle: [b, a]}
+
+  - name: three_cycle
+    graph: {blocks: [[a, b], [b, c]]}
+    attempt: {from: c, type: blocks, to: a}
+    expect: {cycle: [c, a, b]}
+
+  - name: shortest_path_reported
+    doc: Two return paths exist; the shorter one is named.
+    graph: {blocks: [[a, b], [b, c], [c, d], [a, d]]}
+    attempt: {from: d, type: blocks, to: a}
+    expect: {cycle: [d, a]}
+
+  - name: tie_broken_by_id
+    doc: Both a->b->d and a->c->d are two hops; neighbours are visited in id order, so b wins.
+    graph: {blocks: [[a, b], [a, c], [b, d], [c, d]]}
+    attempt: {from: d, type: blocks, to: a}
+    expect: {cycle: [d, a, b]}
+
+  - name: waits_for_closes_a_cycle
+    doc: w waits for x means x precedes w. With w blocks x already, that is a deadlock.
+    graph: {blocks: [[w, x]]}
+    attempt: {from: w, type: waits_for, to: x}
+    expect: {cycle: [x, w]}
+
+  - name: waits_for_mutual
+    graph: {waits_for: [[a, b]]}
+    attempt: {from: b, type: waits_for, to: a}
+    expect: {cycle: [a, b]}
+
+  - name: waits_for_ok_direction
+    graph: {blocks: [[x, w]]}
+    attempt: {from: w, type: waits_for, to: x}
+    expect: ok
+
+  - name: child_blocks_its_parent
+    doc: A child that blocks its own parent can never start, because it inherits the parent's blockage.
+    graph: {parents: {c: p}}
+    attempt: {from: c, type: blocks, to: p}
+    expect: {cycle: [c, p]}
+
+  - name: grandchild_blocks_grandparent
+    graph: {parents: {c: p, g: c}}
+    attempt: {from: g, type: blocks, to: p}
+    expect: {cycle: [g, p, c]}
+
+  - name: blocker_loop_through_hierarchy
+    doc: x blocks e, e has child e.1, e.1 blocks x.
+    graph: {parents: {e.1: e}, blocks: [[x, e]]}
+    attempt: {from: e.1, type: blocks, to: x}
+    expect: {cycle: [e.1, x, e]}
+
+  - name: parent_under_own_child
+    doc: p is the parent of c, so c cannot become the parent of p.
+    graph: {parents: {c: p}}
+    attempt: {from: c, type: parent_of, to: p}
+    expect: {cycle: [c, p]}
+
+  - name: parent_cycle_via_grandchild
+    doc: g is a descendant of p, so p cannot become a child of g. The block is reported as a cycle, not a second parent, because p has no parent yet.
+    graph: {parents: {c: p, g: c}}
+    attempt: {from: g, type: parent_of, to: p}
+    expect: {cycle: [g, p, c]}
+
+  - name: self_parent
+    graph: {}
+    attempt: {from: a, type: parent_of, to: a}
+    expect: {cycle: [a]}
+
+  - name: second_parent
+    doc: An issue has at most one parent.
+    graph: {parents: {c: p1}}
+    attempt: {from: p2, type: parent_of, to: c}
+    expect: {error: second_parent}
+
+  - name: parent_readd_is_a_noop
+    graph: {parents: {c: p}}
+    attempt: {from: p, type: parent_of, to: c}
+    expect: ok
+
+  - name: blocks_readd_is_a_noop
+    graph: {blocks: [[a, b]]}
+    attempt: {from: a, type: blocks, to: b}
+    expect: ok
+
+  - name: parent_blocks_child_is_fine
+    doc: A parent that blocks its own child is redundant but not a cycle.
+    graph: {parents: {c: p}}
+    attempt: {from: p, type: blocks, to: c}
+    expect: ok
+
+  - name: related_never_cycles
+    graph: {}
+    attempt: {from: a, type: related, to: b}
+    expect: ok
+
+  - name: related_back_and_forth
+    graph: {related: [[a, b]]}
+    attempt: {from: b, type: related, to: a}
+    expect: ok
+
+  - name: discovered_from_never_cycles
+    graph: {discovered_from: [[b, a]]}
+    attempt: {from: a, type: discovered_from, to: b}
+    expect: ok
+
+  - name: wisp_edges_are_not_in_the_graph
+    doc: Edges touching a Wisp are not read, so a loop through a wisp is not a cycle of the durable graph.
+    graph: {wisps: [w], blocks: [[a, w], [w, a]]}
+    attempt: {from: a, type: blocks, to: b}
+    expect: ok
+
+validate:
+  - name: acyclic
+    graph: {blocks: [[a, b], [b, c]], parents: {c1: a}}
+    cycles: []
+
+  - name: single_cycle
+    graph: {blocks: [[a, b], [b, c], [c, a]]}
+    cycles: [[a, b, c]]
+
+  - name: two_separate_cycles
+    graph: {blocks: [[a, b], [b, a], [x, y], [y, x]]}
+    cycles: [[a, b], [x, y]]
+
+  - name: chord_reports_the_shortest
+    graph: {blocks: [[a, b], [b, c], [c, a], [a, c]]}
+    cycles: [[a, c]]
+
+  - name: mixed_types
+    doc: A merge produced a loop across all three scheduling edge types.
+    graph: {parents: {c: p}, waits_for: [[p, x]], blocks: [[c, x]]}
+    cycles: [[c, x, p]]
+
+  - name: self_loop
+    graph: {blocks: [[a, a]]}
+    cycles: [[a]]
+
+  - name: related_loop_is_not_a_cycle
+    graph: {related: [[a, b], [b, a]]}
+    cycles: []
+
+  - name: two_parents_after_merge
+    doc: Two clones set different parents for c. Not a cycle; reported separately as a validation error.
+    graph: {parents: {c: p1}, extra_parents: [[p2, c]]}
+    cycles: []
+    parent_errors: [[c, [p1, p2]]]

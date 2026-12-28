@@ -1,2 +1,5 @@
 .env
 .beads/
+spikes/*/target/
+target/
+dist/

@@ -1,0 +1,324 @@
+# Readiness test corpus (rbd-jh3). Semantics: docs/design/readiness.md.
+#
+# One case = one small graph and the expected answer. Every id is an Issue
+# unless listed under `wisps`. Issue status defaults to `open`.
+#
+# Keys
+#   issues:     {id: status}            statuses: open in_progress blocked closed deferred
+#   wisps:      [id, ...]               nodes with label Wisp (status open)
+#   parents:    {child: parent}         stored as (parent)-[:PARENT_OF]->(child)
+#   blocks:     [[blocker, blocked]]    stored as (blocker)-[:BLOCKS]->(blocked)
+#   waits_for:  [[waiter, awaited]]     stored as (waiter)-[:WAITS_FOR]->(awaited)
+#   related:    [[a, b]]                (a)-[:RELATED]->(b)
+#   discovered_from: [[new, origin]]    (new)-[:DISCOVERED_FROM]->(origin)
+#   gates:      [{id, state, gates}]    Gate nodes; state pending|passed|failed;
+#                                       stored as (gate)-[:GATES]->(gates)
+#   ready:      [id, ...]               expected `ready` set, sorted by id
+#   blocked:    {id: [[kind, ref], ...]} expected `blocked` set with reasons,
+#                                       reasons sorted by (kind, ref)
+# Reason kinds: blocker, awaiting, gate, ancestor, deferred_ancestor.
+# Invariant checked for every case: the open issues are exactly ready + blocked.
+
+- name: single_open
+  issues: {a: open}
+  ready: [a]
+  blocked: {}
+
+- name: chain
+  doc: a blocks b blocks c. Only the head is ready; c is blocked by b, not by a.
+  issues: {a: open, b: open, c: open}
+  blocks: [[a, b], [b, c]]
+  ready: [a]
+  blocked:
+    b: [[blocker, a]]
+    c: [[blocker, b]]
+
+- name: diamond
+  issues: {a: open, b: open, c: open, d: open}
+  blocks: [[a, b], [a, c], [b, d], [c, d]]
+  ready: [a]
+  blocked:
+    b: [[blocker, a]]
+    c: [[blocker, a]]
+    d: [[blocker, b], [blocker, c]]
+
+- name: diamond_half_done
+  doc: a and b are closed; d is still blocked by c alone.
+  issues: {a: closed, b: closed, c: open, d: open}
+  blocks: [[a, b], [a, c], [b, d], [c, d]]
+  ready: [c]
+  blocked:
+    d: [[blocker, c]]
+
+- name: closed_blocker
+  issues: {a: closed, b: open}
+  blocks: [[a, b]]
+  ready: [b]
+  blocked: {}
+
+- name: in_progress_blocker
+  doc: A claimed (in_progress) blocker still blocks. Only closed releases.
+  issues: {a: in_progress, b: open}
+  blocks: [[a, b]]
+  ready: []
+  blocked:
+    b: [[blocker, a]]
+
+- name: deferred_blocker
+  doc: A deferred blocker still blocks (not closed).
+  issues: {a: deferred, b: open}
+  blocks: [[a, b]]
+  ready: []
+  blocked:
+    b: [[blocker, a]]
+
+- name: blocked_status_blocker
+  issues: {a: blocked, b: open}
+  blocks: [[a, b]]
+  ready: []
+  blocked:
+    b: [[blocker, a]]
+
+- name: closed_middle_does_not_chain
+  doc: a (open) blocks b (closed) blocks c. Blocking is not transitive through a closed issue.
+  issues: {a: open, b: closed, c: open}
+  blocks: [[a, b], [b, c]]
+  ready: [a, c]
+  blocked: {}
+
+- name: only_open_is_a_candidate
+  doc: in_progress, blocked, deferred and closed issues are in neither set.
+  issues: {a: open, b: in_progress, c: blocked, d: deferred, e: closed}
+  ready: [a]
+  blocked: {}
+
+- name: waits_for_open
+  doc: WAITS_FOR runs waiter to awaited. The waiter is blocked; the awaited issue is not.
+  issues: {w: open, x: open}
+  waits_for: [[w, x]]
+  ready: [x]
+  blocked:
+    w: [[awaiting, x]]
+
+- name: waits_for_closed
+  issues: {w: open, x: closed}
+  waits_for: [[w, x]]
+  ready: [w]
+  blocked: {}
+
+- name: waits_for_in_progress
+  issues: {w: open, x: in_progress}
+  waits_for: [[w, x]]
+  ready: []
+  blocked:
+    w: [[awaiting, x]]
+
+- name: gate_pending
+  issues: {a: open}
+  gates: [{id: g1, state: pending, gates: a}]
+  ready: []
+  blocked:
+    a: [[gate, g1]]
+
+- name: gate_failed
+  doc: A failed gate (PR closed unmerged, run failed) keeps the issue blocked. Only passed releases it.
+  issues: {a: open}
+  gates: [{id: g1, state: failed, gates: a}]
+  ready: []
+  blocked:
+    a: [[gate, g1]]
+
+- name: gate_passed
+  issues: {a: open}
+  gates: [{id: g1, state: passed, gates: a}]
+  ready: [a]
+  blocked: {}
+
+- name: two_gates_one_passed
+  issues: {a: open}
+  gates: [{id: g1, state: passed, gates: a}, {id: g2, state: pending, gates: a}]
+  ready: []
+  blocked:
+    a: [[gate, g2]]
+
+- name: several_reasons
+  doc: A blocker, an awaited issue and a gate are all listed.
+  issues: {a: open, b: open, c: open}
+  blocks: [[a, c]]
+  waits_for: [[c, b]]
+  gates: [{id: g1, state: pending, gates: c}]
+  ready: [a, b]
+  blocked:
+    c: [[awaiting, b], [blocker, a], [gate, g1]]
+
+- name: blocked_epic_with_children
+  doc: The open question from the spec. A blocked epic blocks its children.
+  issues: {x: open, e: open, e.1: open, e.2: open}
+  parents: {e.1: e, e.2: e}
+  blocks: [[x, e]]
+  ready: [x]
+  blocked:
+    e: [[blocker, x]]
+    e.1: [[ancestor, e]]
+    e.2: [[ancestor, e]]
+
+- name: unblocked_epic_with_children
+  doc: Once x is closed the epic and both children are ready. An epic is a normal issue.
+  issues: {x: closed, e: open, e.1: open, e.2: open}
+  parents: {e.1: e, e.2: e}
+  blocks: [[x, e]]
+  ready: [e, e.1, e.2]
+  blocked: {}
+
+- name: child_blocker_does_not_block_parent
+  doc: A blocker on one child blocks that child only; the parent and the sibling stay ready.
+  issues: {y: open, e: open, e.1: open, e.2: open}
+  parents: {e.1: e, e.2: e}
+  blocks: [[y, e.1]]
+  ready: [e, e.2, y]
+  blocked:
+    e.1: [[blocker, y]]
+
+- name: parent_of_parent
+  doc: Inheritance is transitive. The grandchild is blocked through the blocked grandparent.
+  issues: {x: open, e: open, e.1: open, e.1.1: open}
+  parents: {e.1: e, e.1.1: e.1}
+  blocks: [[x, e]]
+  ready: [x]
+  blocked:
+    e: [[blocker, x]]
+    e.1: [[ancestor, e]]
+    e.1.1: [[ancestor, e]]
+
+- name: two_blocked_ancestors
+  doc: Every ancestor with a reason of its own is listed, not only the nearest.
+  issues: {x: open, y: open, e: open, e.1: open, e.1.1: open}
+  parents: {e.1: e, e.1.1: e.1}
+  blocks: [[x, e], [y, e.1]]
+  ready: [x, y]
+  blocked:
+    e: [[blocker, x]]
+    e.1: [[ancestor, e], [blocker, y]]
+    e.1.1: [[ancestor, e], [ancestor, e.1]]
+
+- name: closed_ancestor_does_not_inherit
+  doc: A closed epic that still has an open blocker blocks nothing.
+  issues: {x: open, e: closed, e.1: open}
+  parents: {e.1: e}
+  blocks: [[x, e]]
+  ready: [e.1, x]
+  blocked: {}
+
+- name: closed_middle_ancestor
+  doc: The blocked grandparent still blocks the grandchild when the middle epic is closed.
+  issues: {x: open, e: open, e.1: closed, e.1.1: open}
+  parents: {e.1: e, e.1.1: e.1}
+  blocks: [[x, e]]
+  ready: [x]
+  blocked:
+    e: [[blocker, x]]
+    e.1.1: [[ancestor, e]]
+
+- name: ancestor_waits_for
+  issues: {x: open, e: open, e.1: open}
+  parents: {e.1: e}
+  waits_for: [[e, x]]
+  ready: [x]
+  blocked:
+    e: [[awaiting, x]]
+    e.1: [[ancestor, e]]
+
+- name: ancestor_gate
+  issues: {e: open, e.1: open}
+  parents: {e.1: e}
+  gates: [{id: g1, state: pending, gates: e}]
+  ready: []
+  blocked:
+    e: [[gate, g1]]
+    e.1: [[ancestor, e]]
+
+- name: in_progress_ancestor_still_propagates
+  doc: The ancestor only has to be not closed. A claimed epic with an open blocker blocks its children.
+  issues: {x: open, e: in_progress, e.1: open}
+  parents: {e.1: e}
+  blocks: [[x, e]]
+  ready: [x]
+  blocked:
+    e.1: [[ancestor, e]]
+
+- name: deferred_issue
+  issues: {a: deferred, b: open}
+  ready: [b]
+  blocked: {}
+
+- name: deferred_epic_defers_subtree
+  doc: A deferred ancestor, at any depth, keeps its open descendants out of ready.
+  issues: {e: deferred, e.1: open, e.1.1: open, f: open}
+  parents: {e.1: e, e.1.1: e.1}
+  ready: [f]
+  blocked:
+    e.1: [[deferred_ancestor, e]]
+    e.1.1: [[deferred_ancestor, e]]
+
+- name: deferred_ancestor_with_closed_between
+  issues: {e: deferred, e.1: closed, e.1.1: open}
+  parents: {e.1: e, e.1.1: e.1}
+  ready: []
+  blocked:
+    e.1.1: [[deferred_ancestor, e]]
+
+- name: closed_epic_children_ready
+  issues: {e: closed, e.1: open}
+  parents: {e.1: e}
+  ready: [e.1]
+  blocked: {}
+
+- name: wisp_is_not_a_candidate
+  doc: Wisps never appear in ready or blocked.
+  issues: {a: open}
+  wisps: [w]
+  ready: [a]
+  blocked: {}
+
+- name: wisp_blocker_is_ignored
+  doc: A Wisp never blocks a durable issue, so two clones see the same ready set.
+  issues: {a: open}
+  wisps: [w]
+  blocks: [[w, a]]
+  ready: [a]
+  blocked: {}
+
+- name: wisp_awaited_is_ignored
+  issues: {a: open}
+  wisps: [w]
+  waits_for: [[a, w]]
+  ready: [a]
+  blocked: {}
+
+- name: deep_hierarchy
+  doc: Depth is not capped by the query. A blocked root blocks a leaf eleven levels down.
+  issues: {x: open, n0: open, n1: open, n2: open, n3: open, n4: open, n5: open, n6: open, n7: open, n8: open, n9: open, n10: open, n11: open}
+  parents: {n1: n0, n2: n1, n3: n2, n4: n3, n5: n4, n6: n5, n7: n6, n8: n7, n9: n8, n10: n9, n11: n10}
+  blocks: [[x, n0]]
+  ready: [x]
+  blocked:
+    n0: [[blocker, x]]
+    n1: [[ancestor, n0]]
+    n2: [[ancestor, n0]]
+    n3: [[ancestor, n0]]
+    n4: [[ancestor, n0]]
+    n5: [[ancestor, n0]]
+    n6: [[ancestor, n0]]
+    n7: [[ancestor, n0]]
+    n8: [[ancestor, n0]]
+    n9: [[ancestor, n0]]
+    n10: [[ancestor, n0]]
+    n11: [[ancestor, n0]]
+
+- name: related_and_discovered_do_not_block
+  doc: RELATED and DISCOVERED_FROM never affect readiness, whatever their status.
+  issues: {a: open, b: open, c: open}
+  related: [[a, b]]
+  discovered_from: [[c, a]]
+  ready: [a, b, c]
+  blocked: {}
