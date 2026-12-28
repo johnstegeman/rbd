@@ -1,11 +1,13 @@
 //! `THIRDPARTY-NOTICES.md`: the crates the shipped binary links and the licence
 //! texts that travel with it.
 //!
-//! The list is what the `rbd` binary links: the crates reachable from the workspace
-//! members over normal (non-dev, non-build) dependency edges in `cargo metadata`
-//! for each release target, unioned across the five targets. Relate is linked
-//! statically under Apache-2.0, so it and every crate whose licence expression
-//! mentions `Apache-2.0` carry their full licence text in the notices file.
+//! The list is what the `rbd` binary links: the crates reachable from the shipped
+//! workspace crates (`rbd-core`, `rbd-cli`, `rbd-mcp`) over normal (non-dev,
+//! non-build) dependency edges in `cargo metadata` for each release target, unioned
+//! across the five targets. `rbd-dist` is the packaging tool and is never shipped,
+//! so neither it nor its own dependencies are listed. Relate is linked statically
+//! under Apache-2.0, so it and every crate whose licence expression mentions
+//! `Apache-2.0` carry their full licence text in the notices file.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,11 @@ use crate::{run_cargo, RELEASE_TARGETS};
 /// The canonical Apache-2.0 text, copied from relate 1.7.0's `LICENSE`. It is used
 /// for every Apache-2.0 crate that ships no licence file of its own.
 const APACHE_2_0: &str = include_str!("apache-2.0.txt");
+
+/// The workspace crates whose code goes into the shipped `rbd` binary. `rbd-dist` is
+/// the packaging tool behind the mise tasks: it is never shipped, so its own
+/// dependencies are not part of the notices.
+const SHIPPED_CRATES: [&str; 3] = ["rbd-core", "rbd-cli", "rbd-mcp"];
 
 /// The licence file name prefixes looked for beside a crate's `Cargo.toml`.
 const LICENCE_FILE_PREFIXES: [&str; 4] = ["LICENSE", "LICENCE", "COPYING", "UNLICENSE"];
@@ -103,7 +110,7 @@ fn linked_crates(root: &Path) -> Result<Vec<LinkedCrate>, String> {
     Ok(found.into_values().collect())
 }
 
-/// The non-workspace crates reachable from the workspace members over normal
+/// The non-workspace crates reachable from the shipped workspace crates over normal
 /// dependency edges, as `cargo metadata` resolved them for one target.
 fn target_packages(metadata: &Value, target: &str) -> Result<Vec<LinkedCrate>, String> {
     let missing = |what: &str| format!("cargo metadata for {target} has no {what}");
@@ -124,12 +131,21 @@ fn target_packages(metadata: &Value, target: &str) -> Result<Vec<LinkedCrate>, S
         .iter()
         .filter_map(|node| Some((node.get("id")?.as_str()?, node)))
         .collect();
+    // Only the shipped crates are walk roots: rbd-dist is the packaging tool, and
+    // its dependencies (tar, flate2, zip) do not go into the binary.
     let members: Vec<&str> = metadata
         .get("workspace_members")
         .and_then(Value::as_array)
         .ok_or_else(|| missing("workspace_members array"))?
         .iter()
         .filter_map(Value::as_str)
+        .filter(|id| {
+            by_id
+                .get(id)
+                .and_then(|package| package.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| SHIPPED_CRATES.contains(&name))
+        })
         .collect();
 
     let mut reached: HashSet<&str> = HashSet::new();
@@ -151,8 +167,10 @@ fn target_packages(metadata: &Value, target: &str) -> Result<Vec<LinkedCrate>, S
             .get(id)
             .copied()
             .ok_or_else(|| format!("cargo metadata for {target} names unexplained package {id}"))?;
-        // Workspace members are rbd itself, not third parties.
-        if package.get("source").is_none_or(Value::is_null) {
+        // Workspace members are rbd itself, not third parties, and rbd-dist is the
+        // packaging tool, never shipped.
+        let name = package.get("name").and_then(Value::as_str);
+        if package.get("source").is_none_or(Value::is_null) || name == Some("rbd-dist") {
             continue;
         }
         out.push(linked_crate(package, target)?);

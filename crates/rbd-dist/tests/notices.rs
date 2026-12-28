@@ -64,3 +64,28 @@ fn notices_command_prints_the_committed_file_from_a_subdirectory() {
         .expect("THIRDPARTY-NOTICES.md is committed at the repository root");
     assert_eq!(printed, committed);
 }
+
+/// The packaging tool's own dependencies are not linked into the `rbd` binary, so the
+/// notices file must not list them.
+#[test]
+fn packaging_tool_dependencies_are_not_listed() {
+    let text = rbd_dist::notices::render_notices(workspace_root()).expect("render notices");
+    let listed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("| "))
+        .filter_map(|line| line.split('|').nth(1))
+        .map(str::trim)
+        .collect();
+    for absent in ["rbd-dist", "tar", "flate2", "zip", "zopfli"] {
+        assert!(
+            !listed.contains(&absent),
+            "{absent} is not linked into the rbd binary, so it must not be listed"
+        );
+    }
+    // Guard against the list coming back empty: the binary's real crates are there.
+    assert!(listed.contains(&"relate"), "the table lists no relate");
+    assert!(
+        listed.contains(&"serde_json"),
+        "the table lists no serde_json"
+    );
+}
