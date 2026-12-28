@@ -142,16 +142,13 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// Compare two paths (D3): byte equality first, then case-insensitive string
 /// equality on Windows and macOS, where file systems ignore case.
 pub fn path_eq(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        false
+        a == b
     }
 }
 
@@ -368,16 +365,13 @@ pub(crate) fn is_git_dir_name(dir: &Path) -> bool {
     let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if name == ".git" {
-        return true;
-    }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        name.eq_ignore_ascii_case(".git")
+        name == ".git" || name.eq_ignore_ascii_case(".git")
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        false
+        name == ".git"
     }
 }
 

@@ -177,13 +177,18 @@ fn seed_golden_store(f: &Fixture) {
     .expect("seed the golden store");
 }
 
+/// Normalise path separators so expected and golden strings match on Windows.
+fn slashes(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
 /// The golden store's prime output with the absolute store path replaced by
 /// `<store>`, for the given extra arguments.
 fn golden_output(f: &Fixture, cwd: &Path, args: &[&str]) -> String {
     let run = run_as(f, cwd, args, "ada");
     run.ok();
-    let store = f.path("A/.rbd");
-    run.stdout.replace(&store.display().to_string(), "<store>")
+    let store = slashes(&f.path("A/.rbd").display().to_string());
+    slashes(&run.stdout).replace(&store, "<store>")
 }
 
 #[test]
@@ -202,8 +207,8 @@ fn prime_golden_files_match_the_fixed_store() {
         full.stdout,
         "`--json` data.text is the exact text output"
     );
-    let store = f.path("A/.rbd");
-    let full_golden = full.stdout.replace(&store.display().to_string(), "<store>");
+    let store = slashes(&f.path("A/.rbd").display().to_string());
+    let full_golden = slashes(&full.stdout).replace(&store, "<store>");
     compare_golden("RBD_BLESS_PRIME", "prime", "prime-full.txt", &full_golden);
     assert!(
         full.stdout.chars().count() <= rbd_core::DEFAULT_PRIME_BUDGET,
@@ -267,10 +272,10 @@ fn prime_on_an_empty_store_prints_the_workspace_counts_and_rules_only() {
          \n\
          ## Rules\n\
          {}\n",
-        store.display(),
+        slashes(&store.display().to_string()),
         rbd_core::RULES_FULL
     );
-    assert_eq!(run.stdout, expected);
+    assert_eq!(slashes(&run.stdout), expected);
 
     // The JSON shape on an empty store.
     let json = run_as(&f, &cwd, &["--json", "prime"], "ada");
@@ -282,7 +287,7 @@ fn prime_on_an_empty_store_prints_the_workspace_counts_and_rules_only() {
     assert_eq!(
         data["workspace"],
         serde_json::json!({
-            "store": store.display().to_string(),
+            "store": slashes(&store.display().to_string()),
             "prefix": "rbd",
             "kind": "primary",
         })
