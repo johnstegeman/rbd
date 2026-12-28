@@ -5,6 +5,7 @@ pub mod claims;
 pub mod comments;
 pub mod config;
 pub mod conflicts;
+pub mod convert;
 pub mod deps;
 pub mod doctor;
 pub mod driver;
@@ -36,6 +37,11 @@ pub use config::{
 };
 pub use conflicts::{
     append_conflict, conflicts_path, read_conflicts, ConflictRecord, CONFLICTS_FILE,
+};
+pub use convert::{
+    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_export,
+    parse_priority, title_of, BdComment, BdDependency, BdIssue, Class, Record, StatusMapping,
+    CONVERSION_TAG,
 };
 pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
