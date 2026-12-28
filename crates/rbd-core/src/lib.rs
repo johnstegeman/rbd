@@ -60,7 +60,7 @@ pub use git::git_user_name;
 pub use ids::{
     child_id, generate_id, generate_wisp_id, hash_length, hash_part, id_shape_reason,
     label_shape_reason, mint_short_id, random_nonce, structural_shape_reason, validate_id,
-    MAX_ID_LEN, MIN_HASH_LEN, SHORT_ID_LEN,
+    MAX_ID_LEN, MIN_HASH_LEN, MIN_VALID_HASH_LEN, SHORT_ID_LEN,
 };
 pub use init::{
     init_store, init_store_with, merge_driver_command, quote_shell_word, register_merge_driver,

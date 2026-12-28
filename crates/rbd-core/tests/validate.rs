@@ -6,12 +6,12 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{fresh, params, text};
 use rbd_core::{
-    render_note, validate_store, with_store_read, with_store_write, ConflictRecord, Error, Note,
-    Prop,
+    doctor, init_store, render_note, validate_store, with_store_read, with_store_write,
+    ConflictRecord, DoctorOptions, Error, InitOptions, Note, Prop,
 };
 use relate::{Connection, Value};
 use serde_json::json;
@@ -665,4 +665,85 @@ fn a_node_created_in_this_transaction_is_not_a_stub() {
         !names.iter().flatten().any(|name| name == "rbd-bbbb"),
         "the other stub is removed: {names:?}"
     );
+}
+
+/// A fresh store created by `rbd init` with prefix `bd`: `doctor` needs the
+/// whole store directory (`config.yaml`, the lock file, the git work tree and
+/// the ontology), not just a seeded `data` directory.
+fn bd_store(tag: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("rbd-validate-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).expect("create the project directory");
+    let outcome = init_store(&InitOptions {
+        cwd: project,
+        dir_flag: None,
+        env_dir: None,
+        prefix: Some("bd".to_string()),
+        remote: None,
+        local: true,
+    })
+    .expect("init a bd-prefix store");
+    (outcome.store, outcome.data)
+}
+
+#[test]
+fn a_three_character_hash_is_not_a_bad_id() {
+    // ADR 0014: validation accepts a 3-character hash for an existing id, so a
+    // converted bd id (`bd-lci`, `bd-w-lci`) is not a `bad_id` record and
+    // doctor reports no error.
+    let (store, data) = bd_store("three-char");
+    seed(&data, |conn| {
+        create_node(conn, "Issue", "bd-lci", &[]);
+        create_node(conn, "Wisp", "bd-w-lci", &[]);
+    });
+
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "bd", ACTOR, AT, &BTreeSet::new())
+    })
+    .expect("validate");
+    assert!(
+        records.iter().all(|record| record.kind != "bad_id"),
+        "a 3-character hash is valid: {records:?}"
+    );
+
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
+}
+
+#[test]
+fn a_two_character_hash_is_still_a_bad_id() {
+    let (store, data) = bd_store("two-char");
+    seed(&data, |conn| {
+        create_node(conn, "Issue", "bd-aa", &[]);
+    });
+
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "bd", ACTOR, AT, &BTreeSet::new())
+    })
+    .expect("validate");
+    assert_eq!(kinds(&records), vec!["bad_id"], "{records:?}");
+    assert_record(
+        &records[0],
+        "bad_id",
+        "Issue/bd-aa.md",
+        None,
+        json!(null),
+        json!(null),
+    );
+
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
+    let notes = report
+        .checks
+        .iter()
+        .find(|check| check.check == "notes")
+        .expect("the notes check");
+    assert_eq!(notes.status, rbd_core::CheckStatus::Error, "{notes:?}");
+    assert!(
+        notes.message.contains("Issue/bd-aa.md"),
+        "the notes error names the bad id: {}",
+        notes.message
+    );
+    let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
 }

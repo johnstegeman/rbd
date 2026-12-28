@@ -287,3 +287,40 @@ fn the_note_for_a_created_issue_is_already_canonical() {
     }
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn a_three_character_hash_resolves_by_full_id_and_bare_hash() {
+    // ADR 0014: an existing bd id carries a 3-character hash. Resolution is
+    // not widened for it: the full id matches exactly and the bare hash
+    // matches the hash part.
+    let data = temp_data("three-char-hash");
+    let now = "2026-12-22T17:52:01.123Z";
+    with_store_write(&data, |conn| {
+        let mut bound = std::collections::BTreeMap::new();
+        bound.insert("name".to_string(), relate::Value::String("bd-lci".into()));
+        bound.insert(
+            "title".to_string(),
+            relate::Value::String("A bd issue".into()),
+        );
+        bound.insert("now".to_string(), relate::Value::String(now.into()));
+        conn.query_with_params(
+            "CREATE (n:Issue {name: $name, title: $title, status: 'open', \
+             priority: 2, type: 'task', created_at: $now, updated_at: $now, \
+             created_by: 'tester'})",
+            bound,
+        )
+        .map_err(|err| Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("seed bd-lci");
+
+    let full =
+        with_store_read(&data, |conn| show_issue(conn, "bd-lci", false)).expect("show by full id");
+    assert_eq!(full.id, "bd-lci");
+    assert_eq!(full.title, "A bd issue");
+    let bare =
+        with_store_read(&data, |conn| show_issue(conn, "lci", false)).expect("show by bare hash");
+    assert_eq!(bare.id, "bd-lci");
+    assert_eq!(bare.title, "A bd issue");
+    let _ = std::fs::remove_dir_all(&data);
+}
