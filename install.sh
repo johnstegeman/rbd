@@ -1,10 +1,10 @@
 #!/bin/sh
 # rbd installer for macOS and Linux. POSIX sh only: no bashisms.
 #
-# The repository owner/name placeholder; the owner value comes from bead rbd-kt5.
+# The GitHub repository that hosts the releases.
 set -eu
 
-RBD_REPO="OWNER/REPO"
+RBD_REPO="johnstegeman/rbd"
 RBD_VERSION="${RBD_VERSION:-0.1.0}"
 
 usage() {

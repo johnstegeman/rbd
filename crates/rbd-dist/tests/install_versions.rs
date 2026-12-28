@@ -1,5 +1,5 @@
 //! The version literals baked into the install scripts match the workspace version,
-//! and both scripts carry the OWNER/REPO placeholder constant.
+//! and both scripts carry the same repository constant.
 
 use std::fs;
 use std::path::Path;
@@ -35,7 +35,7 @@ fn workspace_version() -> String {
 }
 
 #[test]
-fn scripts_carry_the_workspace_version_and_the_placeholder() {
+fn scripts_carry_the_workspace_version_and_the_repository() {
     let version = workspace_version();
 
     let install_sh =
@@ -45,8 +45,8 @@ fn scripts_carry_the_workspace_version_and_the_placeholder() {
         "install.sh must carry the workspace version {version} as its default RBD_VERSION"
     );
     assert!(
-        install_sh.contains("OWNER/REPO"),
-        "install.sh must carry the OWNER/REPO placeholder"
+        install_sh.contains("RBD_REPO=\"johnstegeman/rbd\""),
+        "install.sh must carry the repository constant johnstegeman/rbd"
     );
 
     let install_ps1 =
@@ -56,7 +56,7 @@ fn scripts_carry_the_workspace_version_and_the_placeholder() {
         "install.ps1 must carry the workspace version {version} as its default"
     );
     assert!(
-        install_ps1.contains("OWNER/REPO"),
-        "install.ps1 must carry the OWNER/REPO placeholder"
+        install_ps1.contains("$RbdRepo = \"johnstegeman/rbd\""),
+        "install.ps1 must carry the repository constant johnstegeman/rbd"
     );
 }

@@ -5,10 +5,10 @@ param(
 
 # rbd installer for Windows (PowerShell 5.1+).
 #
-# The repository owner/name placeholder; the owner value comes from bead rbd-kt5.
+# The GitHub repository that hosts the releases.
 $ErrorActionPreference = 'Stop'
 
-$RbdRepo = "OWNER/REPO"
+$RbdRepo = "johnstegeman/rbd"
 $RbdVersion = if ($env:RBD_VERSION) { $env:RBD_VERSION } else { '0.1.0' }
 $RbdReleaseBase = if ($env:RBD_RELEASE_BASE) { $env:RBD_RELEASE_BASE } else { "https://github.com/$RbdRepo/releases/download" }
 

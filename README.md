@@ -18,24 +18,23 @@ required) plus the test suite in Docker on Ubuntu, and passed on all three platf
 macOS and Linux:
 
 ```sh
-curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/johnstegeman/rbd/releases/latest/download/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 | iex
+irm https://github.com/johnstegeman/rbd/releases/latest/download/install.ps1 | iex
 ```
 
-`OWNER/REPO` is a single placeholder constant, at the top of `install.sh` and of `install.ps1` and
-in the two lines above; it is filled in when the owner provides the repository name. The scripts
-verify the archive's SHA-256 against `SHA256SUMS` and refuse a mismatch without installing
-anything. They copy the binary into `$HOME/.local/bin` on macOS and Linux
-(`%LOCALAPPDATA%\rbd\bin` on Windows), or into the directory named by `--dir <path>`
-(`-Dir <path>`), and print a PATH hint when that directory is not on `PATH`. `RBD_VERSION` picks
-another version and `RBD_RELEASE_BASE` another download base. No release has been published yet,
-so there is nothing to download until the owner tags one; until the placeholder is filled in and a
-release exists, build from source instead (see [Contributing](#contributing)).
+`johnstegeman/rbd` is the single repository constant, at the top of `install.sh` and of
+`install.ps1` and in the two lines above. The scripts verify the archive's SHA-256 against
+`SHA256SUMS` and refuse a mismatch without installing anything. They copy the binary into
+`$HOME/.local/bin` on macOS and Linux (`%LOCALAPPDATA%\rbd\bin` on Windows), or into the
+directory named by `--dir <path>` (`-Dir <path>`), and print a PATH hint when that directory is
+not on `PATH`. `RBD_VERSION` picks another version and `RBD_RELEASE_BASE` another download base.
+No release has been published yet, so there is nothing to download until a `v0.1.0` tag is
+pushed; until then build from source (see [Contributing](#contributing)).
 
 ### Create a store
 
