@@ -914,8 +914,9 @@ mod tests {
         match err {
             Error::NotFound(message) => {
                 let pointer = canonicalize(&ws).join(".jj").join("repo");
+                let expected = pointer.display().to_string().replace('\\', "/");
                 assert!(
-                    message.contains(&pointer.display().to_string()),
+                    message.replace('\\', "/").contains(&expected),
                     "the pointer path is named: {message}"
                 );
                 assert!(message.contains("jj git colocation enable"), "{message}");

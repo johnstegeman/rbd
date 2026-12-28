@@ -1430,8 +1430,8 @@ fn check(
     home: &Path,
     output: &Output,
 ) -> Result<(), String> {
-    let stdout = normalise(&String::from_utf8_lossy(&output.stdout));
-    let stderr = normalise(&String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let exit = output.status.code().unwrap_or(-1);
 
     match &scenario.expect {
@@ -1526,7 +1526,7 @@ fn check(
             }
             lines.push(format!("cwd: {}", normalise(&cwd.display().to_string())));
             let expected = lines.join("\n");
-            if stdout.trim_end() != expected {
+            if normalise(stdout.trim_end()) != expected {
                 return Err(format!(
                     "text output mismatch:\n--- expected ---\n{expected}\n--- got ---\n{}",
                     stdout.trim_end()
@@ -1577,16 +1577,17 @@ fn check(
             } else {
                 if let Some(needle) = scenario.stderr_contains {
                     let expected = expand(needle, fixture, cwd, home);
-                    if !stderr.contains(&expected) {
+                    if !normalise(&stderr).contains(&expected) {
                         return Err(format!("stderr missing {expected:?}; got {stderr:?}"));
                     }
                 }
-                let trimmed = stderr.trim_end();
+                let trimmed = normalise(stderr.trim_end());
                 match trimmed.strip_prefix("error: ") {
                     Some(message) => message.to_string(),
                     None => return Err(format!("stderr is not an rbd error message: {stderr:?}")),
                 }
             };
+            let message = normalise(&message);
             if let Some(exact) = exact {
                 let expected = expand(exact, fixture, cwd, home);
                 if message != expected {
@@ -1617,7 +1618,7 @@ fn check_stderr(
 ) -> Result<(), String> {
     if let Some(needle) = needle {
         let expected = expand(needle, fixture, cwd, home);
-        if !stderr.contains(&expected) {
+        if !normalise(stderr).contains(&expected) {
             return Err(format!("stderr missing {expected:?}; got {stderr:?}"));
         }
     } else if !stderr.trim().is_empty() {
@@ -1627,8 +1628,9 @@ fn check_stderr(
 }
 
 fn check_field(key: &str, data: &serde_json::Value, expected: &str) -> Result<(), String> {
+    let expected = normalise(expected);
     match data.get(key).and_then(|v| v.as_str()) {
-        Some(actual) if actual == expected => Ok(()),
+        Some(actual) if normalise(actual) == expected => Ok(()),
         other => Err(format!(
             "field {key}: expected {expected:?}, got {other:?} (data {data})"
         )),

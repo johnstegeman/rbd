@@ -1,1 +1,2 @@
 tests/golden/** -text eol=lf
+THIRDPARTY-NOTICES.md text eol=lf

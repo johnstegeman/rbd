@@ -24,9 +24,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Fixture {
-        let base = std::env::temp_dir()
-            .canonicalize()
-            .expect("canonical temp dir");
+        let base = canonicalize(&std::env::temp_dir());
         let root = base.join(format!("rbd-probe-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
@@ -244,7 +242,7 @@ fn canonicalize_resolves_dot_dot_and_missing_paths() {
     // path that names it contains `..`.
     assert_eq!(
         canonicalize(&fixture.path("a/b/missing/../leaf")),
-        canonicalize(&fixture.path("a")).join("b/leaf")
+        canonicalize(&fixture.path("a")).join("b").join("leaf")
     );
     assert_eq!(
         canonicalize(&fixture.path("a/./b/../../missing")),
