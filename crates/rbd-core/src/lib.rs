@@ -39,9 +39,10 @@ pub use conflicts::{
     append_conflict, conflicts_path, read_conflicts, ConflictRecord, CONFLICTS_FILE,
 };
 pub use convert::{
-    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_export,
-    parse_priority, title_of, BdComment, BdDependency, BdIssue, Class, Record, StatusMapping,
-    CONVERSION_TAG,
+    classify, dropped_fields, map_dependency, map_status, map_type, merge_metadata,
+    normalise_labels, normalise_ts, parse_export, parse_priority, plan_edges, title_of, BdComment,
+    BdDependency, BdIssue, Class, DepMapping, DependencyCandidate, EdgeCounts, EdgeOutcome,
+    ExistingGate, PlannedEdge, Record, StatusMapping, StoreState, CONVERSION_TAG,
 };
 pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
