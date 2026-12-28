@@ -17,8 +17,8 @@ description = "End-to-end smoke: init, create, ready, claim, close, sync to a lo
 run = "sh scripts/smoke.sh"
 
 [tasks.test]
-description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network."
-run = "cargo fetch --locked && cargo test --workspace"
+description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network. `--no-fail-fast` reports every failing test binary in one run."
+run = "cargo fetch --locked && cargo test --workspace --no-fail-fast"
 
 [tasks.test-linux]
 description = "Run the test suite on Linux in Docker with the Rust version mise pins (the CI Linux leg, locally; needs Docker and the network for crates)."

@@ -1408,10 +1408,19 @@ fn run_scenario(scenario: &Scenario) -> Result<Outcome, String> {
     Ok(Outcome::Passed)
 }
 
+/// Path separators normalised to `/` so templated expectations and Windows
+/// output compare equal.
+fn normalise(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
 fn expand(text: &str, fixture: &Fixture, cwd: &Path, home: &Path) -> String {
-    text.replace("{T}", &fixture.root.display().to_string())
-        .replace("{cwd}", &cwd.display().to_string())
-        .replace("{home}", &home.display().to_string())
+    normalise(
+        &text
+            .replace("{T}", &fixture.root.display().to_string())
+            .replace("{cwd}", &cwd.display().to_string())
+            .replace("{home}", &home.display().to_string()),
+    )
 }
 
 fn check(
@@ -1421,8 +1430,8 @@ fn check(
     home: &Path,
     output: &Output,
 ) -> Result<(), String> {
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = normalise(&String::from_utf8_lossy(&output.stdout));
+    let stderr = normalise(&String::from_utf8_lossy(&output.stderr));
     let exit = output.status.code().unwrap_or(-1);
 
     match &scenario.expect {
@@ -1448,16 +1457,28 @@ fn check(
                 .ok_or_else(|| format!("envelope has no data: {stdout:?}"))?;
             let expected_store = canonicalize(&fixture.path(store));
             let expected_data = canonicalize(&expected_store.join("data"));
-            check_field("store", data, &expected_store.display().to_string())?;
-            check_field("data", data, &expected_data.display().to_string())?;
+            check_field(
+                "store",
+                data,
+                &normalise(&expected_store.display().to_string()),
+            )?;
+            check_field(
+                "data",
+                data,
+                &normalise(&expected_data.display().to_string()),
+            )?;
             check_field("prefix", data, "rbd")?;
             check_field("kind", data, kind)?;
             check_field("resolved_by", data, resolved_by)?;
-            check_field("cwd", data, &cwd.display().to_string())?;
+            check_field("cwd", data, &normalise(&cwd.display().to_string()))?;
             match redirected_from {
                 Some(rel) => {
                     let expected = canonicalize(&fixture.path(rel));
-                    check_field("redirected_from", data, &expected.display().to_string())?;
+                    check_field(
+                        "redirected_from",
+                        data,
+                        &normalise(&expected.display().to_string()),
+                    )?;
                 }
                 None => {
                     let value = data
@@ -1488,8 +1509,11 @@ fn check(
             let expected_store = canonicalize(&fixture.path(store));
             let expected_data = canonicalize(&expected_store.join("data"));
             let mut lines = vec![
-                format!("store: {}", expected_store.display()),
-                format!("data: {}", expected_data.display()),
+                format!(
+                    "store: {}",
+                    normalise(&expected_store.display().to_string())
+                ),
+                format!("data: {}", normalise(&expected_data.display().to_string())),
                 "prefix: rbd".to_string(),
                 format!("kind: {kind}"),
                 format!("resolved_by: {resolved_by}"),
@@ -1497,10 +1521,10 @@ fn check(
             if let Some(rel) = redirected_from {
                 lines.push(format!(
                     "redirected_from: {}",
-                    canonicalize(&fixture.path(rel)).display()
+                    normalise(&canonicalize(&fixture.path(rel)).display().to_string())
                 ));
             }
-            lines.push(format!("cwd: {}", cwd.display()));
+            lines.push(format!("cwd: {}", normalise(&cwd.display().to_string())));
             let expected = lines.join("\n");
             if stdout.trim_end() != expected {
                 return Err(format!(
