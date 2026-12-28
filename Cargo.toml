@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rbd-core", "crates/rbd-cli", "crates/rbd-mcp"]
+members = ["crates/rbd-core", "crates/rbd-cli", "crates/rbd-mcp", "crates/rbd-dist"]
 exclude = ["spikes/0-rust-binding", "spikes/1-pull-cost"]
 
 [workspace.package]
@@ -25,3 +25,8 @@ serde_norway = "0.9"
 rmcp = { version = "=3.12.0", default-features = false }
 tokio = { version = "1", default-features = false }
 rbd-mcp = { path = "crates/rbd-mcp" }
+# Step 7c: the rbd-dist packaging tool. Pure Rust only: flate2's rust_backend is
+# miniz_oxide, zip builds with deflate alone, and tar is plain Rust (no C code).
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

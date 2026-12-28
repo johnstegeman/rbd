@@ -81,6 +81,10 @@ run = "cargo test --release -p rbd-cli --test prime -- --ignored --nocapture per
 description = "Step 7a follow-up (rbd-220w): whole `rbd doctor` at a 2,000-issue store (release build) stays under 2 s. Prints each check's time and the total."
 run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture perf_doctor"
 
+[tasks.notices]
+description = "Regenerate THIRDPARTY-NOTICES.md from the dependency tree (offline and locked)."
+run = "cargo run --offline --locked --quiet -p rbd-dist -- notices --write"
+
 [tasks.lint]
 description = "Format and lint the workspace. This is what CI runs on all three platforms."
 run = "cargo fmt --check --all && cargo clippy --workspace --all-targets --release -- -D warnings"
