@@ -1,7 +1,8 @@
 //! rbd: the command-line front end. Argument parsing and output formatting
 //! only; every operation lives in `rbd-core`.
 
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,16 +10,17 @@ use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
-    create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
+    convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
     sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
-    Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue,
-    Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions,
-    PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput,
-    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
+    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
+    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
+    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -279,6 +281,25 @@ enum Command {
         /// Include local-only wisps in the export.
         #[arg(long)]
         include_wisps: bool,
+    },
+    /// Convert a bd store into this rbd store; a preflight failure writes nothing.
+    ConvertFromBd {
+        /// Read a saved bd export from this path (`-` reads stdin); without it
+        /// rbd runs `bd export --all --include-memories`.
+        #[arg(long, value_name = "PATH")]
+        from: Option<String>,
+        /// The working directory `bd export` runs in (default: the current directory).
+        #[arg(long, value_name = "PATH")]
+        bd_dir: Option<PathBuf>,
+        /// Run the whole read, mapping and preflight without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Drop the records preflight rejects and convert the rest.
+        #[arg(long)]
+        skip_invalid: bool,
+        /// Also write the full report as JSON to this path, which must not exist.
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
     },
     /// Sync the store with its remote.
     Sync {
@@ -649,6 +670,20 @@ fn run() -> Result<u8, Error> {
             output,
             include_wisps,
         }) => cmd_export(&cli, format, output.as_deref(), *include_wisps),
+        Some(Command::ConvertFromBd {
+            from,
+            bd_dir,
+            dry_run,
+            skip_invalid,
+            report,
+        }) => cmd_convert_from_bd(
+            &cli,
+            from.as_deref(),
+            bd_dir.as_deref(),
+            *dry_run,
+            *skip_invalid,
+            report.as_deref(),
+        ),
         None => Err(Error::Usage(
             "no command given; run `rbd --help`".to_string(),
         )),
@@ -1444,6 +1479,105 @@ fn cmd_sync(cli: &Cli, dry_run: bool) -> Result<u8, Error> {
     Ok(0)
 }
 
+/// `rbd convert-from-bd`: one conversion under the exclusive lock (contract
+/// `docs/design/convert-from-bd.md` section 1). `--report` is checked first, so
+/// an existing path is exit 2 before the store is resolved or any input is
+/// read; then the report is printed (text, or the success envelope with
+/// `--json`), then `--report` is written. Preflight failure prints the report
+/// as well and is exit 6; every other failure propagates unchanged.
+fn cmd_convert_from_bd(
+    cli: &Cli,
+    from: Option<&str>,
+    bd_dir: Option<&Path>,
+    dry_run: bool,
+    skip_invalid: bool,
+    report: Option<&Path>,
+) -> Result<u8, Error> {
+    if let Some(path) = report {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(Error::Usage(format!(
+                "--report {} already exists; pass a path that does not exist yet",
+                path.display()
+            )));
+        }
+    }
+    let where_out = resolved(cli)?;
+    let input = match from {
+        Some("-") => ConvertInput::Stdin,
+        Some(path) => ConvertInput::File(PathBuf::from(path)),
+        None => ConvertInput::Bd {
+            dir: match bd_dir {
+                Some(dir) => dir.to_path_buf(),
+                None => std::env::current_dir().map_err(|err| {
+                    Error::Unexpected(format!("cannot read the current directory: {err}"))
+                })?,
+            },
+        },
+    };
+    let request = ConvertRequest {
+        data: where_out.data.clone(),
+        prefix: where_out.prefix.clone(),
+        input,
+        dry_run,
+        skip_invalid,
+        actor: actor(cli),
+    };
+    let outcome = convert_from_bd(&request)?;
+    if cli.json {
+        println!("{}", Envelope::success(&outcome.report).to_json());
+    } else {
+        print_conversion_report(&outcome.report, outcome.blocked);
+    }
+    if let Some(path) = report {
+        write_conversion_report(path, &outcome.report, !dry_run && !outcome.blocked)?;
+    }
+    Ok(if outcome.blocked { 6 } else { 0 })
+}
+
+/// Write the conversion report to `path`, which must not exist yet (create-new):
+/// the pretty JSON plus a trailing newline. A failed write is exit 1, with
+/// `path`, `os_error` and `committed` in `error.details`; the message says when
+/// the conversion itself had already been committed, so the loss is only the
+/// report file.
+fn write_conversion_report(
+    path: &Path,
+    report: &ConversionReport,
+    committed: bool,
+) -> Result<(), Error> {
+    let json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(report).expect("the conversion report serialises")
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| report_write_error(path, &err, committed))?;
+    file.write_all(json.as_bytes())
+        .map_err(|err| report_write_error(path, &err, committed))
+}
+
+/// The exit 1 failure for a `--report` write: `path`, `os_error` and whether
+/// the conversion itself was committed, in the error detail and the message.
+fn report_write_error(path: &Path, err: &std::io::Error, committed: bool) -> Error {
+    let message = if committed {
+        format!(
+            "the conversion itself was committed, but the report could not be written to {}: {err}",
+            path.display()
+        )
+    } else {
+        format!(
+            "the report could not be written to {}: {err}",
+            path.display()
+        )
+    };
+    Error::Unexpected(message).with_details(serde_json::json!({
+        "path": path.display().to_string(),
+        "os_error": err.to_string(),
+        "committed": committed,
+    }))
+}
+
 /// `rbd mcp`: serve MCP on stdout, so `--json` has no meaning here and is
 /// refused before the store is resolved (exit 2). A missing store exits 3
 /// with the message on stderr and stdout still empty.
@@ -1751,6 +1885,139 @@ fn print_doctor(report: &DoctorReport) {
         "summary: {} ok, {} warn, {} error, {} fixed",
         summary.ok, summary.warn, summary.error, summary.fixed
     );
+}
+
+/// The text form of the conversion report: one line per report key, in contract
+/// section 8 order (maps as `k=v` pairs joined by `,`, or `none` when empty;
+/// lists as their length), then one line per problem class with the first five
+/// ids and `(+n more)`, then the last line. `blocked` is what the outcome says
+/// rather than the report: preflight failure and a `--skip-invalid` conversion
+/// both leave problems listed.
+fn print_conversion_report(report: &ConversionReport, blocked: bool) {
+    println!("mode: {}", report.mode);
+    println!(
+        "source: {} records={} prefixes={}",
+        report.source.kind,
+        report.source.records,
+        list_or_none(&report.source.prefixes)
+    );
+    println!(
+        "created: issues={} wisps={} gates={} comments={} memories={} edges=BLOCKS={} WAITS_FOR={} PARENT_OF={} RELATED={} DISCOVERED_FROM={}",
+        report.created.issues,
+        report.created.wisps,
+        report.created.gates,
+        report.created.comments,
+        report.created.memories,
+        report.created.edges.blocks,
+        report.created.edges.waits_for,
+        report.created.edges.parent_of,
+        report.created.edges.related,
+        report.created.edges.discovered_from
+    );
+    println!(
+        "existing_skipped: issues={} wisps={} gates={} comments={} memories={} edges={}",
+        report.existing_skipped.issues,
+        report.existing_skipped.wisps,
+        report.existing_skipped.gates,
+        report.existing_skipped.comments,
+        report.existing_skipped.memories,
+        report.existing_skipped.edges
+    );
+    println!(
+        "skipped: infra={} by_type={} orphan_gates={} unknown_type={}",
+        report.skipped.infra.total,
+        pairs_or_none(&report.skipped.infra.by_type),
+        report.skipped.orphan_gates.len(),
+        report.skipped.unknown_type
+    );
+    println!(
+        "gates: await_type={}",
+        pairs_or_none(&report.gates.by_await_type)
+    );
+    println!(
+        "dropped: edges=dangling={} wisp={} identity={} self={} duplicate={} fields={} labels={} comments={}",
+        report.dropped.edges.dangling,
+        report.dropped.edges.wisp,
+        report.dropped.edges.identity,
+        report.dropped.edges.self_edge,
+        report.dropped.edges.duplicate,
+        pairs_or_none(&report.dropped.fields),
+        report.dropped.labels,
+        report.dropped.comments
+    );
+    println!(
+        "notes: blocked_to_open={} in_progress_unclaimed={} extra_parent={} cycle_downgraded={} unknown_status={} unknown_dep_type={} memory_key_changed={} empty_title={}",
+        report.notes.blocked_to_open,
+        report.notes.in_progress_unclaimed,
+        report.notes.extra_parent,
+        report.notes.cycle_downgraded.len(),
+        pairs_or_none(&report.notes.unknown_status),
+        pairs_or_none(&report.notes.unknown_dep_type),
+        report.notes.memory_key_changed.len(),
+        report.notes.empty_title
+    );
+    println!("templates: {}", report.templates);
+    println!("problems: {}", report.problems.len());
+    println!("conflicts: {}", report.conflicts.len());
+    for (code, ids) in problem_classes(report) {
+        let shown: Vec<&str> = ids.iter().take(5).copied().collect();
+        let more = if ids.len() > 5 {
+            format!(" (+{} more)", ids.len() - 5)
+        } else {
+            String::new()
+        };
+        println!("{code}: {}{more}", shown.join(", "));
+    }
+    println!("{}", conversion_last_line(report, blocked));
+}
+
+/// The problem ids of the report grouped by code, one group per class in
+/// report order (the report is already sorted by code then id).
+fn problem_classes(report: &ConversionReport) -> Vec<(&str, Vec<&str>)> {
+    let mut classes: Vec<(&str, Vec<&str>)> = Vec::new();
+    for problem in &report.problems {
+        match classes.iter_mut().find(|(code, _)| *code == problem.code) {
+            Some((_, ids)) => ids.push(problem.id.as_str()),
+            None => classes.push((problem.code, vec![problem.id.as_str()])),
+        }
+    }
+    classes
+}
+
+/// The documented last line of the text report: what happened to the store and
+/// the next step (`rbd sync`), or why nothing was written.
+fn conversion_last_line(report: &ConversionReport, blocked: bool) -> String {
+    let dropped = report.problems.len();
+    if blocked {
+        format!("nothing written; {dropped} preflight problems")
+    } else if report.mode == "dry_run" {
+        "dry run; nothing written".to_string()
+    } else if dropped > 0 {
+        format!("converted ({dropped} records dropped); run rbd sync to publish")
+    } else {
+        "converted; run rbd sync to publish".to_string()
+    }
+}
+
+/// A list joined by `,`, or `none` when it is empty.
+fn list_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(",")
+    }
+}
+
+/// A map as `k=v` pairs joined by `,`, or `none` when it is empty.
+fn pairs_or_none(map: &BTreeMap<String, usize>) -> String {
+    if map.is_empty() {
+        "none".to_string()
+    } else {
+        map.iter()
+            .map(|(key, count)| format!("{key}={count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// The text form of one conflict record: `<at> <kind> <id>`, then the record's
