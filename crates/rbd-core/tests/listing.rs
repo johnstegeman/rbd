@@ -5,8 +5,8 @@ mod common;
 
 use common::{fresh, NOW};
 use rbd_core::{
-    add_gate, blocked_issues, close_wisp, create_issue, create_wisp, dep_add, list_issues,
-    ready_issues, with_store_read, with_store_write, Digest, ListFilter, NewIssue,
+    add_gate, blocked_issues, close_issue, close_wisp, create_issue, create_wisp, dep_add,
+    list_issues, ready_issues, with_store_read, with_store_write, Digest, ListFilter, NewIssue,
 };
 
 #[test]
@@ -123,7 +123,7 @@ fn sorted_ids(rows: Vec<Digest>) -> Vec<String> {
 #[test]
 fn label_filter_truth_table() {
     let data = fresh("listing-label-filter");
-    let (a, b, c, d) = with_store_write(&data, |conn| {
+    let (a, b, c, d, closed_x, bug_x) = with_store_write(&data, |conn| {
         let mut seed = |title: &str, labels: &[&str]| -> rbd_core::Result<String> {
             Ok(create_issue(
                 conn,
@@ -138,12 +138,29 @@ fn label_filter_truth_table() {
             )?
             .id)
         };
-        Ok((
-            seed("A", &["x", "y"])?,
-            seed("B", &["x"])?,
-            seed("C", &["y"])?,
-            seed("D", &[])?,
-        ))
+        let a = seed("A", &["x", "y"])?;
+        let b = seed("B", &["x"])?;
+        let c = seed("C", &["y"])?;
+        let d = seed("D", &[])?;
+        // A closed x-labelled issue and a bug-typed x-labelled issue, so the
+        // rows combining labels with status or type by AND have something to
+        // return instead of only proving that nothing matches.
+        let closed_x = seed("E", &["x"])?;
+        close_issue(conn, &closed_x, Some("done"), NOW)?;
+        let bug_x = create_issue(
+            conn,
+            &NewIssue {
+                title: "F".to_string(),
+                type_: Some("bug".to_string()),
+                labels: vec!["x".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        Ok((a, b, c, d, closed_x, bug_x))
     })
     .expect("seed");
 
@@ -167,23 +184,35 @@ fn label_filter_truth_table() {
         }
     };
 
-    // No filter at all lists every open issue.
+    // No filter at all lists every open issue (the closed one stays out).
     assert_eq!(
         rows(&ListFilter::default()),
-        expect(vec![a.clone(), b.clone(), c.clone(), d.clone()])
+        expect(vec![
+            a.clone(),
+            b.clone(),
+            c.clone(),
+            d.clone(),
+            bug_x.clone()
+        ])
     );
-    // labels: ["x"] -> A, B
-    assert_eq!(rows(&labels(&["x"])), expect(vec![a.clone(), b.clone()]));
+    // labels: ["x"] -> A, B, the bug F (the closed x issue stays out)
+    assert_eq!(
+        rows(&labels(&["x"])),
+        expect(vec![a.clone(), b.clone(), bug_x.clone()])
+    );
     // labels: ["x,y"] -> A (one value, the comma is AND shorthand)
     assert_eq!(rows(&labels(&["x,y"])), expect(vec![a.clone()]));
     // labels: ["x", "y"] -> A
     assert_eq!(rows(&labels(&["x", "y"])), expect(vec![a.clone()]));
-    // label_any: ["x"] -> A, B
-    assert_eq!(rows(&label_any(&["x"])), expect(vec![a.clone(), b.clone()]));
-    // label_any: ["x,y"] -> A, B, C
+    // label_any: ["x"] -> A, B, the bug F
+    assert_eq!(
+        rows(&label_any(&["x"])),
+        expect(vec![a.clone(), b.clone(), bug_x.clone()])
+    );
+    // label_any: ["x,y"] -> A, B, C, the bug F
     assert_eq!(
         rows(&label_any(&["x,y"])),
-        expect(vec![a.clone(), b.clone(), c.clone()])
+        expect(vec![a.clone(), b.clone(), c.clone(), bug_x.clone()])
     );
     // labels: ["x"], label_any: ["y"] -> A
     assert_eq!(
@@ -198,21 +227,22 @@ fn label_filter_truth_table() {
     assert_eq!(rows(&labels(&["X"])), Vec::<String>::new());
     // labels: ["a, b"] -> none (" b" is literal, never trimmed)
     assert_eq!(rows(&labels(&["a, b"])), Vec::<String>::new());
-    // labels: ["x"], status: "closed" -> none (combine with status by AND)
+    // labels: ["x"], status: "closed" -> the closed x issue alone (the open x
+    // issues drop out: the two filters combine by AND)
     assert_eq!(
         rows(&ListFilter {
             status: Some("closed".to_string()),
             ..labels(&["x"])
         }),
-        Vec::<String>::new()
+        expect(vec![closed_x.clone()])
     );
-    // labels: ["x"], type_: "bug" -> none (combine with type by AND)
+    // labels: ["x"], type_: "bug" -> the bug x issue alone (combined by AND)
     assert_eq!(
         rows(&ListFilter {
             type_: Some("bug".to_string()),
             ..labels(&["x"])
         }),
-        Vec::<String>::new()
+        expect(vec![bug_x.clone()])
     );
 
     // An empty or whitespace-only piece is a usage error, in either field.
@@ -309,13 +339,23 @@ fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
     // The issue row carries no `wisp` field at all.
     assert!(!serde_json::to_string(&rows[1])
         .expect("json")
-        .contains("wisp"));
+        .contains("\"wisp\""));
 
     // Every filter field applies to wisp rows too, combining by AND.
     // labels: ["x"] -> the open wisp only
     assert_eq!(
         ids(&ListFilter {
             labels: vec!["x".to_string()],
+            ..include.clone()
+        }),
+        vec![open_wisp.clone()]
+    );
+    // label_any: ["x"] with status open -> the open wisp only: neither issue
+    // carries x, and the closed wisp is out
+    assert_eq!(
+        ids(&ListFilter {
+            label_any: vec!["x".to_string()],
+            status: Some("open".to_string()),
             ..include.clone()
         }),
         vec![open_wisp.clone()]
@@ -382,7 +422,7 @@ fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
 #[test]
 fn ready_takes_a_list_filter_and_can_include_wisps() {
     let data = fresh("listing-ready-filter");
-    let (ready_issue, open_wisp, closed_wisp) = with_store_write(&data, |conn| {
+    let (ready_issue, other_ready, open_wisp, closed_wisp) = with_store_write(&data, |conn| {
         let ready_issue = create_issue(
             conn,
             &NewIssue {
@@ -395,12 +435,29 @@ fn ready_takes_a_list_filter_and_can_include_wisps() {
             NOW,
         )?
         .id;
+        // A second ready issue under a different label, so the label filter
+        // below has a row it must exclude.
+        let other_ready = create_issue(
+            conn,
+            &NewIssue {
+                title: "Other ready work".to_string(),
+                labels: vec!["other".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
         // A pending human gate is a `gate` reason: the issue is blocked and
-        // its absence from `ready` is the blocked-row check.
+        // its absence from `ready` is the blocked-row check. Priority 1 sorts
+        // it ahead of every ready row, so a truncate-before-retain bug cannot
+        // survive the `limit: Some(1)` assertion below.
         let blocked_issue = create_issue(
             conn,
             &NewIssue {
                 title: "Blocked work".to_string(),
+                priority: Some(1),
                 ..NewIssue::default()
             },
             "rbd",
@@ -433,7 +490,7 @@ fn ready_takes_a_list_filter_and_can_include_wisps() {
         )?
         .id;
         close_wisp(conn, &closed_wisp, "rbd", Some("done"), NOW)?;
-        Ok((ready_issue, open_wisp, closed_wisp))
+        Ok((ready_issue, other_ready, open_wisp, closed_wisp))
     })
     .expect("seed");
 
@@ -449,23 +506,32 @@ fn ready_takes_a_list_filter_and_can_include_wisps() {
         ids
     };
 
-    // The default filter is the old `ready`: the ready issue alone; no wisp,
-    // no blocked issue.
-    assert_eq!(ready(&ListFilter::default()), vec![ready_issue.clone()]);
+    // The default filter is the old `ready`: the two open issues with no
+    // reason; no wisp, no blocked issue.
+    assert_eq!(
+        ready(&ListFilter::default()),
+        sorted(vec![ready_issue.clone(), other_ready.clone()])
+    );
 
-    // With include_wisps: the ready issue and the open wisp are in, the
-    // blocked issue and the closed wisp are out.
+    // With include_wisps: the open wisp joins, the blocked issue and the
+    // closed wisp stay out.
     let with_wisps = sorted(ready(&ListFilter {
         include_wisps: true,
         ..ListFilter::default()
     }));
     assert_eq!(
         with_wisps,
-        sorted(vec![ready_issue.clone(), open_wisp.clone()])
+        sorted(vec![
+            ready_issue.clone(),
+            other_ready.clone(),
+            open_wisp.clone()
+        ])
     );
     assert!(!with_wisps.contains(&closed_wisp));
 
-    // Label filters apply to the ready listing, wisp rows included.
+    // Label filters apply to the ready listing, wisp rows included: `ship`
+    // keeps the ship-labelled ready issue and the wisp, and drops the issue
+    // labelled `other`.
     assert_eq!(
         sorted(ready(&ListFilter {
             labels: vec!["ship".to_string()],
@@ -475,20 +541,14 @@ fn ready_takes_a_list_filter_and_can_include_wisps() {
         sorted(vec![ready_issue.clone(), open_wisp.clone()])
     );
 
-    // limit truncates after the blocked rows are dropped.
-    assert_eq!(
-        ready(&ListFilter {
-            limit: Some(1),
-            ..ListFilter::default()
-        })
-        .len(),
-        1
-    );
+    // limit truncates after the blocked rows are dropped: the blocked issue
+    // sorts first (priority 1), so truncating before the drop would leave
+    // nothing. Every ready row shares priority 2 and `created_at` `NOW`, so
+    // the one that survives is the lowest id of the ready set.
     let limited = ready(&ListFilter {
         limit: Some(1),
         include_wisps: true,
         ..ListFilter::default()
     });
-    assert_eq!(limited.len(), 1);
-    assert!(limited[0] == ready_issue || limited[0] == open_wisp);
+    assert_eq!(limited, vec![with_wisps[0].clone()]);
 }

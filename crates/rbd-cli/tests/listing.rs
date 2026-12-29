@@ -138,9 +138,16 @@ fn list_and_ready_take_label_filters_and_include_wisps() {
         project.ids(&["list", "--label", "x", "--label-any", "y"]),
         Vec::<String>::new()
     );
-    // Whitespace around a comma is a literal, never trimmed: no match, exit 0.
+    // Whitespace around a comma is a literal, never trimmed: `--label-any
+    // "x, y"` is `x` or ` y`, so only the x-labelled issue matches (a trimmed
+    // piece would also match the y-labelled one), and `--label " x"` matches
+    // nothing.
     assert_eq!(
-        project.ids(&["list", "--label", "x, y"]),
+        project.ids(&["list", "--label-any", "x, y"]),
+        vec![x.clone()]
+    );
+    assert_eq!(
+        project.ids(&["list", "--label", " x"]),
         Vec::<String>::new()
     );
 

@@ -63,11 +63,24 @@ pub struct ContextArgs {
 #[serde(deny_unknown_fields)]
 pub struct StatsArgs {}
 
+/// The label filters of a read tool: each value may carry commas, which
+/// `rbd_core` splits and validates.
+fn label_filter(
+    label: Option<OneOrMany>,
+    label_any: Option<OneOrMany>,
+) -> (Vec<String>, Vec<String>) {
+    (
+        label.map(OneOrMany::values).unwrap_or_default(),
+        label_any.map(OneOrMany::values).unwrap_or_default(),
+    )
+}
+
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;
+    let (labels, label_any) = label_filter(args.label, args.label_any);
     let filter = ListFilter {
-        labels: args.label.map(OneOrMany::values).unwrap_or_default(),
-        label_any: args.label_any.map(OneOrMany::values).unwrap_or_default(),
+        labels,
+        label_any,
         include_wisps: args.include_wisps.unwrap_or(false),
         ..ListFilter::default()
     };
@@ -85,12 +98,13 @@ pub fn blocked(state: &ServerState, value: serde_json::Value) -> Result<serde_js
 
 pub fn list(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ListArgs = args::parse(value.as_object())?;
+    let (labels, label_any) = label_filter(args.label, args.label_any);
     let filter = ListFilter {
         status: args.status,
         type_: args.r#type,
         assignee: args.assignee,
-        labels: args.label.map(OneOrMany::values).unwrap_or_default(),
-        label_any: args.label_any.map(OneOrMany::values).unwrap_or_default(),
+        labels,
+        label_any,
         priority: args.priority,
         all: args.all.unwrap_or(false),
         include_wisps: args.include_wisps.unwrap_or(false),

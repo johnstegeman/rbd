@@ -319,6 +319,23 @@ async fn list_and_ready_take_label_filters_and_include_wisps() {
             .all(|row| row.get("wisp").is_none()),
         "an issue row omits the wisp marker"
     );
+    // `list` takes `include_wisps` too: the default rows carry no `wisp` key
+    // at all, and the merged listing adds the wisp (neither issue has a label
+    // filter here, so all three rows come back).
+    assert!(
+        items(&call(&client, "list", json!({})).await)
+            .iter()
+            .all(|row| row.get("wisp").is_none()),
+        "a list row omits the wisp marker"
+    );
+    let merged = items(&call(&client, "list", json!({"include_wisps": true})).await);
+    assert_eq!(merged.len(), 3, "{merged:?}");
+    assert!(
+        merged
+            .iter()
+            .any(|row| row["wisp"] == json!(true) && row["parent"].is_null()),
+        "{merged:?}"
+    );
     client.cancel().await.expect("cancel");
 }
 

@@ -279,6 +279,15 @@ pub(crate) fn list_of_strings(value: &Value) -> Vec<String> {
     }
 }
 
+/// The sorted labels of a row column: the stored list is copied, sorted and
+/// never deduplicated (labels are stored sorted and unique; a legacy note may
+/// not be).
+pub(crate) fn sorted_labels(row: &[Value], index: usize) -> Vec<String> {
+    let mut labels = row.get(index).map(list_of_strings).unwrap_or_default();
+    labels.sort();
+    labels
+}
+
 pub(crate) fn run(
     conn: &mut Connection,
     cypher: &str,
@@ -788,20 +797,25 @@ fn label_values(values: &[String]) -> Result<Vec<String>> {
     Ok(pieces)
 }
 
-/// Every one of the filter's `labels` is present (AND) and, when `label_any`
-/// is non-empty, so is at least one of those (OR). Exact, case-sensitive, and
-/// never trimmed.
-fn labels_match(labels: &[String], filter: &ListFilter) -> bool {
+/// Every one of the AND labels is present and, when the OR list is
+/// non-empty, so is at least one of those. Exact, case-sensitive, and never
+/// trimmed.
+fn labels_match(labels: &[String], all_of: &[String], any_of: &[String]) -> bool {
     let present = |wanted: &String| labels.iter().any(|value| value == wanted);
-    filter.labels.iter().all(present)
-        && (filter.label_any.is_empty() || filter.label_any.iter().any(present))
+    all_of.iter().all(present) && (any_of.is_empty() || any_of.iter().any(present))
 }
 
 /// The per-row filter of a listing: status, type, assignee, priority and
 /// labels. One predicate runs every row of the merged listing, issue rows and
-/// wisp rows alike, so the whole filter applies to both. `filter` carries the
-/// already-split label sets.
-fn digest_matches(digest: &Digest, filter: &ListFilter) -> bool {
+/// wisp rows alike, so the whole filter applies to both. `all_of` and `any_of`
+/// are the already-split label sets, handed over explicitly so a caller cannot
+/// pass raw values that still carry commas.
+fn digest_matches(
+    digest: &Digest,
+    filter: &ListFilter,
+    all_of: &[String],
+    any_of: &[String],
+) -> bool {
     match &filter.status {
         Some(wanted) if &digest.status != wanted => return false,
         None if !filter.all && digest.status == "closed" => return false,
@@ -822,7 +836,7 @@ fn digest_matches(digest: &Digest, filter: &ListFilter) -> bool {
             return false;
         }
     }
-    labels_match(&digest.labels, filter)
+    labels_match(&digest.labels, all_of, any_of)
 }
 
 /// List issue digests with the filters, in a deterministic order: priority,
@@ -848,11 +862,8 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     // Split the label filters once, before the rows: a value may carry commas
     // in either field, and a piece that is empty or whitespace-only is a usage
     // error even when no row matches.
-    let label_filter = ListFilter {
-        labels: label_values(&filter.labels)?,
-        label_any: label_values(&filter.label_any)?,
-        ..filter.clone()
-    };
+    let all_of = label_values(&filter.labels)?;
+    let any_of = label_values(&filter.label_any)?;
 
     let rows = run(
         conn,
@@ -863,8 +874,7 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
 
     let mut picked: Vec<(i64, String, Digest)> = Vec::new();
     for row in &rows.rows {
-        let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
-        labels.sort();
+        let labels = sorted_labels(row, 7);
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
         let digest = Digest {
             id: row.first().and_then(opt_str).unwrap_or_default(),
@@ -879,22 +889,18 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
             updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
             wisp: false,
         };
-        if digest_matches(&digest, &label_filter) {
+        if digest_matches(&digest, filter, &all_of, &any_of) {
             picked.push((digest.priority, created_at, digest));
         }
     }
     if filter.include_wisps {
-        for (priority, created_at, digest) in crate::wisps::wisp_listing_rows(conn)? {
-            if digest_matches(&digest, &label_filter) {
+        for (priority, created_at, digest) in crate::wisps::wisp_listing_rows(conn, true)? {
+            if digest_matches(&digest, filter, &all_of, &any_of) {
                 picked.push((priority, created_at, digest));
             }
         }
     }
-    picked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.id.cmp(&b.2.id))
-    });
+    crate::wisps::sort_rows(&mut picked);
     let mut digests: Vec<Digest> = picked.into_iter().map(|(_, _, digest)| digest).collect();
     if let Some(limit) = filter.limit {
         digests.truncate(limit);
@@ -1172,11 +1178,7 @@ pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         assignee: row.get(4).and_then(opt_str),
         parent: parents.get(id).cloned(),
         blocked_by: blocked_by.get(id).cloned().unwrap_or_default(),
-        labels: {
-            let mut labels = row.get(5).map(list_of_strings).unwrap_or_default();
-            labels.sort();
-            labels
-        },
+        labels: sorted_labels(row, 5),
         updated_at: row.get(6).and_then(opt_str).unwrap_or_default(),
         wisp: false,
     })

@@ -188,7 +188,7 @@ A human gate holds its issue until someone passes it; `gate list` hides passed g
 
 ### Wisps
 
-A wisp is a scratch issue that stays on this machine: it is never in `ready`, `blocked`, `list`, `stats` or `export` unless asked (`--include-wisps` on `list`, `ready` and `export`; `blocked` and `stats` have no such flag), and it is never pushed by `sync`. A wisp merged into a `list` or `ready` listing keeps its place in the normal sort order and is marked `wisp: true` with `parent` null and `blocked_by` `[]`.
+A wisp is a scratch issue that stays on this machine. Wisps appear only when asked: `--include-wisps` on `list`, `ready` and `export`; `blocked` and `stats` have no such flag. A wisp is never pushed by `sync`. A wisp merged into a `list` or `ready` listing keeps its place in the normal sort order and is marked `wisp: true` with `parent` null and `blocked_by` `[]`.
 
 ```sh
 WISP=$(rbd wisp create "Scratch idea" -t task)

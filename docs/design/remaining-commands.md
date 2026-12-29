@@ -66,7 +66,7 @@ Edge cases: closing a gated issue leaves its gates alone (a pending gate on a cl
 
 ## 4. Wisps
 
-A wisp is a scratch issue that never leaves this machine. Notes live in `Wisp/<id>.md`, which the data vault's `.gitignore` already excludes; validation already rejects durable-to-wisp edges. Wisps are never in `ready`, `blocked`, `list`, `stats` counts of issues, `prime` or `export` unless asked: `list` and `ready` take `--include-wisps` (hidden alias `--include-ephemeral`; ADR 0015), which merges wisp rows into the same listing and sort order, marked `wisp: true` with `parent` null and `blocked_by` `[]`, and every filter applies to them (`blocked` and `stats` have no such flag); `export` takes `--include-wisps` as it has since v0.1 (section 8).
+A wisp is a scratch issue that never leaves this machine. Notes live in `Wisp/<id>.md`, which the data vault's `.gitignore` already excludes; validation already rejects durable-to-wisp edges. Wisps appear only when asked: `--include-wisps` on `list`, `ready` and `export`; `blocked`, `stats` (whose issue counts never include wisps; `wisps` is its separate wisp count) and `prime` have no such flag. On `list` and `ready` (hidden alias `--include-ephemeral`; ADR 0015) it merges wisp rows into the same listing and sort order, marked `wisp: true` with `parent` null and `blocked_by` `[]`, and every filter applies to them; `export` takes its `--include-wisps` as it has since v0.1 (section 8).
 
 v0.1 wisps are standalone: they carry no dependency edges, no comments and no gates (`dep add` and `comment add` already refuse a Wisp endpoint with exit 6). They have the Issue properties with the Wisp id shape (section 1).
 

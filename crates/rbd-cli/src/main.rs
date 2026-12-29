@@ -53,7 +53,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show which store rbd resolves from this directory. Claim refuses an unknown actor while other writes accept one.
+    /// Show which store rbd resolves from this directory.
+    #[command(
+        long_about = "Show which store rbd resolves from this directory. Claim refuses an unknown actor while other writes accept one."
+    )]
     Where,
     /// Create a store for this directory; a rerun writes nothing.
     Init {
@@ -119,17 +122,8 @@ enum Command {
         /// Only issues assigned to this name.
         #[arg(long, value_name = "NAME")]
         assignee: Option<String>,
-        /// Only issues carrying every one of these labels (repeatable; a comma
-        /// inside one value is AND shorthand).
-        #[arg(long = "label", value_name = "LABEL")]
-        label: Vec<String>,
-        /// Only issues carrying at least one of these labels (repeatable; a
-        /// comma inside one value splits it).
-        #[arg(long = "label-any", value_name = "LABEL")]
-        label_any: Vec<String>,
-        /// Merge local-only wisp rows into the listing.
-        #[arg(long = "include-wisps", alias = "include-ephemeral")]
-        include_wisps: bool,
+        #[command(flatten)]
+        label_filter: LabelFilterArgs,
         /// Only issues with this priority.
         #[arg(long, value_name = "N")]
         priority: Option<i64>,
@@ -221,17 +215,8 @@ enum Command {
     },
     /// List the open issues that are ready to pick up.
     Ready {
-        /// Only issues carrying every one of these labels (repeatable; a comma
-        /// inside one value is AND shorthand).
-        #[arg(long = "label", value_name = "LABEL")]
-        label: Vec<String>,
-        /// Only issues carrying at least one of these labels (repeatable; a
-        /// comma inside one value splits it).
-        #[arg(long = "label-any", value_name = "LABEL")]
-        label_any: Vec<String>,
-        /// Merge open local-only wisp rows into the listing.
-        #[arg(long = "include-wisps", alias = "include-ephemeral")]
-        include_wisps: bool,
+        #[command(flatten)]
+        label_filter: LabelFilterArgs,
         /// Stop after this many issues.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
@@ -342,6 +327,22 @@ enum Command {
         /// git's %P: the note's path in the vault.
         path: PathBuf,
     },
+}
+
+/// The label filter flags `list` and `ready` share.
+#[derive(clap::Args)]
+struct LabelFilterArgs {
+    /// Only issues carrying every one of these labels (repeatable; a comma
+    /// inside one value is AND shorthand).
+    #[arg(long = "label", value_name = "LABEL")]
+    label: Vec<String>,
+    /// Only issues carrying at least one of these labels (repeatable; a
+    /// comma inside one value splits it).
+    #[arg(long = "label-any", value_name = "LABEL")]
+    label_any: Vec<String>,
+    /// Merge local-only wisp rows into the listing; `ready` adds open wisps only.
+    #[arg(long = "include-wisps", alias = "include-ephemeral")]
+    include_wisps: bool,
 }
 
 #[derive(Subcommand)]
@@ -535,9 +536,7 @@ fn run() -> Result<u8, Error> {
             status,
             type_,
             assignee,
-            label,
-            label_any,
-            include_wisps,
+            label_filter,
             priority,
             all,
             limit,
@@ -547,11 +546,11 @@ fn run() -> Result<u8, Error> {
                 status: status.clone(),
                 type_: type_.clone(),
                 assignee: assignee.clone(),
-                labels: label.clone(),
-                label_any: label_any.clone(),
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
                 priority: *priority,
                 all: *all,
-                include_wisps: *include_wisps,
+                include_wisps: label_filter.include_wisps,
                 limit: *limit,
             },
         ),
@@ -646,16 +645,14 @@ fn run() -> Result<u8, Error> {
             } => cmd_wisp_gc(&cli, age, *abandoned, *force),
         },
         Some(Command::Ready {
-            label,
-            label_any,
-            include_wisps,
+            label_filter,
             limit,
         }) => cmd_ready(
             &cli,
             ListFilter {
-                labels: label.clone(),
-                label_any: label_any.clone(),
-                include_wisps: *include_wisps,
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
+                include_wisps: label_filter.include_wisps,
                 limit: *limit,
                 ..ListFilter::default()
             },

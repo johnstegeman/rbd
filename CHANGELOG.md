@@ -16,8 +16,9 @@ All notable changes to rbd are recorded in this file. The format is based on
   `list` and `ready` tools take the same `label`, `label_any` and `include_wisps`
   parameters (ADR 0015).
 - `list`, `ready` and `blocked` digests carry `labels` (sorted, `[]` when none) and
-  `updated_at`; the rows in `create --json`, `claim --json`, `wisp list` and `prime --json`
-  carry them too (ADR 0015).
+  `updated_at`; the `--json` data of the other commands carry them too: `create`, `update`,
+  `close`, `claim`, `release`, `wisp create`, `wisp close` and `wisp list`, plus the rows
+  inside `prime --json` (ADR 0015).
 - `rbd where --help` states that `claim` refuses an unknown actor while other writes accept
   one; `where` output is unchanged.
 
