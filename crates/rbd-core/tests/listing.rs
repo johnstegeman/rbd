@@ -5,8 +5,8 @@ mod common;
 
 use common::{fresh, NOW};
 use rbd_core::{
-    blocked_issues, create_issue, create_wisp, dep_add, list_issues, ready_issues, with_store_read,
-    with_store_write, Digest, ListFilter, NewIssue,
+    blocked_issues, close_wisp, create_issue, create_wisp, dep_add, list_issues, ready_issues,
+    with_store_read, with_store_write, Digest, ListFilter, NewIssue,
 };
 
 #[test]
@@ -228,4 +228,147 @@ fn label_filter_truth_table() {
         assert_eq!(error.code(), "usage", "{filter:?}");
         assert_eq!(error.message(), "label must not be empty", "{filter:?}");
     }
+}
+
+/// Wisps join the merged listing behind `include_wisps`
+/// (`docs/superpowers/specs/2026-12-29-listing-surface-design.md`): the default
+/// output is unchanged, a wisp row merges into the issue sort order carrying
+/// `wisp: true`, `parent: null` and `blocked_by: []`, and every `ListFilter`
+/// field applies to it.
+#[test]
+fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
+    let data = fresh("listing-include-wisps");
+    let (issue, open_wisp, closed_wisp) = with_store_write(&data, |conn| {
+        let issue = create_issue(
+            conn,
+            &NewIssue {
+                title: "Work".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        let open_wisp = create_wisp(
+            conn,
+            &NewIssue {
+                title: "Scratch".to_string(),
+                priority: Some(1),
+                labels: vec!["x".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        let closed_wisp = create_wisp(
+            conn,
+            &NewIssue {
+                title: "Old scratch".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        close_wisp(conn, &closed_wisp, "rbd", Some("done"), NOW)?;
+        Ok((issue, open_wisp, closed_wisp))
+    })
+    .expect("seed");
+
+    let list = |filter: &ListFilter| -> Vec<Digest> {
+        with_store_read(&data, |conn| list_issues(conn, filter)).expect("list")
+    };
+    let ids = |filter: &ListFilter| -> Vec<String> {
+        list(filter).into_iter().map(|row| row.id).collect()
+    };
+    let include = ListFilter {
+        include_wisps: true,
+        ..ListFilter::default()
+    };
+
+    // Default output is unchanged: wisps stay out of `list`.
+    assert_eq!(ids(&ListFilter::default()), vec![issue.clone()]);
+
+    // With include_wisps the open wisp merges in ahead of the priority-2 issue
+    // (priority 1 sorts first), the closed wisp stays out, and the wisp row is
+    // the listing shape followed by `wisp: true`.
+    let rows = list(&include);
+    assert_eq!(
+        rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        vec![open_wisp.clone(), issue.clone()]
+    );
+    let expected = format!(
+        "{{\"id\":\"{open_wisp}\",\"title\":\"Scratch\",\"status\":\"open\",\"priority\":1,\"type\":\"task\",\"assignee\":null,\"parent\":null,\"blocked_by\":[],\"labels\":[\"x\"],\"updated_at\":\"{NOW}\",\"wisp\":true}}"
+    );
+    assert_eq!(serde_json::to_string(&rows[0]).expect("json"), expected);
+    // The issue row carries no `wisp` field at all.
+    assert!(!serde_json::to_string(&rows[1])
+        .expect("json")
+        .contains("wisp"));
+
+    // Every filter field applies to wisp rows too, combining by AND.
+    // labels: ["x"] -> the open wisp only
+    assert_eq!(
+        ids(&ListFilter {
+            labels: vec!["x".to_string()],
+            ..include.clone()
+        }),
+        vec![open_wisp.clone()]
+    );
+    // type_: "bug" -> nothing: every row is a task, wisp rows included
+    assert_eq!(
+        ids(&ListFilter {
+            type_: Some("bug".to_string()),
+            ..include.clone()
+        }),
+        Vec::<String>::new()
+    );
+    // status: "closed" -> the closed wisp only
+    assert_eq!(
+        ids(&ListFilter {
+            status: Some("closed".to_string()),
+            ..include.clone()
+        }),
+        vec![closed_wisp.clone()]
+    );
+    // labels and status combine by AND over the merged rows
+    assert_eq!(
+        ids(&ListFilter {
+            labels: vec!["x".to_string()],
+            status: Some("closed".to_string()),
+            ..include.clone()
+        }),
+        Vec::<String>::new()
+    );
+    // priority applies to wisps as well
+    assert_eq!(
+        ids(&ListFilter {
+            priority: Some(1),
+            ..include.clone()
+        }),
+        vec![open_wisp.clone()]
+    );
+    // assignee applies to wisps as well: none of the seeded rows is assigned,
+    // so the wisp rows are filtered out with the issue
+    assert_eq!(
+        ids(&ListFilter {
+            assignee: Some("ada".to_string()),
+            ..include.clone()
+        }),
+        Vec::<String>::new()
+    );
+    // all: true brings the closed wisp in alongside the issue
+    let mut want = vec![issue.clone(), open_wisp.clone(), closed_wisp.clone()];
+    want.sort();
+    assert_eq!(
+        sorted_ids(list(&ListFilter {
+            all: true,
+            ..include.clone()
+        })),
+        want
+    );
 }

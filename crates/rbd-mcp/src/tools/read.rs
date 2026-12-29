@@ -81,6 +81,7 @@ pub fn list(state: &ServerState, value: serde_json::Value) -> Result<serde_json:
         label_any: Vec::new(),
         priority: args.priority,
         all: args.all.unwrap_or(false),
+        include_wisps: false,
         limit: None,
     };
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {

@@ -2,7 +2,8 @@
 //! issues stored as `Wisp/<id>.md` notes in the vault's gitignored `Wisp/`
 //! folder. A wisp carries the Issue properties with the Wisp id shape
 //! `<prefix>-w-<hash>` and is standalone: no dependency edges, comments or
-//! gates. Wisps are never in `ready`, `blocked`, `list` or issue counts.
+//! gates. Wisps are never in `ready`, `blocked` or issue counts, and `list`
+//! shows them only when asked for (`ListFilter::include_wisps`).
 //!
 //! Every function here runs inside a connection handed over by
 //! [`crate::store::with_store_write`] or [`crate::store::with_store_read`];
@@ -136,21 +137,19 @@ pub fn create_wisp(
     })
 }
 
-/// List wisp digests in the same order as `list_issues` (priority, then
-/// `created_at`, then id). Closed wisps are excluded unless `all` is set.
-pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
+/// Every wisp as a merged-listing row, closed ones included, as
+/// `(priority, created_at, digest)` in no particular order: the caller filters
+/// and sorts the whole listing. A row carries sorted labels, `updated_at` and
+/// `wisp: true`, and no parent or blockers (a wisp has neither).
+pub(crate) fn wisp_listing_rows(conn: &mut Connection) -> Result<Vec<(i64, String, Digest)>> {
     let rows = run(
         conn,
         "MATCH (w:Wisp) RETURN w.name, w.title, w.status, w.priority, w.type, w.assignee, \
          w.created_at, w.labels, w.updated_at",
         BTreeMap::new(),
     )?;
-    let mut picked: Vec<(i64, String, Digest)> = Vec::new();
+    let mut picked: Vec<(i64, String, Digest)> = Vec::with_capacity(rows.rows.len());
     for row in &rows.rows {
-        let status = row.get(2).and_then(opt_str).unwrap_or_default();
-        if !all && status == "closed" {
-            continue;
-        }
         let priority = row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY);
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
         let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
@@ -158,7 +157,7 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
         let digest = Digest {
             id: row.first().and_then(opt_str).unwrap_or_default(),
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
-            status,
+            status: row.get(2).and_then(opt_str).unwrap_or_default(),
             priority,
             type_: row
                 .get(4)
@@ -169,16 +168,33 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
             blocked_by: Vec::new(),
             labels,
             updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
-            wisp: false,
+            wisp: true,
         };
         picked.push((priority, created_at, digest));
+    }
+    Ok(picked)
+}
+
+/// List wisp digests in the same order as `list_issues` (priority, then
+/// `created_at`, then id). Closed wisps are excluded unless `all` is set. The
+/// rows keep the `wisp list` shape: wisps by construction, so no `wisp` marker.
+pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
+    let mut picked = wisp_listing_rows(conn)?;
+    if !all {
+        picked.retain(|(_, _, digest)| digest.status != "closed");
     }
     picked.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.id.cmp(&b.2.id))
     });
-    Ok(picked.into_iter().map(|(_, _, digest)| digest).collect())
+    Ok(picked
+        .into_iter()
+        .map(|(_, _, mut digest)| {
+            digest.wisp = false;
+            digest
+        })
+        .collect())
 }
 
 /// Read one wisp in full; a missing wisp is exit 3. `prefix` is the store's

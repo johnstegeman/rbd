@@ -530,6 +530,7 @@ fn run() -> Result<u8, Error> {
                 label_any: Vec::new(),
                 priority: *priority,
                 all: *all,
+                include_wisps: false,
                 limit: *limit,
             },
         ),

@@ -222,6 +222,9 @@ pub struct ListFilter {
     pub label_any: Vec<String>,
     pub priority: Option<i64>,
     pub all: bool,
+    /// Merge wisp rows into the listing. A wisp row carries `wisp: true`, no
+    /// parent and no blockers, and the whole filter applies to it.
+    pub include_wisps: bool,
     pub limit: Option<usize>,
 }
 
@@ -794,9 +797,39 @@ fn labels_match(labels: &[String], filter: &ListFilter) -> bool {
         && (filter.label_any.is_empty() || filter.label_any.iter().any(present))
 }
 
+/// The per-row filter of a listing: status, type, assignee, priority and
+/// labels. One predicate runs every row of the merged listing, issue rows and
+/// wisp rows alike, so the whole filter applies to both. `filter` carries the
+/// already-split label sets.
+fn digest_matches(digest: &Digest, filter: &ListFilter) -> bool {
+    match &filter.status {
+        Some(wanted) if &digest.status != wanted => return false,
+        None if !filter.all && digest.status == "closed" => return false,
+        _ => {}
+    }
+    if let Some(wanted) = &filter.type_ {
+        if &digest.type_ != wanted {
+            return false;
+        }
+    }
+    if let Some(wanted) = &filter.assignee {
+        if digest.assignee.as_deref() != Some(wanted.as_str()) {
+            return false;
+        }
+    }
+    if let Some(wanted) = filter.priority {
+        if digest.priority != wanted {
+            return false;
+        }
+    }
+    labels_match(&digest.labels, filter)
+}
+
 /// List issue digests with the filters, in a deterministic order: priority,
 /// then `created_at`, then id. Closed issues are excluded unless the filter
-/// names a status or sets `all`.
+/// names a status or sets `all`. With `include_wisps`, wisp rows merge into the
+/// same listing and sort order, run through the same per-row filter, and are
+/// the only rows that carry `wisp: true`; a wisp has no parent or blockers.
 pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {
     if let Some(status) = &filter.status {
         if !STATUSES.contains(&status.as_str()) {
@@ -830,50 +863,32 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
 
     let mut picked: Vec<(i64, String, Digest)> = Vec::new();
     for row in &rows.rows {
-        let status = row.get(2).and_then(opt_str).unwrap_or_default();
-        match &filter.status {
-            Some(wanted) if &status != wanted => continue,
-            None if !filter.all && status == "closed" => continue,
-            _ => {}
-        }
-        let type_ = row.get(4).and_then(opt_str).unwrap_or_default();
-        if let Some(wanted) = &filter.type_ {
-            if &type_ != wanted {
-                continue;
-            }
-        }
-        let assignee = row.get(5).and_then(opt_str);
-        if let Some(wanted) = &filter.assignee {
-            if assignee.as_deref() != Some(wanted.as_str()) {
-                continue;
-            }
-        }
-        let priority = row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY);
-        if let Some(wanted) = filter.priority {
-            if priority != wanted {
-                continue;
-            }
-        }
         let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
         labels.sort();
-        if !labels_match(&labels, &label_filter) {
-            continue;
-        }
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
         let digest = Digest {
             id: row.first().and_then(opt_str).unwrap_or_default(),
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
-            status,
-            priority,
-            type_,
-            assignee,
+            status: row.get(2).and_then(opt_str).unwrap_or_default(),
+            priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+            type_: row.get(4).and_then(opt_str).unwrap_or_default(),
+            assignee: row.get(5).and_then(opt_str),
             parent: None,
             blocked_by: Vec::new(),
             labels,
             updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
             wisp: false,
         };
-        picked.push((priority, created_at, digest));
+        if digest_matches(&digest, &label_filter) {
+            picked.push((digest.priority, created_at, digest));
+        }
+    }
+    if filter.include_wisps {
+        for (priority, created_at, digest) in crate::wisps::wisp_listing_rows(conn)? {
+            if digest_matches(&digest, &label_filter) {
+                picked.push((priority, created_at, digest));
+            }
+        }
     }
     picked.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -888,6 +903,11 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     let parents = parent_map(conn)?;
     let blocked_by = crate::readiness::blocked_by_map(conn)?;
     for digest in &mut digests {
+        // A wisp has neither a parent nor blockers, so its row keeps the
+        // `None` and `vec![]` it was built with.
+        if digest.wisp {
+            continue;
+        }
         digest.parent = parents.get(&digest.id).cloned();
         digest.blocked_by = blocked_by.get(&digest.id).cloned().unwrap_or_default();
     }
