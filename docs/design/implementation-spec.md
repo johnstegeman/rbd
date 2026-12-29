@@ -273,3 +273,19 @@ Contract in `docs/design/remaining-commands.md` section 10 (always-loaded set of
 
 - Whether relate promises a stable markdown layout (question sent to the relate team).
 - Whether relate can offer a lock wait with timeout, and refuse case-only collisions at write time.
+
+## Amendments from the pi-rex adoption epic (accepted, not yet built)
+
+Decided in ADRs 0015 to 0021 (epic rbd-3df0). The rows above describe the shipped 0.2.0 behaviour; each bead updates the matching rows when it lands. Where this section and an earlier one disagree, this section wins once its bead has landed.
+
+| Area | Amendment | ADR | Bead |
+|---|---|---|---|
+| Digest (section 5) | Rows of `list`, `ready` and `blocked` gain `labels` (sorted array) and `updated_at`; wisp rows add `wisp: true`. `--label` repeatable (AND, comma shorthand), `--label-any` (OR), `--include-wisps` (alias `--include-ephemeral`) on `list` and `ready`. | 0015 | rbd-3vyx |
+| `close`, `reopen` | `close` refuses an open `BLOCKS` blocker or a pending gate (exit 4, `error.code` `blocked`, details `blockers` and `gates`); `--force` skips the check; several ids, best effort. | 0016 | rbd-wcly |
+| Issue types | task, bug, feature, epic, chore, decision, spike, story (and `molecule`, ADR 0018). | 0016 | rbd-wcly |
+| Metadata | Flat string map on issues and gates: `--set-metadata k=v`, `--remove-metadata k`, `metadata` in `show` and `export`; `meta.<key>` properties; per-key merge. | 0016 | rbd-wcly |
+| Ids and prefix (section 4, `config.yaml`) | Prefix = `[a-z0-9]+` segments joined by single dashes, at most 32 characters; `gate`, `cmt` and a last segment `w` reserved. One splitter parses ids from the right. | 0017 | rbd-c396 |
+| Molecules and formulas | `mol pour`, `mol show`, `mol current`, `ready --mol`, `formula list`; type `molecule`; strict formula TOML subset; search `--file`, `RBD_FORMULA_PATH`, `<store>/formulas/`, `~/.rbd/formulas/`. | 0018 | rbd-h5g0 |
+| `stale`, `lint` | Read-only commands; lint rules per type with additive `lint_sections_<type>` config. | 0019 | rbd-wg15 |
+| Gates | `gate add --type human\|timer\|gh:run\|gh:pr --timeout d --await-id text`; stored, resolved by callers; no `gate check`. | 0020 | rbd-rx1a |
+| `convert-from-bd` | Molecules, typed gates, metadata, real types, dashed prefixes, minted ids for non-conforming bd ids. | 0021 | rbd-7w8v |

@@ -1,6 +1,6 @@
 # rbd convert-from-bd: converting a bd store into rbd
 
-Status: design for bead rbd-gg9k. Authoritative for `rbd convert-from-bd`. Decision record: ADR 0014 (reverses the ADR 0013 "no import" cut for bd to rbd only). Conventions already fixed elsewhere apply unchanged: id shapes (`remaining-commands.md` section 1), exit codes and the JSON envelope (`implementation-spec.md` section 5, ADR 0010), merge and validation rules (ADR 0011, `sync.md`).
+Status: design for bead rbd-gg9k. Authoritative for `rbd convert-from-bd`. Decision record: ADR 0014 (reverses the ADR 0013 "no import" cut for bd to rbd only), amended by ADR 0021 (see section 0a, accepted and not yet built; where section 0a and a later section disagree, section 0a wins once rbd-7w8v lands). Conventions already fixed elsewhere apply unchanged: id shapes (`remaining-commands.md` section 1), exit codes and the JSON envelope (`implementation-spec.md` section 5, ADR 0010), merge and validation rules (ADR 0011, `sync.md`).
 
 ## 0. Owner rulings (2026-12-28)
 
@@ -15,6 +15,23 @@ Status: design for bead rbd-gg9k. Authoritative for `rbd convert-from-bd`. Decis
 | Target | The existing rbd store, under the exclusive lock. The user runs `rbd sync` afterwards. |
 
 Designer rulings below (sections 3 to 9) fill the rest; each is marked and the owner may overrule any of them.
+
+
+## 0a. Amendment (ADR 0021, bead rbd-7w8v): accepted, not yet built
+
+Builds after the beads rbd-h5g0 (molecules), rbd-rx1a (gate types), rbd-wcly (types, metadata) and rbd-c396 (dashed prefixes). Until then the sections below describe the shipped 0.2.0 behaviour.
+
+| Topic | Amended rule |
+|---|---|
+| Ids | Keep a bd id when it is a valid rbd Issue id for the store prefix (the shared splitter of ADR 0017 decides). Otherwise mint a fresh id and add the label `bd-id:<old id>` (as wisps do). Molecule roots and protos (`<prefix>-mol-<hash>`, `<prefix>-proto-<hash>`) fall here; a root's steps become `<newroot>.1..N` in bd's dotted order (then `created_at`, then id). Edges, parents, comments and gate attachments are remapped through the same id map. A re-run finds a minted node by its `bd-id:` label and skips it. |
+| Cutover | One-shot with bd frozen before the real run. Re-runs skip existing ids and never modify them. No `--refresh`. |
+| Molecules | A non-template `molecule` issue with `mol_type` empty or `work` converts to an rbd molecule root (ADR 0018) with its parent-child descendants as steps, keeping labels (including `step:` and `ws:`), statuses and closed state. Closed molecules convert. `mol_type` swarm or patrol and the infra types stay skipped (`skipped.infra`). Templates and protos keep the `deferred` plus `template` treatment. `mol.formula` is set only when bd carries `source_formula`. |
+| Gates | `timer` becomes a timer gate with `timeout`; `gh:run` and `gh:pr` become gh gates with `await_id`; `human` stays human (ADR 0020). Any other `await_type`, or a timer or gh gate missing its timeout or `await_id`, stays a human gate with the condition in `reason` and is counted under `gates.degraded`. One bd gate on N issues is still N rbd gates; gate metadata is copied to each. |
+| Metadata | bd issue `metadata` maps to the flat string map of ADR 0016: strings kept, numbers and booleans as JSON text, nested objects flattened with `.`, arrays as JSON text. Keys or values that break the key grammar or limits (256 keys, 128-byte keys, 1,024-byte values) are dropped and counted by key under `dropped.metadata_keys`; this is a note, not a problem. `metadata` leaves the `dropped.fields` list. |
+| Issue types | `decision`, `spike`, `story` become real types. `bd-type:<value>` is written only for bd types rbd still lacks (such as `milestone`), which become `task`. |
+| Prefix | Preflight accepts a dashed store prefix equal to the bd prefix and uses the shared splitter for every id check. The hash floors (3 existing, 4 minted) are unchanged. |
+| Report | Adds `minted` (count and `by_reason`), `gates.degraded`, `dropped.metadata_keys`, and molecule and step counts under `created`. |
+| Verification | On a copy or a saved export of the pi-rex store only, never the real store: 381 issues, 52 gate issues, 5 open. Record on the bead: counts by kind, minted ids, gates created and orphans, dropped metadata keys, degraded gates. |
 
 ## 1. Command
 

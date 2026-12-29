@@ -1,0 +1,27 @@
+# 0018. Molecules and formulas
+
+Status: accepted (design chat, 2026-12-29; bead rbd-h5g0, epic rbd-3df0). Amends ADR 0013 (formulas and molecules were cut from v0.1).
+
+## Context
+
+The pi-rex superpowers workflow is a formula (`superpowers-workflow.formula.toml`: 13 steps, `needs` edges, three human-gated steps). `mol current` is how an agent learns which phase it is in, and pi-beads' pour guard lists `--type molecule --label ws:<key>`. pi-beads scrapes `bd mol pour --dry-run` text to map step keys to ids and stamps `step:<key>` labels afterwards. Its guard is per workspace, not per formula, so one store may hold one molecule of the same formula per workspace.
+
+## Decision
+
+- **Formula files.** bd-compatible TOML, strict subset: `formula`, `description`, `version`, `type`; `[vars.<name>]` with `description`, `required`, `default`; `[[steps]]` with `id`, `title`, `description`, `type`, `priority`, `labels`, `needs`; `[steps.gate]` with `type = "human"`. Any other key, or a non-human gate type, is exit 6 naming the key. `{{var}}` is substituted in titles and descriptions; unknown variables are exit 6.
+- **Search order.** `mol pour --file <path>`; directories in `RBD_FORMULA_PATH` (`:`, or `;` on Windows); `<store>/formulas/`; `~/.rbd/formulas/`. Files are `<name>.formula.toml`; the first hit by name wins; `rbd formula list` shows every hit with its source and a `shadowed` flag. There is no checkout-local directory: the store sits beside the worktrees.
+- **Model.** A molecule root is an Issue of type `molecule`. Each step is a child Issue with a dotted id (`<root>.1`, `.2` in formula order, so the number is the workflow order) and a `step:<key>` label; `needs` becomes `BLOCKS` edges; a gated step gets a human Gate whose metadata records the step key. Root and steps carry metadata `mol.formula` and `mol.formula_version`. The root is a container: never in `ready`, never claimable, closed explicitly. There is no `is_template` field (converted templates stay `deferred` plus the `template` label; rows carry labels).
+- **Pour.** `rbd mol pour <name> [--file p] --var k=v... --label l... [--unique-label l] [--dry-run] [--json]`, one lock, one transaction, one checkpoint. Required variables, defaults and undeclared variables as above (exit 6). `--label` is applied to the root and every step. `--unique-label l` refuses with exit 4 (`molecule_exists`, details `existing: [{root, title, status, progress}]`) when an unfinished molecule carrying `l` exists; without the flag there is no guard. `--dry-run` writes nothing and returns the same shape with null ids. `--json` returns `{root, formula, steps: [{key, id, title, gate_id}]}`.
+- **Reads, with bd's field names.** `ready --mol <root-or-step>` is the normal ready rules restricted to descendants: `{molecule_id, molecule_title, total_steps, ready_steps, steps}`. `mol current [<root>]` returns a one-element array of frames `{molecule_id, molecule_title, current_step, next_step, completed, total}`: current is the `in_progress` step with the lowest number, else the lowest-numbered ready step (a pending-gate step counts as current); next is the lowest-numbered non-closed step that becomes ready once current closes; both are null when finished. `mol show <root>` returns `{root, steps: [{row, needs, gate}], progress}` in dotted order. `formula list` lists search hits.
+- **Out of scope:** wisp molecules, squash, promote, `mol list`/`gc`, loops and conditions.
+- **MCP.** `mol_pour`, `mol_show`, `mol_current`, `formula_list`, loaded on demand and not in the always-loaded set; `ready` gains a `mol` parameter.
+
+## Evidence
+
+pi-beads `index.ts` (pour guard, `molKeyToId`, resume point, `fmtMolReady`); the superpowers formula; the molecule widget parsers; bd's `cmd/bd/formula.go` search paths and `mol` field names. Owner answers in the design chat.
+
+## Consequences
+
+- pi-beads' dry-run scraping and label stamping can be deleted; that is pi-rex-side work.
+- Two clones pouring concurrently both keep their molecules (different ids); `--unique-label` guards one store only, and the documentation says so.
+- Depends on ADR 0015 (labels on rows) and ADR 0016 (the `molecule` type, close guard, metadata).

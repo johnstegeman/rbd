@@ -1,6 +1,6 @@
 # 0014. `rbd convert-from-bd`: a bd to rbd conversion command
 
-Status: accepted (owner request, 2026-12-28). Amends ADR 0013.
+Status: accepted (owner request, 2026-12-28). Amends ADR 0013. Amended by ADR 0021 (molecules, typed gates, metadata, issue types, dashed prefixes, ids that do not fit).
 
 ## Context
 

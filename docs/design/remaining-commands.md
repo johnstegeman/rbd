@@ -210,3 +210,9 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 - 7a (prime to export): `prime` golden files (full, lean, over budget) with a fixed store; `prime` byte-identical on repeated runs; `doctor` clean store is all `ok`; one corrupted-store case per check and its `--fix`; `export` golden with every kind and a bd-shape check of the dependency mapping.
 - 7b: section 10 tests.
 - 7c:  `dist` produces the host archive and a verifying `SHA256SUMS`; `install.sh` against a local fixture; `install.ps1` runs on the Windows CI leg and on ubuntu-latest (failing, not skipping, when pwsh/powershell is missing in CI; it may skip on a local machine without it).
+
+## Amendments from the pi-rex adoption epic (accepted, not yet built)
+
+- Section 1 (id shapes): with dashed prefixes the wisp rule "exactly two dashes" is replaced by the shared right-to-left splitter of ADR 0017; no prefix may end in `w`, and `gate` and `cmt` are reserved prefixes, so no id parses as two kinds.
+- Section 3 (gates): human gates only is superseded by ADR 0020 (types `timer`, `gh:run`, `gh:pr` with `--timeout` and `--await-id`, stored and resolved by callers; no `gate check`).
+- The full list of amendments is in `implementation-spec.md`, "Amendments from the pi-rex adoption epic".

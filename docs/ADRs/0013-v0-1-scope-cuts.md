@@ -1,6 +1,6 @@
 # 0013. v0.1 scope cuts: gates, formulas, import, release channels
 
-Status: accepted (step 7 design). Amends the PRD functional requirements.
+Status: accepted (step 7 design). Amends the PRD functional requirements. Partly reversed for pi-rex adoption (2026-12-29): formulas and molecules by ADR 0018, `stale` and `lint` by ADR 0019, gate types beyond human by ADR 0020 (`gate check` and any `gh` dependency stay cut).
 
 ## Context
 

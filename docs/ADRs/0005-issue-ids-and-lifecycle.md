@@ -1,6 +1,6 @@
 # ADR 0005: issue ids, status transitions and the step 3 JSON shapes
 
-- Status: accepted
+- Status: accepted. Amended by ADR 0017 (dashed prefixes, one id splitter) and ADR 0016 (issue types).
 - Date: 2026-12-22
 - Decided by: the step 3 question round (bead rbd-yk7). Details are in `docs/design/implementation-spec.md` sections 4, 5 and 8.
 
