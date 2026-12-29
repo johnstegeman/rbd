@@ -106,6 +106,18 @@ fn temp_input(tag: &str, content: &str) -> (PathBuf, TempRoot) {
     (path, TempRoot(dir))
 }
 
+/// An export with two valid issues (one `blocks` edge) and one bad-priority
+/// issue: preflight blocks the conversion while the plan still has records to
+/// create.
+const BLOCKED_EXPORT: &str = concat!(
+    r#"{"_type":"issue","id":"bd-good1","title":"Blocker","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:55:54Z","updated_at":"2026-12-28T18:55:54Z","created_by":"tester"}"#,
+    "\n",
+    r#"{"_type":"issue","id":"bd-good2","title":"Blocked","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:55:55Z","updated_at":"2026-12-28T18:55:55Z","created_by":"tester","dependencies":[{"issue_id":"bd-good2","depends_on_id":"bd-good1","type":"blocks","created_at":"2026-12-28T18:55:55Z","created_by":"tester","metadata":"{}"}]}"#,
+    "\n",
+    r#"{"_type":"issue","id":"bd-bad","title":"Bad priority","status":"open","priority":9,"issue_type":"task","created_at":"2026-12-28T18:55:56Z","updated_at":"2026-12-28T18:55:56Z","created_by":"tester"}"#,
+    "\n",
+);
+
 /// Every file under `dir`, relative to `dir`, with its bytes.
 fn read_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
@@ -839,6 +851,52 @@ fn a_dry_run_report_equals_the_real_run_report_and_writes_nothing() {
         .expect("dry run under a shared lock");
     drop(guard);
     assert_eq!(under_shared.report.mode, "dry_run");
+}
+
+#[test]
+fn a_blocked_real_conversion_zeroes_the_created_counts_and_writes_nothing() {
+    let (_store, data, _root) = convert_store("blocked-real");
+    // Warm the read sidecar so the snapshot measures what the conversion writes.
+    with_store_read(&data, |_conn| Ok(())).expect("warm the read sidecar");
+    let before = read_tree(&data);
+    let (input, _input_root) = temp_input("blocked-real", BLOCKED_EXPORT);
+    let outcome = convert_from_bd(&request(&data, ConvertInput::File(input), false, false))
+        .expect("a blocked conversion is not an error");
+    assert!(outcome.blocked);
+    assert_eq!(outcome.report.mode, "convert");
+    assert_eq!(outcome.report.source.records, 3);
+    assert_eq!(outcome.report.problems.len(), 1);
+    assert_eq!(outcome.report.problems[0].code, "bad_priority");
+    assert_eq!(outcome.report.created, CreatedReport::default());
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a blocked real conversion writes nothing to the store"
+    );
+    assert!(
+        exported(&data).is_empty(),
+        "the store has no converted node"
+    );
+}
+
+#[test]
+fn a_blocked_dry_run_keeps_the_planned_created_counts() {
+    let (_store, data, _root) = convert_store("blocked-dry-run");
+    with_store_read(&data, |_conn| Ok(())).expect("warm the read sidecar");
+    let before = read_tree(&data);
+    let (input, _input_root) = temp_input("blocked-dry-run", BLOCKED_EXPORT);
+    let dry = convert_from_bd(&request(&data, ConvertInput::File(input), true, false))
+        .expect("a blocked dry run is not an error");
+    assert!(dry.blocked);
+    assert_eq!(dry.report.mode, "dry_run");
+    assert_eq!(dry.report.problems.len(), 1);
+    assert_eq!(dry.report.created.issues, 2);
+    assert_eq!(dry.report.created.edges.blocks, 1);
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a blocked dry run writes nothing to the store"
+    );
 }
 
 #[test]

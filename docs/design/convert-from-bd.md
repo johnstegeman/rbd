@@ -56,13 +56,13 @@ Problems:
 |---|---|
 | `bad_id` | The id fails the same shape check `doctor` and `sync` validation use (`label_shape_reason`), including the store prefix check and the validation hash floor of 3 (section 3a). Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. Preflight and `doctor` must never disagree. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). A memory line whose key is invalid and whose text has no word to derive a key from is also a `bad_id` problem. So is a wisp whose minted id is taken at every hash length the id shape allows (section 7): the collision search stops at the padded digest width or the 64-character id limit instead of looping. |
 | `duplicate_id` | The same id twice in the input. |
-| `bad_priority` | Priority outside 0 to 4. |
+| `bad_priority` | Priority outside 0 to 4, on an Issue or Wisp record (a gate's priority is not written, so it is never checked). |
 | `bad_timestamp` | `created_at` missing or unparsable. |
 | `bad_text` | A memory over 2,048 bytes. Never truncated. |
 
 **3a. Hash floor (ruling 2026-12-28).** bd's default ids have a 3-character hash (`bd-lci`), while rbd mints at least 4 (ADR 0005, `MIN_HASH_LEN`). The two are separated: ids rbd mints keep the floor of 4, and the shape check that validates an existing id (`label_shape_reason`, used by `validate_store` rule 6, `doctor` and this preflight) accepts a hash of 3 or more. A converted store therefore passes `doctor`, and a hash under 3 is a `bad_id` problem. The change applies to Issue and Wisp validation alike and to nothing that mints ids.
 
-Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem.
+Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem. When preflight blocks a real conversion the report's `created` counts are all zero; a blocked `--dry-run` keeps the counts it would have made.
 
 ## 4. Issues
 
@@ -84,7 +84,7 @@ Mapping:
 | `priority` | `priority` | Same number, 0 to 4. |
 | `assignee` | `assignee` | Copied. |
 | `labels` | `labels` | Copied, then deduplicated and sorted (the way `create` stores them), plus the labels added by this section. A blank (empty or whitespace-only) label is dropped and counted under `dropped.labels`; every other label is kept. |
-| `created_at`, `updated_at`, `closed_at`, `close_reason` | same | Preserved as in bd. A `closed` issue with no `closed_at` gets `updated_at`. |
+| `created_at`, `updated_at`, `closed_at`, `close_reason` | same | Preserved as in bd. A `closed` issue with no `closed_at` gets `updated_at`. `closed_at` and `close_reason` are written only when the converted status is `closed`. |
 | `created_by` | `created_by` | Copied; absent stays absent. |
 | `external_ref` | `external_ref` | Copied. |
 | `claimed_by`, `claimed_at` | see below | Only for `in_progress`. |

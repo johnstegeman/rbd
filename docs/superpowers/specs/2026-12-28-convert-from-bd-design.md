@@ -206,7 +206,9 @@ Text form: the counts block (one line per report key, nested values as `key=valu
 one line per problem class with the first five ids and `(+n more)`, then the last line:
 `converted; run rbd sync to publish` on a conversion, `converted (<N> records dropped); run rbd
 sync to publish` when `--skip-invalid` dropped N records, `dry run; nothing written` on a dry
-run, and `nothing written; N preflight problems` when preflight blocked the conversion.
+run, and `nothing written; N preflight problems` when preflight blocked the conversion. When
+preflight blocks a real conversion the report's `created` counts are all zero; a blocked
+`--dry-run` keeps the counts it would have made.
 
 ### Exit codes and output
 

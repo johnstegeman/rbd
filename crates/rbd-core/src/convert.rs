@@ -1845,7 +1845,6 @@ impl Planner<'_> {
     /// convert), and an empty title counts under `notes.empty_title`.
     fn gate(&mut self, issue: &BdIssue) {
         let mut problems = Vec::new();
-        let _ = self.checked_priority(issue, &mut problems);
         let _ = self.checked_created_at(issue, &mut problems);
         if !problems.is_empty() {
             self.report.problems.extend(problems);
@@ -1950,11 +1949,21 @@ impl Planner<'_> {
             .as_deref()
             .and_then(normalise_ts)
             .unwrap_or_else(|| created_at.clone());
-        let closed_at = issue
-            .str("closed_at")
-            .as_deref()
-            .and_then(normalise_ts)
-            .or_else(|| (status == "closed").then(|| updated_at.clone()));
+        let closed = status == "closed";
+        let closed_at = if closed {
+            issue
+                .str("closed_at")
+                .as_deref()
+                .and_then(normalise_ts)
+                .or_else(|| Some(updated_at.clone()))
+        } else {
+            None
+        };
+        let close_reason = if closed {
+            issue.str("close_reason")
+        } else {
+            None
+        };
         let claimed = mapping.claim && status == "in_progress";
         let claimed_by = if claimed { assignee.clone() } else { None };
         let claimed_at = if claimed {
@@ -1997,7 +2006,7 @@ impl Planner<'_> {
             updated_at,
             created_by: issue.str("created_by"),
             closed_at,
-            close_reason: issue.str("close_reason"),
+            close_reason,
             claimed_by,
             claimed_at,
             external_ref: issue.str("external_ref"),
@@ -2734,10 +2743,14 @@ fn convert_once(
     };
     let plan = planned(records, &state, request, kind, "convert");
     if plan.blocked {
-        // Preflight blocks the conversion: nothing is written.
+        // Preflight blocks the conversion: nothing is written, and the report
+        // carries no created counts. A blocked dry run keeps the counts it
+        // would have made.
         let _ = conn.rollback();
+        let mut report = plan.report;
+        report.created = CreatedReport::default();
         return Ok(ConversionOutcome {
-            report: plan.report,
+            report,
             blocked: true,
         });
     }
@@ -5090,6 +5103,47 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_priority_is_not_checked() {
+        // A gate's priority is never written to the Gate note, so an invalid
+        // one is not a preflight problem.
+        let records = [
+            record(
+                "bd-gate1",
+                &[
+                    ("title", s("Gate")),
+                    ("issue_type", s("gate")),
+                    ("priority", json!(9)),
+                ],
+            ),
+            record(
+                "bd-gat1",
+                &[
+                    ("title", s("Gated")),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-gat1",
+                            "depends_on_id": "bd-gate1",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(outcome.notes.len(), 1);
+    }
+
+    #[test]
     fn bad_timestamp_on_a_missing_or_unparsable_created_at() {
         let missing = [Record::Issue(with_id("bd-aaa", &[("title", s("T"))]))];
         let outcome = plan_of(&missing, &StoreState::default(), false);
@@ -5621,6 +5675,52 @@ mod tests {
         assert_eq!(note.closed_at.as_deref(), Some("2026-12-28T18:56:21.000Z"));
         assert_eq!(note.close_reason.as_deref(), Some("done"));
         assert_eq!(note.claimed_by, None);
+    }
+
+    #[test]
+    fn non_closed_issues_drop_stale_closed_fields() {
+        let records = [
+            record(
+                "bd-aaa",
+                &[
+                    ("title", s("Open")),
+                    ("status", s("open")),
+                    ("created_at", s("2026-12-28T18:56:10Z")),
+                    ("updated_at", s("2026-12-28T18:56:21Z")),
+                    ("closed_at", s("2026-12-28T18:00:00Z")),
+                    ("close_reason", s("done")),
+                ],
+            ),
+            record(
+                "bd-bbb",
+                &[
+                    ("title", s("Template")),
+                    ("status", s("open")),
+                    ("is_template", json!(true)),
+                    ("created_at", s("2026-12-28T18:56:10Z")),
+                    ("updated_at", s("2026-12-28T18:56:21Z")),
+                    ("closed_at", s("2026-12-28T18:00:00Z")),
+                    ("close_reason", s("done")),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        let open = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-aaa")
+            .expect("the open note is planned");
+        assert_eq!(open.status, "open");
+        assert_eq!(open.closed_at, None);
+        assert_eq!(open.close_reason, None);
+        let template = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-bbb")
+            .expect("the template note is planned");
+        assert_eq!(template.status, "deferred");
+        assert_eq!(template.closed_at, None);
+        assert_eq!(template.close_reason, None);
     }
 
     #[test]

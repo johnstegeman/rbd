@@ -338,6 +338,25 @@ fn preflight_failure_exits_6_prints_the_report_and_writes_the_report_file() {
         );
     }
 
+    assert_eq!(
+        report["created"],
+        json!({
+            "issues": 0,
+            "wisps": 0,
+            "gates": 0,
+            "comments": 0,
+            "memories": 0,
+            "edges": {
+                "BLOCKS": 0,
+                "WAITS_FOR": 0,
+                "PARENT_OF": 0,
+                "RELATED": 0,
+                "DISCOVERED_FROM": 0,
+            },
+        }),
+        "a blocked real conversion reports no created counts: {report}"
+    );
+
     let written: Value = serde_json::from_str(
         &std::fs::read_to_string(&report_path)
             .unwrap_or_else(|err| panic!("read {}: {err}", report_path.display())),
