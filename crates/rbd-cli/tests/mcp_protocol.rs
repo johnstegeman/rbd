@@ -772,8 +772,10 @@ async fn create_claim_comment_close_round_trip() {
     assert!(comment["id"].as_str().unwrap().starts_with("cmt-"));
     let listed = data(&call(&client, "comment", json!({"action": "list", "issue": id})).await);
     assert_eq!(listed["value"].as_array().unwrap().len(), 1);
-    let closed = data(&call(&client, "close", json!({"id": id, "reason": "done"})).await);
-    assert_eq!(closed["status"], json!("closed"));
+    let closed = data(&call(&client, "close", json!({"ids": [id], "reason": "done"})).await);
+    assert_eq!(closed["closed"][0]["status"], json!("closed"), "{closed}");
+    assert_eq!(closed["refused"], json!([]), "{closed}");
+    assert_eq!(closed["warnings"], json!([]), "{closed}");
     assert_eq!(
         data(&call(&client, "show", json!({"id": id})).await)["status"],
         json!("closed")
@@ -1061,7 +1063,7 @@ async fn gate_wisp_and_memory_tools_work_over_mcp() {
     let closed = common::run_as(&f, &cwd, &["close", &id], ACTOR_A);
     closed.ok();
     assert_eq!(
-        data(&call(&client, "reopen", json!({"id": id})).await)["status"],
+        data(&call(&client, "reopen", json!({"ids": [id]})).await)["reopened"][0]["status"],
         json!("open")
     );
     assert_eq!(
@@ -1403,5 +1405,141 @@ async fn type_enum_lists_the_eight_types() {
         );
         assert_eq!(type_schema["type"], "string", "{name}: {type_schema}");
     }
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_takes_ids_and_returns_the_batch() {
+    let f = Fixture::new("mcp-close-batch").expect("fixture");
+    let cwd = store(&f);
+    let a = common::create_issue(&f, &cwd, "A", ACTOR_A);
+    let b = common::create_issue(&f, &cwd, "B", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let closed = data(&call(&client, "close", json!({"ids": [a, b]})).await);
+    let closed_rows = closed["closed"].as_array().expect("closed array");
+    assert_eq!(closed_rows.len(), 2, "{closed}");
+    assert_eq!(closed["refused"], json!([]), "{closed}");
+    assert_eq!(closed["warnings"], json!([]), "{closed}");
+    for row in closed_rows {
+        assert_eq!(row["status"], json!("closed"), "{row}");
+    }
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": a})).await)["status"],
+        json!("closed")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_force_without_confirm_is_refused() {
+    let f = Fixture::new("mcp-close-force-confirm").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Guarded", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let refused = call(&client, "close", json!({"ids": [id], "force": true})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("confirm"),
+        "{body}"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": id})).await)["status"],
+        json!("open"),
+        "the refused close wrote nothing"
+    );
+
+    let closed = data(
+        &call(
+            &client,
+            "close",
+            json!({"ids": [id], "force": true, "confirm": true}),
+        )
+        .await,
+    );
+    assert_eq!(closed["closed"][0]["id"], json!(id), "{closed}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_refusal_carries_the_cli_details() {
+    let f = Fixture::new("mcp-close-refusal").expect("fixture");
+    let cwd = store(&f);
+    let blocker = common::create_issue(&f, &cwd, "Blocker", ACTOR_A);
+    let blocked = common::create_issue(&f, &cwd, "Blocked", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "add", "from": blocker, "type": "blocks", "to": blocked}),
+        )
+        .await,
+    );
+
+    let refused = call(&client, "close", json!({"ids": [blocked]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("blocked"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!(
+            "cannot close blocked issue {blocked}: blocked by [{blocker}] (use --force to override)"
+        )),
+        "{body}"
+    );
+    assert_eq!(body["details"]["closed"], json!([]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["id"],
+        json!(blocked),
+        "{body}"
+    );
+    assert_eq!(
+        body["details"]["refused"][0]["blockers"],
+        json!([blocker]),
+        "{body}"
+    );
+    assert_eq!(body["details"]["refused"][0]["gates"], json!([]), "{body}");
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": blocked})).await)["status"],
+        json!("open")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn reopen_takes_ids() {
+    let f = Fixture::new("mcp-reopen-batch").expect("fixture");
+    let cwd = store(&f);
+    let a = common::create_issue(&f, &cwd, "A", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(&call(&client, "close", json!({"ids": [a]})).await);
+
+    let reopened = data(&call(&client, "reopen", json!({"ids": [a]})).await);
+    assert_eq!(reopened["reopened"].as_array().expect("reopened").len(), 1);
+    assert_eq!(reopened["reopened"][0]["id"], json!(a), "{reopened}");
+    assert_eq!(reopened["reopened"][0]["status"], json!("open"));
+    assert_eq!(reopened["refused"], json!([]), "{reopened}");
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": a})).await)["status"],
+        json!("open")
+    );
+
+    let refused = call(&client, "reopen", json!({"ids": [a]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("conflict"), "{body}");
+    assert_eq!(body["details"]["reopened"], json!([]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["error"]["code"],
+        json!("conflict"),
+        "{body}"
+    );
     client.cancel().await.expect("cancel");
 }

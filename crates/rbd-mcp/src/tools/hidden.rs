@@ -22,7 +22,7 @@ const EXPORT_CAP: usize = 1_048_576;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReopenArgs {
-    pub id: String,
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -161,10 +161,24 @@ pub struct ExportArgs {
 pub fn reopen(state: &ServerState, value: Value) -> Result<Value> {
     let args: ReopenArgs = args::parse(value.as_object())?;
     let now = rbd_core::now_rfc3339_millis();
-    let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::reopen_issue(conn, &args.id, &now)
+    let batch = rbd_core::with_store_write(&state.workspace.data, |conn| {
+        rbd_core::reopen_issues(conn, &args.ids, &now)
     })?;
-    serialize(&digest)
+    if batch.refused.is_empty() {
+        return serialize(&batch);
+    }
+    let mut reopened_ids: Vec<String> = batch
+        .reopened
+        .iter()
+        .map(|digest| digest.id.clone())
+        .collect();
+    reopened_ids.sort();
+    Err(
+        Error::Conflict("one or more ids were not closed".to_string()).with_details(json!({
+            "reopened": reopened_ids,
+            "refused": batch.refused,
+        })),
+    )
 }
 
 pub fn release(state: &ServerState, value: Value) -> Result<Value> {

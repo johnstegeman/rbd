@@ -91,7 +91,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "close",
-        summary: "Close an issue, optionally with a reason, and return its digest.",
+        summary: "Close one or more issues; refuses a blocked or gate-held issue unless force is true (force needs confirm: true).",
         hidden: false,
         read_only: false,
         destructive: false,
@@ -171,7 +171,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "reopen",
-        summary: "Reopen a closed issue and return its digest.",
+        summary: "Reopen one or more closed issues.",
         hidden: true,
         read_only: false,
         destructive: false,
