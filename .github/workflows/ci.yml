@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A new push to the same branch or pull request supersedes the run in progress.
 concurrency:
@@ -12,7 +13,7 @@ concurrency:
 
 jobs:
   # fmt and clippy are platform-independent; Windows keeps the cfg(windows)
-  # coverage, and the test job compiles and tests macOS.
+  # coverage, and the macOS test leg compiles and tests macOS.
   lint:
     strategy:
       fail-fast: false
@@ -22,6 +23,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-
       - name: Install rustfmt and clippy
         shell: bash
         run: |
@@ -29,13 +39,43 @@ jobs:
           rustup component add --toolchain "$version" rustfmt clippy
       - run: mise run lint
 
+  # The Ubuntu test job runs on every change, pull request pushes included.
   test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-
+      - run: mise run test
+
+  # macOS and Windows run on main, on manual dispatch, or on a pull request
+  # labelled `full-ci`, so a multi-step feature branch does not queue three
+  # full test jobs on every push.
+  test-platforms:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-
       - run: mise run test

@@ -5,6 +5,14 @@ All notable changes to rbd are recorded in this file. The format is based on
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Changed
+
+- Feature work costs less CI: pull requests run `lint` (Ubuntu and Windows) and the Ubuntu test
+  suite, and the macOS and Windows test jobs run on pushes to `main`, on `workflow_dispatch` or
+  when the pull request carries the `full-ci` label. Each job caches the Cargo registry and
+  `target/`, keyed by `Cargo.lock` and `mise.toml`, so repeat runs rebuild only what changed.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
