@@ -28,8 +28,9 @@ use crate::init::{
     merge_driver_command, register_merge_driver, DATA_GITATTRIBUTES, DATA_GITIGNORE, DATA_ONTOLOGY,
     ONTOLOGY_FILE, ONTOLOGY_VERSION,
 };
-use crate::issues::{opt_str, run};
+use crate::issues::{opt_i64, opt_str, run};
 use crate::lock::{self, LockDeadline};
+use crate::metadata;
 use crate::store::{map_relate_error, open_store, open_within, OpenMode, Store};
 use crate::time::parse_rfc3339_millis;
 use crate::validate::{
@@ -41,7 +42,7 @@ pub const DEFAULT_STALE_DAYS: i64 = 14;
 
 /// The checks in the order section 7 lists them, paired with whether `--fix`
 /// repairs them. The report always carries all of them, in this order.
-const CHECKS: [(&str, bool); 14] = [
+const CHECKS: [(&str, bool); 15] = [
     ("layout", false),
     ("ontology", true),
     ("git_config", true),
@@ -54,6 +55,7 @@ const CHECKS: [(&str, bool); 14] = [
     ("claims", true),
     ("stale_claims", false),
     ("orphans", false),
+    ("metadata", false),
     ("locks", false),
     ("conflicts", false),
 ];
@@ -298,6 +300,7 @@ fn graph_checks(
             stale_claims_check(conn, stale_days, now)
         }),
         timed_graph_check(connection, timings, "orphans", orphans_check),
+        timed_graph_check(connection, timings, "metadata", metadata_check),
     ]
 }
 
@@ -1322,6 +1325,58 @@ fn orphans_check(conn: &mut Connection) -> Result<Check> {
     ))
 }
 
+/// The labels that carry metadata: `Issue` and `Gate`.
+const METADATA_LABELS: [&str; 2] = ["Issue", "Gate"];
+
+/// `metadata`: no `Issue` or `Gate` node carries more than
+/// [`metadata::MAX_KEYS`] `meta.` properties. A merge never refuses on the key
+/// limit, so the union of two clones may exceed it; only this check reports
+/// it, as a warning (spec Builder call 9).
+fn metadata_check(conn: &mut Connection) -> Result<Check> {
+    let mut over: Vec<(String, i64)> = Vec::new();
+    for label in METADATA_LABELS {
+        let rows = run(
+            conn,
+            &format!(
+                "MATCH (n:{label}) WHERE any(k IN keys(n) WHERE k STARTS WITH 'meta.') \
+                 RETURN n.name, size([k IN keys(n) WHERE k STARTS WITH 'meta.'])"
+            ),
+            BTreeMap::new(),
+        )?;
+        for row in &rows.rows {
+            let Some(name) = row.first().and_then(opt_str) else {
+                continue;
+            };
+            let count = row.get(1).and_then(opt_i64).unwrap_or_default();
+            if count > metadata::MAX_KEYS as i64 {
+                over.push((name, count));
+            }
+        }
+    }
+    over.sort_by(|a, b| a.0.cmp(&b.0));
+    if over.is_empty() {
+        return Ok(Check::new(
+            "metadata",
+            CheckStatus::Ok,
+            "no node is over the metadata key limit".to_string(),
+        ));
+    }
+    let problems: Vec<String> = over
+        .iter()
+        .map(|(name, count)| {
+            format!(
+                "{name} has {count} metadata keys (limit {})",
+                metadata::MAX_KEYS
+            )
+        })
+        .collect();
+    Ok(Check::new(
+        "metadata",
+        CheckStatus::Warn,
+        problems.join("; "),
+    ))
+}
+
 /// `locks`: relate's `.relate.lock` and `.relate.writer` are its normal state
 /// beside a healthy sidecar; they are leftovers only beside a missing `.relate/`.
 fn locks_check(data: &Path) -> Check {
@@ -1490,6 +1545,7 @@ mod tests {
                 "claims",
                 "stale_claims",
                 "orphans",
+                "metadata",
                 "locks",
                 "conflicts",
             ]

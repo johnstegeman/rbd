@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod common;
@@ -17,7 +18,7 @@ use relate::Value;
 const AT: &str = "2026-01-01T00:00:00.000Z";
 
 /// The checks, in the order section 7 lists them.
-const CHECK_ORDER: [&str; 14] = [
+const CHECK_ORDER: [&str; 15] = [
     "layout",
     "ontology",
     "git_config",
@@ -30,6 +31,7 @@ const CHECK_ORDER: [&str; 14] = [
     "claims",
     "stale_claims",
     "orphans",
+    "metadata",
     "locks",
     "conflicts",
 ];
@@ -137,7 +139,7 @@ fn a_clean_store_is_all_ok_and_exits_zero() {
     }
     assert_eq!(
         value["data"]["summary"],
-        serde_json::json!({"ok": 14, "warn": 0, "error": 0, "fixed": 0})
+        serde_json::json!({"ok": 15, "warn": 0, "error": 0, "fixed": 0})
     );
 
     // `--fix` is only an exclusive-lock read here: nothing to repair in a
@@ -160,6 +162,7 @@ fn a_clean_store_is_all_ok_and_exits_zero() {
         "notes",
         "stale_claims",
         "orphans",
+        "metadata",
         "locks",
         "conflicts",
     ] {
@@ -184,7 +187,7 @@ fn the_text_form_prints_one_line_per_check_and_a_summary() {
     }
     assert_eq!(
         lines.last().copied(),
-        Some("summary: 14 ok, 0 warn, 0 error, 0 fixed")
+        Some("summary: 15 ok, 0 warn, 0 error, 0 fixed")
     );
 }
 
@@ -630,7 +633,7 @@ fn stale_claims_warns_for_an_old_claim() {
     );
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 13, "warn": 1, "error": 0, "fixed": 0})
+        serde_json::json!({"ok": 14, "warn": 1, "error": 0, "fixed": 0})
     );
 
     // A threshold older than the claim makes it fresh again.
@@ -680,7 +683,7 @@ fn orphans_warns_for_an_orphan_comment_and_gate() {
     );
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 13, "warn": 1, "error": 0, "fixed": 0})
+        serde_json::json!({"ok": 14, "warn": 1, "error": 0, "fixed": 0})
     );
 }
 
@@ -702,6 +705,83 @@ fn leftover_lock_files_warn_when_the_sidecar_is_missing() {
         "{:?}",
         message(&run, "locks")
     );
+}
+
+/// Seed `count` `meta.over.<n>` string properties on one node through the
+/// store. The CLI's 256-key limit stops `--set-metadata` from growing a node
+/// past the cap, so a node over it is seeded the way a merge leaves it.
+fn seed_metadata_keys(f: &Fixture, label: &str, id: &str, count: usize) {
+    let data = data_dir(f);
+    let mut props = relate::ValueMap::new();
+    for index in 0..count {
+        props.insert(
+            format!("meta.over.{index:04}"),
+            Value::String(format!("v{index}").into()),
+        );
+    }
+    rbd_core::with_store_write(&data, |conn| {
+        let mut bound = BTreeMap::new();
+        bound.insert("id".to_string(), Value::String(id.to_string().into()));
+        bound.insert("props".to_string(), Value::Map(Arc::new(props.clone())));
+        conn.query_with_params(
+            &format!("MATCH (n:{label} {{name: $id}}) SET n += $props"),
+            bound,
+        )
+        .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("seed the metadata keys");
+}
+
+#[test]
+fn doctor_warns_when_a_node_is_over_the_metadata_key_limit() {
+    let (f, cwd) = store("doctor-metadata-limit");
+    let issue = create_issue(&f, &cwd, "Metadata-heavy issue", "ada");
+    let gate_run = run_as(&f, &cwd, &["--json", "gate", "add", &issue], "ada");
+    gate_run.ok();
+    let gate = gate_run.json()["data"]["id"]
+        .as_str()
+        .expect("the gate id")
+        .to_string();
+
+    // At the limit every node is fine: 256 keys is allowed.
+    seed_metadata_keys(&f, "Issue", &issue, 256);
+    let at_limit = doctor_json(&f, &cwd, &[]);
+    at_limit.ok();
+    assert_eq!(status(&at_limit, "metadata"), "ok");
+    assert_eq!(
+        message(&at_limit, "metadata"),
+        "no node is over the metadata key limit"
+    );
+
+    // An issue one key over the limit is a warning, not an error.
+    seed_metadata_keys(&f, "Issue", &issue, 257);
+    let run = doctor_json(&f, &cwd, &[]);
+    run.ok();
+    let check = check(&run, "metadata");
+    assert_eq!(check["status"], "warn", "{check}");
+    assert_eq!(check["fixable"], false, "{check}");
+    assert_eq!(check["fixed"], false, "{check}");
+    assert_eq!(
+        check["message"],
+        format!("{issue} has 257 metadata keys (limit 256)"),
+        "{check}"
+    );
+    assert_eq!(
+        run.json()["data"]["summary"],
+        serde_json::json!({"ok": 14, "warn": 1, "error": 0, "fixed": 0})
+    );
+
+    // A gate over the limit warns too, and the findings are sorted by name.
+    seed_metadata_keys(&f, "Gate", &gate, 257);
+    let both = doctor_json(&f, &cwd, &[]);
+    both.ok();
+    let mut expected = [
+        format!("{issue} has 257 metadata keys (limit 256)"),
+        format!("{gate} has 257 metadata keys (limit 256)"),
+    ];
+    expected.sort();
+    assert_eq!(message(&both, "metadata"), expected.join("; "));
 }
 
 #[test]
@@ -731,7 +811,7 @@ fn conflicts_warns_for_an_unreviewed_record() {
     );
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 13, "warn": 1, "error": 0, "fixed": 0})
+        serde_json::json!({"ok": 14, "warn": 1, "error": 0, "fixed": 0})
     );
 }
 
@@ -765,7 +845,7 @@ fn exit_code_is_six_when_an_error_coexists_with_a_warning() {
     assert_eq!(status(&run, "conflicts"), "warn");
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 12, "warn": 1, "error": 1, "fixed": 0})
+        serde_json::json!({"ok": 13, "warn": 1, "error": 1, "fixed": 0})
     );
 }
 
@@ -785,7 +865,7 @@ fn conflicts_damaged_is_an_error_and_exits_six() {
     );
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 13, "warn": 0, "error": 1, "fixed": 0})
+        serde_json::json!({"ok": 14, "warn": 0, "error": 1, "fixed": 0})
     );
 }
 
@@ -846,7 +926,7 @@ fn perf_doctor_at_2000_issues_stays_under_2s() {
     let data = run.json()["data"].clone();
     assert_eq!(
         data["summary"],
-        serde_json::json!({"ok": 14, "warn": 0, "error": 0, "fixed": 0})
+        serde_json::json!({"ok": 15, "warn": 0, "error": 0, "fixed": 0})
     );
     let per_check = run
         .stderr

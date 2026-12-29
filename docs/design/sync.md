@@ -40,6 +40,8 @@ Notation: for a property `p`, `o`, `a`, `b` are the base, ours (`%A`) and theirs
 6. Immutable properties (`name`, `created_at`, `created_by`, the label): equal on both sides except in an add/add (2.4).
 7. Unknown properties (written by a newer rbd) follow rule 2.
 
+`meta.<key>` properties are plain scalars under rule 5 and rule 7: the comparison is per property, so two clones editing different keys on the same issue both keep their edit and no conflict record is raised; removal on one side against a changed value on the other is rule 2 (the later note clock wins, and on equal clocks the present value beats absent because null is smallest), with a conflict record. A merge never enforces the 256-key limit: the union of two clones may exceed it and is kept; `doctor` reports it as a warning.
+
 ### 2.2 Claim group (owner decision: claim beats release)
 
 A side has a *new claim* when its `claimed_at` is non-null and differs from the base's.

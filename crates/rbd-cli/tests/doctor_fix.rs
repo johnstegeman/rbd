@@ -307,7 +307,7 @@ fn fix_on_a_clean_store_changes_nothing() {
     run.ok();
     assert_eq!(
         run.json()["data"]["summary"],
-        serde_json::json!({"ok": 14, "warn": 0, "error": 0, "fixed": 0}),
+        serde_json::json!({"ok": 15, "warn": 0, "error": 0, "fixed": 0}),
         "{}",
         run.stdout
     );
