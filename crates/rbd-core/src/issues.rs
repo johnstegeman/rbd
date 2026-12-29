@@ -158,6 +158,7 @@ pub struct FullIssue {
     pub type_: String,
     pub assignee: Option<String>,
     pub labels: Vec<String>,
+    pub metadata: BTreeMap<String, String>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: String,
@@ -193,6 +194,7 @@ pub struct NewIssue {
     pub parent: Option<String>,
     pub labels: Vec<String>,
     pub external_ref: Option<String>,
+    pub set_metadata: Vec<(String, String)>,
 }
 
 /// The fields `update` accepts; `None` leaves a field untouched. An empty
@@ -212,6 +214,8 @@ pub struct IssueUpdate {
     pub add_labels: Vec<String>,
     pub remove_labels: Vec<String>,
     pub external_ref: Option<String>,
+    pub set_metadata: Vec<(String, String)>,
+    pub remove_metadata: Vec<String>,
 }
 
 /// The `list` filters; unset fields do not filter. Closed issues are excluded
@@ -580,6 +584,17 @@ pub fn create_issue(
     let priority = new.priority.unwrap_or(DEFAULT_PRIORITY);
     check_priority(priority)?;
     let labels = normalise_labels(new.labels.iter())?;
+    // Validate the metadata request before resolving an id, like every other
+    // create field; the write itself happens after the note exists.
+    let metadata = if new.set_metadata.is_empty() {
+        None
+    } else {
+        Some(crate::metadata::apply(
+            &BTreeMap::new(),
+            &new.set_metadata,
+            &[],
+        )?)
+    };
 
     let mut resolved_parent: Option<String> = None;
     let id = match &new.parent {
@@ -631,6 +646,15 @@ pub fn create_issue(
         },
     )?;
 
+    if let Some(desired) = &metadata {
+        let props = crate::metadata::diff_props(&BTreeMap::new(), desired);
+        run(
+            conn,
+            "MATCH (n:Issue {name: $id}) SET n += $props",
+            params(&[("id", text(&id)), ("props", Value::Map(Arc::new(props)))]),
+        )?;
+    }
+
     if let Some(parent) = &resolved_parent {
         run(
             conn,
@@ -672,7 +696,7 @@ pub fn show_issue(conn: &mut Connection, id: &str, comments: bool) -> Result<Ful
         "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, \
          i.assignee, i.labels, i.created_at, i.updated_at, i.created_by, i.closed_at, \
          i.close_reason, i.description, i.design, i.acceptance, i.notes, i.external_ref, \
-         i.claimed_by, i.claimed_at",
+         i.claimed_by, i.claimed_at, properties(i)",
         params(&[("id", text(&id))]),
     )?;
     let row = rows
@@ -704,6 +728,7 @@ pub fn show_issue(conn: &mut Connection, id: &str, comments: bool) -> Result<Ful
         type_: opt_str(cell(3)).unwrap_or_else(|| DEFAULT_TYPE.to_string()),
         assignee: opt_str(cell(4)),
         labels: list_of_strings(cell(5)),
+        metadata: crate::metadata::from_properties(cell(18)),
         created_at: opt_str(cell(6)).unwrap_or_default(),
         updated_at: opt_str(cell(7)).unwrap_or_default(),
         created_by: opt_str(cell(8)).unwrap_or_default(),
@@ -981,6 +1006,7 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
     if let Some(type_) = &update.type_ {
         check_type(type_)?;
     }
+    crate::metadata::validate_request(&update.set_metadata, &update.remove_metadata)?;
     let any_change = update.title.is_some()
         || update.description.is_some()
         || update.design.is_some()
@@ -992,7 +1018,9 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         || update.assignee.is_some()
         || update.external_ref.is_some()
         || !update.add_labels.is_empty()
-        || !update.remove_labels.is_empty();
+        || !update.remove_labels.is_empty()
+        || !update.set_metadata.is_empty()
+        || !update.remove_metadata.is_empty();
     if !any_change {
         return Err(Error::Usage("no changes given to update".to_string()));
     }
@@ -1000,7 +1028,7 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
 
     let current = run(
         conn,
-        "MATCH (i:Issue {name: $id}) RETURN i.status, i.labels",
+        "MATCH (i:Issue {name: $id}) RETURN i.status, i.labels, properties(i)",
         params(&[("id", text(&id))]),
     )?;
     let row = current
@@ -1015,6 +1043,16 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         )));
     }
     let current_labels = row.get(1).map(list_of_strings).unwrap_or_default();
+    let current_metadata = row
+        .get(2)
+        .map(crate::metadata::from_properties)
+        .unwrap_or_default();
+    let desired_metadata = crate::metadata::apply(
+        &current_metadata,
+        &update.set_metadata,
+        &update.remove_metadata,
+    )?;
+    let metadata_changed = desired_metadata != current_metadata;
 
     let mut clauses: Vec<&str> = Vec::new();
     let mut bound: BTreeMap<String, Value> = BTreeMap::new();
@@ -1080,6 +1118,21 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
             clauses.push("i.labels = $labels");
             bound.insert("labels".to_string(), Value::List(Arc::new(texts(&values))));
         }
+    }
+    if metadata_changed {
+        clauses.push("i += $props");
+        bound.insert(
+            "props".to_string(),
+            Value::Map(Arc::new(crate::metadata::diff_props(
+                &current_metadata,
+                &desired_metadata,
+            ))),
+        );
+    }
+    if clauses.is_empty() {
+        // Every requested change was a metadata no-op: write nothing and do
+        // not move `updated_at` (spec Builder call 18).
+        return read_digest(conn, &id);
     }
 
     let cypher = format!(

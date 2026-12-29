@@ -20,6 +20,7 @@ pub mod issues;
 pub mod lock;
 pub mod memories;
 pub mod merge;
+pub mod metadata;
 pub mod prime;
 pub mod readiness;
 pub mod resolve;
@@ -61,7 +62,9 @@ pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use export::export_lines;
-pub use gates::{add_gate, list_gates, resolve_gate, Gate, GateResolution, GATE_TYPES};
+pub use gates::{
+    add_gate, list_gates, resolve_gate, update_gate_metadata, Gate, GateResolution, GATE_TYPES,
+};
 pub use git::git_user_name;
 pub use ids::{
     child_id, generate_id, generate_wisp_id, hash_length, hash_part, id_shape_reason,

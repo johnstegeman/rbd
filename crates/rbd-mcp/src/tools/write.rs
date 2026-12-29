@@ -96,6 +96,7 @@ pub fn create(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         parent: args.parent,
         labels: args.label.unwrap_or_default(),
         external_ref: args.external_ref,
+        set_metadata: Vec::new(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
@@ -120,6 +121,8 @@ pub fn update(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         add_labels: args.add_label.unwrap_or_default(),
         remove_labels: args.remove_label.unwrap_or_default(),
         external_ref: args.external_ref,
+        set_metadata: Vec::new(),
+        remove_metadata: Vec::new(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {

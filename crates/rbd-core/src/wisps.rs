@@ -88,6 +88,9 @@ pub fn create_wisp(
     actor: &str,
     now: &str,
 ) -> Result<Digest> {
+    if !new.set_metadata.is_empty() {
+        return Err(Error::Usage("wisps have no metadata".to_string()));
+    }
     validate_title(&new.title)?;
     let type_ = new
         .type_

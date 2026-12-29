@@ -242,6 +242,7 @@ pub fn wisp_create(state: &ServerState, value: Value) -> Result<Value> {
         parent: None,
         labels: args.label.unwrap_or_default(),
         external_ref: None,
+        set_metadata: Vec::new(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {

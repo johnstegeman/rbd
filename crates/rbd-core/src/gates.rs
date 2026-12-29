@@ -5,6 +5,7 @@
 //! already treats a gate whose state is not `passed` as a `gate` reason.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use relate::{Connection, Value};
 use serde::Serialize;
@@ -29,7 +30,7 @@ const ID_ATTEMPTS: u32 = 8;
 /// gated issue, the type (`type_property` in the note), the state, the
 /// reason, the pass time and the creation fields.
 const COLUMNS: &str = "g.name, i.name, g.type, g.state, g.reason, g.checked_at, \
-                       g.created_at, g.created_by";
+                       g.created_at, g.created_by, properties(g)";
 
 /// One gate as `gate add`, `gate list` and `gate resolve` return it: the
 /// gate's id, the issue it holds, its type, state, reason, pass time and
@@ -45,6 +46,7 @@ pub struct Gate {
     pub checked_at: Option<String>,
     pub created_at: Option<String>,
     pub created_by: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// The result of `gate resolve`: the gate as it now stands, whether this call
@@ -119,6 +121,7 @@ pub fn add_gate(
             checked_at: None,
             created_at: Some(now.to_string()),
             created_by: Some(actor.to_string()),
+            metadata: BTreeMap::new(),
         });
     }
     Err(Error::Validation(format!(
@@ -239,6 +242,44 @@ pub fn resolve_gate(conn: &mut Connection, gate_id: &str, now: &str) -> Result<G
     })
 }
 
+/// Change the metadata of one gate inside the caller's write transaction and
+/// return the gate as it now stands.
+///
+/// The gate id is exact (no abbreviation) and a missing gate is exit 3. The
+/// set and remove lists follow [`crate::metadata::apply`]: a bad key or value
+/// and the 256-key limit are exit 6, setting and removing one key in one call
+/// is exit 2. A call that leaves the gate's metadata map unchanged writes
+/// nothing (`updated_at` does not move, the note bytes are unchanged).
+pub fn update_gate_metadata(
+    conn: &mut Connection,
+    gate_id: &str,
+    set: &[(String, String)],
+    remove: &[String],
+    now: &str,
+) -> Result<Gate> {
+    let existing = read_gate(conn, gate_id)?
+        .ok_or_else(|| Error::NotFound(format!("gate {gate_id} not found")))?;
+    let current = existing.metadata.clone();
+    let desired = crate::metadata::apply(&current, set, remove)?;
+    if desired == current {
+        return Ok(existing);
+    }
+    let props = crate::metadata::diff_props(&current, &desired);
+    run(
+        conn,
+        "MATCH (g:Gate {name: $id}) SET g += $props, g.updated_at = $now",
+        params(&[
+            ("id", str_value(gate_id)),
+            ("props", Value::Map(Arc::new(props))),
+            ("now", str_value(now)),
+        ]),
+    )?;
+    Ok(Gate {
+        metadata: desired,
+        ..existing
+    })
+}
+
 /// One gate by its exact id, or `None` when no `Gate` node carries the name.
 /// An orphan gate (no `GATES` edge) reads with an empty `issue`; `resolve_gate`
 /// refuses it with exit 6 (`gate <id> has no issue`).
@@ -275,6 +316,10 @@ fn gate_from_row(row: &[Value]) -> Option<Gate> {
         checked_at: row.get(5).and_then(opt_str),
         created_at: row.get(6).and_then(opt_str),
         created_by: row.get(7).and_then(opt_str),
+        metadata: row
+            .get(8)
+            .map(crate::metadata::from_properties)
+            .unwrap_or_default(),
     })
 }
 
