@@ -215,7 +215,11 @@ pub struct ListFilter {
     pub status: Option<String>,
     pub type_: Option<String>,
     pub assignee: Option<String>,
-    pub label: Option<String>,
+    /// Every value must be present (AND); a comma inside any value splits it.
+    pub labels: Vec<String>,
+    /// At least one value must be present (OR); a comma inside any value
+    /// splits it.
+    pub label_any: Vec<String>,
     pub priority: Option<i64>,
     pub all: bool,
     pub limit: Option<usize>,
@@ -765,6 +769,31 @@ fn edge_ref(row: &[Value]) -> EdgeRef {
 
 // --- list ------------------------------------------------------------------
 
+/// Split every label filter value on `,`, keeping each piece verbatim; a
+/// piece that is empty or whitespace-only is a usage error. `--label` is AND
+/// and `--label-any` is OR, and a comma inside a value means the same in both.
+fn label_values(values: &[String]) -> Result<Vec<String>> {
+    let mut pieces = Vec::new();
+    for value in values {
+        for piece in value.split(',') {
+            if piece.trim().is_empty() {
+                return Err(Error::Usage("label must not be empty".to_string()));
+            }
+            pieces.push(piece.to_string());
+        }
+    }
+    Ok(pieces)
+}
+
+/// Every one of the filter's `labels` is present (AND) and, when `label_any`
+/// is non-empty, so is at least one of those (OR). Exact, case-sensitive, and
+/// never trimmed.
+fn labels_match(labels: &[String], filter: &ListFilter) -> bool {
+    let present = |wanted: &String| labels.iter().any(|value| value == wanted);
+    filter.labels.iter().all(present)
+        && (filter.label_any.is_empty() || filter.label_any.iter().any(present))
+}
+
 /// List issue digests with the filters, in a deterministic order: priority,
 /// then `created_at`, then id. Closed issues are excluded unless the filter
 /// names a status or sets `all`.
@@ -783,6 +812,14 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     if let Some(priority) = filter.priority {
         check_priority(priority)?;
     }
+    // Split the label filters once, before the rows: a value may carry commas
+    // in either field, and a piece that is empty or whitespace-only is a usage
+    // error even when no row matches.
+    let label_filter = ListFilter {
+        labels: label_values(&filter.labels)?,
+        label_any: label_values(&filter.label_any)?,
+        ..filter.clone()
+    };
 
     let rows = run(
         conn,
@@ -819,10 +856,8 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
         }
         let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
         labels.sort();
-        if let Some(label) = &filter.label {
-            if !labels.iter().any(|value| value == label) {
-                continue;
-            }
+        if !labels_match(&labels, &label_filter) {
+            continue;
         }
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
         let digest = Digest {
