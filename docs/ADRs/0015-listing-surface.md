@@ -1,6 +1,6 @@
 # 0015. Listing surface: label filters, labels and `updated_at` on rows, wisps in `list` and `ready`
 
-Status: accepted (design chat, 2026-12-29; bead rbd-3vyx, epic rbd-3df0). Amends the digest contract in `docs/design/implementation-spec.md` section 5.
+Status: accepted (design chat, 2026-12-29; bead rbd-3vyx, epic rbd-3df0). Amends the digest contract in `docs/design/implementation-spec.md` section 5. Extended by ADR 0022 (`--exclude-molecule-steps` on `list` and `ready`).
 
 ## Context
 

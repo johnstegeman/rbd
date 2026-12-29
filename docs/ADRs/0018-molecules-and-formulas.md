@@ -1,6 +1,6 @@
 # 0018. Molecules and formulas
 
-Status: accepted (design chat, 2026-12-29; bead rbd-h5g0, epic rbd-3df0). Amends ADR 0013 (formulas and molecules were cut from v0.1).
+Status: accepted (design chat, 2026-12-29; bead rbd-h5g0, epic rbd-3df0). Amends ADR 0013 (formulas and molecules were cut from v0.1). ADR 0022 adds `--exclude-molecule-steps` to `list` and `ready`.
 
 ## Context
 
