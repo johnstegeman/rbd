@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use common::{
-    bare_remote, env_pairs, gate_list, layout_a_at, list_all, read_tree, run_as, sync_ok, Fixture,
-    Run, TwoClones, ACTOR_A, ACTOR_B,
+    env_pairs, gate_list, list_all, read_tree, run_as, sync_ok, two_clones_with_prefix, Fixture,
+    Run, ACTOR_A, ACTOR_B,
 };
 use rbd_core::read_conflicts;
 use serde_json::{json, Value};
@@ -95,51 +95,6 @@ fn last_json_line(run: &Run) -> Value {
         .unwrap_or_else(|| panic!("no stdout: {:?}", run.stdout));
     serde_json::from_str(line)
         .unwrap_or_else(|err| panic!("the last stdout line is not JSON ({err}): {line:?}"))
-}
-
-/// Two clones of one store initialised with prefix `bd` (`two_clones` fixes
-/// the prefix to `rbd`): A inits against the bare remote and syncs, then B
-/// inits the same way and syncs.
-fn two_bd_clones(f: &Fixture, tag: &str) -> TwoClones {
-    let a_rel = format!("A-{tag}");
-    let b_rel = format!("B-{tag}");
-    layout_a_at(f, &a_rel).expect("layout A");
-    layout_a_at(f, &b_rel).expect("layout B");
-    let bare = bare_remote(f, &format!("remotes/{tag}.git")).expect("bare remote");
-    let a = f.path(&format!("{a_rel}/sub"));
-    let b = f.path(&format!("{b_rel}/sub"));
-    let store_a = f.path(&format!("{a_rel}/.rbd"));
-    let store_b = f.path(&format!("{b_rel}/.rbd"));
-    let data_a = store_a.join("data");
-    let data_b = store_b.join("data");
-    let bare_arg = bare.to_str().expect("the bare remote path").to_string();
-
-    run_as(
-        f,
-        &a,
-        &["init", "--remote", &bare_arg, "--prefix", "bd"],
-        ACTOR_A,
-    )
-    .ok();
-    sync_ok(f, &a, ACTOR_A);
-    run_as(
-        f,
-        &b,
-        &["init", "--remote", &bare_arg, "--prefix", "bd"],
-        ACTOR_B,
-    )
-    .ok();
-    sync_ok(f, &b, ACTOR_B);
-
-    TwoClones {
-        a,
-        b,
-        bare,
-        store_a,
-        store_b,
-        data_a,
-        data_b,
-    }
 }
 
 #[test]
@@ -958,7 +913,7 @@ fn a_report_path_with_windows_separators_works() {
 #[test]
 fn two_clones_convert_and_sync_with_zero_conflicts() {
     let f = Fixture::new("convert-two-clones").expect("fixture");
-    let c = two_bd_clones(&f, "convert");
+    let c = two_clones_with_prefix(&f, "convert", "bd");
     let fixture = bd_fixture();
 
     run_as(&f, &c.a, &["convert-from-bd", "--from", &fixture], ACTOR_A).ok();

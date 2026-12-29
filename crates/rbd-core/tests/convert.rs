@@ -31,8 +31,19 @@ fn real_fixture_path() -> PathBuf {
 }
 
 /// A fresh store directory with prefix `bd`: the config, the data directory and
-/// the committed ontology.
-fn convert_store(tag: &str) -> (PathBuf, PathBuf) {
+/// A temporary root a test helper created, removed when the value drops so a
+/// test leaves nothing in the system temp directory when it ends.
+struct TempRoot(PathBuf);
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A fresh store directory with prefix `bd`: the config, the data directory and
+/// the committed ontology, plus the cleanup guard for the test's temp root.
+fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
     let data = fresh(tag);
     let store = data.parent().expect("store root").to_path_buf();
     Config {
@@ -44,12 +55,14 @@ fn convert_store(tag: &str) -> (PathBuf, PathBuf) {
     }
     .write(&store)
     .expect("write config.yaml");
-    (store, data)
+    let root = TempRoot(store.clone());
+    (store, data, root)
 }
 
-/// A store created by `rbd init --prefix bd --local`: `doctor` needs the whole
-/// store directory (git work tree, lock file, config and ontology).
-fn initialised_store(tag: &str) -> (PathBuf, PathBuf) {
+/// A store created by `rbd init --prefix bd --local` inside a fresh temp root:
+/// `doctor` needs the whole store directory (git work tree, lock file, config
+/// and ontology). The returned guard removes the temp root.
+fn initialised_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
     let root = std::env::temp_dir().join(format!("rbd-convert-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let project = root.join("project");
@@ -63,7 +76,8 @@ fn initialised_store(tag: &str) -> (PathBuf, PathBuf) {
         local: true,
     })
     .expect("init a bd-prefix store");
-    (outcome.store, outcome.data)
+    let guard = TempRoot(root);
+    (outcome.store, outcome.data, guard)
 }
 
 fn fixture_input() -> ConvertInput {
@@ -81,14 +95,15 @@ fn request(data: &Path, input: ConvertInput, dry_run: bool, skip_invalid: bool) 
     }
 }
 
-/// An export file written under the system temp directory for one test.
-fn temp_input(tag: &str, content: &str) -> PathBuf {
+/// An export file written under the system temp directory for one test; the
+/// returned guard removes the input's temp root.
+fn temp_input(tag: &str, content: &str) -> (PathBuf, TempRoot) {
     let dir = std::env::temp_dir().join(format!("rbd-convert-input-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the input directory");
     let path = dir.join("export.jsonl");
     std::fs::write(&path, content).expect("write the export input");
-    path
+    (path, TempRoot(dir))
 }
 
 /// Every file under `dir`, relative to `dir`, with its bytes.
@@ -163,7 +178,7 @@ fn count_of(data: &Path, cypher: &str) -> i64 {
 
 #[test]
 fn convert_the_fixture_and_read_it_back() {
-    let (_store, data) = convert_store("roundtrip");
+    let (_store, data, _root) = convert_store("roundtrip");
     let outcome = convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert");
     assert!(!outcome.blocked);
     assert_eq!(outcome.report.mode, "convert");
@@ -437,7 +452,7 @@ fn convert_the_fixture_and_read_it_back() {
 
 #[test]
 fn readiness_after_conversion_matches_the_expected_set() {
-    let (_store, data) = convert_store("readiness");
+    let (_store, data, _root) = convert_store("readiness");
     convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert");
 
     let (ready, blocked) = with_store_read(&data, |conn| {
@@ -518,7 +533,7 @@ fn readiness_after_conversion_matches_the_expected_set() {
 
 #[test]
 fn a_second_run_changes_no_file() {
-    let (_store, data) = convert_store("idempotent");
+    let (_store, data, _root) = convert_store("idempotent");
     let first = convert_from_bd(&request(&data, fixture_input(), false, false)).expect("first run");
     let before = read_tree(&data);
 
@@ -564,7 +579,7 @@ fn a_second_run_changes_no_file() {
 
 #[test]
 fn appending_new_bd_lines_adds_only_those() {
-    let (_store, data) = convert_store("append");
+    let (_store, data, _root) = convert_store("append");
     convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert the fixture");
     let fixture = include_str!("../../../tests/fixtures/convert-from-bd/bd-export.jsonl");
     let new_line = concat!(
@@ -572,7 +587,7 @@ fn appending_new_bd_lines_adds_only_those() {
         r#""issue_type":"task","created_at":"2026-12-28T19:00:00Z","updated_at":"2026-12-28T19:00:00Z","#,
         r#""created_by":"jstegeman"}"#
     );
-    let input = temp_input("append", &format!("{fixture}{new_line}\n"));
+    let (input, _input_root) = temp_input("append", &format!("{fixture}{new_line}\n"));
 
     let outcome =
         convert_from_bd(&request(&data, ConvertInput::File(input), false, false)).expect("convert");
@@ -600,7 +615,7 @@ fn appending_new_bd_lines_adds_only_those() {
 
 #[test]
 fn an_existing_store_issue_stays_untouched_and_new_edges_to_it_convert() {
-    let (_store, data) = convert_store("existing-issue");
+    let (_store, data, _root) = convert_store("existing-issue");
     let seeded = with_store_write(&data, |conn| {
         create_issue(
             conn,
@@ -622,7 +637,7 @@ fn an_existing_store_issue_stays_untouched_and_new_edges_to_it_convert() {
         r#"{{"_type":"issue","id":"bd-new1","title":"Blocks on the seeded issue","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T19:00:00Z","updated_at":"2026-12-28T19:00:00Z","created_by":"jstegeman","dependencies":[{{"issue_id":"bd-new1","depends_on_id":"{}","type":"blocks","created_at":"2026-12-28T19:00:00Z","created_by":"jstegeman","metadata":"{{}}"}}]}}"#,
         seeded.id
     );
-    let input = temp_input("existing-issue", &format!("{line}\n"));
+    let (input, _input_root) = temp_input("existing-issue", &format!("{line}\n"));
     let outcome =
         convert_from_bd(&request(&data, ConvertInput::File(input), false, false)).expect("convert");
     assert_eq!(outcome.report.created.issues, 1);
@@ -648,14 +663,14 @@ fn an_existing_store_issue_stays_untouched_and_new_edges_to_it_convert() {
 
 #[test]
 fn a_dotted_child_without_a_parent_edge_validates_and_accepts_dep_add() {
-    let (store, data) = initialised_store("dotted-child");
+    let (store, data, _root) = initialised_store("dotted-child");
     let lines = concat!(
         r#"{"_type":"issue","id":"bd-plx","title":"Parent issue","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:58:00Z","updated_at":"2026-12-28T18:58:00Z","created_by":"jstegeman"}"#,
         "\n",
         r#"{"_type":"issue","id":"bd-plx.1","title":"Dotted child","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:58:01Z","updated_at":"2026-12-28T18:58:01Z","created_by":"jstegeman"}"#,
         "\n"
     );
-    let input = temp_input("dotted-child", lines);
+    let (input, _input_root) = temp_input("dotted-child", lines);
     let outcome =
         convert_from_bd(&request(&data, ConvertInput::File(input), false, false)).expect("convert");
     assert!(
@@ -691,7 +706,7 @@ fn a_dotted_child_without_a_parent_edge_validates_and_accepts_dep_add() {
 
 #[test]
 fn a_pre_existing_validation_problem_rolls_the_conversion_back() {
-    let (_store, data) = convert_store("validation-rollback");
+    let (_store, data, _root) = convert_store("validation-rollback");
     // An in_progress issue with no claimed_by, created by raw Cypher and
     // checkpointed so its note file exists.
     with_store_write(&data, |conn| {
@@ -766,7 +781,7 @@ fn a_pre_existing_validation_problem_rolls_the_conversion_back() {
 
 #[test]
 fn a_dry_run_report_equals_the_real_run_report_and_writes_nothing() {
-    let (_store, data) = convert_store("dry-run");
+    let (_store, data, _root) = convert_store("dry-run");
     // The first read of a never-opened store creates relate's `.relate`
     // sidecar (store::with_store_read rebuilds it); warm it so the snapshot
     // below measures what the dry run itself writes: nothing.
@@ -828,7 +843,7 @@ fn a_dry_run_report_equals_the_real_run_report_and_writes_nothing() {
 
 #[test]
 fn a_memory_has_no_updated_at_and_memories_prime_export_handle_it() {
-    let (store, data) = convert_store("memory-no-updated-at");
+    let (store, data, _root) = convert_store("memory-no-updated-at");
     convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert");
 
     // No Memory node carries an `updated_at` value at all.
@@ -894,7 +909,7 @@ fn a_memory_has_no_updated_at_and_memories_prime_export_handle_it() {
 
 #[test]
 fn remember_after_conversion_is_a_noop_for_the_same_text_and_updates_on_a_change() {
-    let (_store, data) = convert_store("remember");
+    let (_store, data, _root) = convert_store("remember");
     convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert");
 
     let (noop, memories) = with_store_write(&data, |conn| {
@@ -932,8 +947,8 @@ fn remember_after_conversion_is_a_noop_for_the_same_text_and_updates_on_a_change
 
 #[test]
 fn two_converted_stores_export_identically() {
-    let (_store_a, data_a) = convert_store("deterministic-a");
-    let (_store_b, data_b) = convert_store("deterministic-b");
+    let (_store_a, data_a, _root_a) = convert_store("deterministic-a");
+    let (_store_b, data_b, _root_b) = convert_store("deterministic-b");
     convert_from_bd(&request(&data_a, fixture_input(), false, false)).expect("convert a");
     convert_from_bd(&request(&data_b, fixture_input(), false, false)).expect("convert b");
     assert_eq!(
@@ -948,7 +963,7 @@ fn doctor_reports_no_errors_after_conversion() {
     // The real bd export fixture (captured from a scratch bd store) converts
     // with no bad_id problems, doctor reports no errors, and validation on the
     // converted store appends no bad_id record.
-    let (store, data) = initialised_store("real-fixture");
+    let (store, data, _root) = initialised_store("real-fixture");
     let outcome = convert_from_bd(&request(
         &data,
         ConvertInput::File(real_fixture_path()),
@@ -1065,8 +1080,8 @@ const CONVERT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 #[test]
 #[ignore = "slow (2,000 issues); run with `mise run perf-convert`"]
 fn perf_convert_2000_issues() {
-    let (_store, data) = convert_store("perf-convert");
-    let input = temp_input("perf-convert", &scale_export_2000());
+    let (_store, data, _root) = convert_store("perf-convert");
+    let (input, _input_root) = temp_input("perf-convert", &scale_export_2000());
 
     // A dry run over the same export: the planning with no note writes.
     let plan_started = std::time::Instant::now();

@@ -27,7 +27,7 @@ pub const SHORT_ID_LEN: usize = 8;
 
 /// The length of the left-padded base-36 SHA-256 digest that id hashes are
 /// cut from.
-const PADDED_BASE36_LEN: usize = 50;
+pub(crate) const PADDED_BASE36_LEN: usize = 50;
 /// The base-36 alphabet (lowercase, so ids stay lowercase).
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -66,26 +66,22 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
 pub const MAX_MEMORY_KEY_LEN: usize = 60;
 
-/// The structural shape an id must have for its label, independent of the
-/// store's prefix and its adaptive hash length: `None` when `name` has the
-/// right form.
+/// The structural shape of `name` for `label`, with a Wisp's hash checked
+/// against `hash_floor`: `None` when `name` has the right form.
 ///
 /// - `Issue`: any well-formed id ([`id_shape_reason`]).
 /// - `Wisp`: `<prefix>-w-<hash>`, exactly two dashes so a wisp id can never
 ///   read as an issue id, the middle part `w` and a hash of at least
-///   [`MIN_HASH_LEN`] base-36 characters.
+///   `hash_floor` base-36 characters.
 /// - `Gate`: `gate-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
 /// - `Comment`: `cmt-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
 /// - `Memory`: a slug key, `^[a-z0-9]+(-[a-z0-9]+)*$`, of at most 60
 ///   characters.
 /// - any other label: `Some("unknown label")`.
-///
-/// This is the minting-shape check (`MIN_HASH_LEN`); the validation shape check
-/// [`label_shape_reason`] accepts a 3-character hash ([`MIN_VALID_HASH_LEN`]).
-pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+fn shape_reason(label: &str, name: &str, hash_floor: usize) -> Option<&'static str> {
     match label {
         "Issue" => id_shape_reason(name),
-        "Wisp" => wisp_shape_reason(name, MIN_HASH_LEN),
+        "Wisp" => wisp_shape_reason(name, hash_floor),
         "Gate" => short_id_shape_reason(name, "gate", "a Gate id is gate-<8>"),
         "Comment" => short_id_shape_reason(name, "cmt", "a Comment id is cmt-<8>"),
         "Memory" => memory_key_shape_reason(name),
@@ -93,22 +89,28 @@ pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> 
     }
 }
 
+/// The structural shape an id must have for its label, independent of the
+/// store's prefix and its adaptive hash length: `None` when `name` has the
+/// right form. See [`shape_reason`] for the per-label rules.
+///
+/// This is the minting-shape check (`MIN_HASH_LEN`); the validation shape check
+/// [`label_shape_reason`] accepts a 3-character hash ([`MIN_VALID_HASH_LEN`]).
+pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+    shape_reason(label, name, MIN_HASH_LEN)
+}
+
 /// Why `name` is not a valid id for `label` in a store whose prefix is
-/// `prefix`, or `None` when the id is valid: the structural shape first, then
-/// for `Issue` and `Wisp` the part before the hash must be the store's prefix.
-/// The hash length is checked against the validation floor
-/// [`MIN_VALID_HASH_LEN`]: ADR 0005 mints an id at the length the store needed
-/// when it was created and never lengthens one, and ADR 0014 accepts a
+/// `prefix`, or `None` when the id is valid: the structural shape of
+/// [`shape_reason`] with a Wisp's hash checked at the validation floor
+/// [`MIN_VALID_HASH_LEN`] (not the minting floor [`MIN_HASH_LEN`]), then for
+/// `Issue` and `Wisp` the part before the hash must be the store's prefix.
+/// ADR 0005 mints an id at the length the store needed when it was created
+/// and never lengthens one, and ADR 0014 accepts a
 /// converted bd id's 3-character hash, so a shorter pre-existing hash stays
 /// valid forever. Nothing that mints ids uses this floor: minting keeps
 /// [`MIN_HASH_LEN`].
 pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'static str> {
-    let structural = if label == "Wisp" {
-        wisp_shape_reason(name, MIN_VALID_HASH_LEN)
-    } else {
-        structural_shape_reason(label, name)
-    };
-    if let Some(reason) = structural {
+    if let Some(reason) = shape_reason(label, name, MIN_VALID_HASH_LEN) {
         return Some(reason);
     }
     match label {
@@ -444,6 +446,10 @@ fn padded_base36(bytes: &[u8]) -> String {
 /// digest also covers a `0u8` and the big-endian attempt bytes, so attempts
 /// differ. The length is clamped to at least one and at most the padded
 /// digest's length.
+///
+/// A part must not contain a NUL byte: the `0u8` separator is what makes the
+/// encoding of the tuple injective, so a part with a NUL in it could be made
+/// to hash like a different tuple (no bd id or tag does).
 pub(crate) fn domain_digest_suffix(parts: &[&str], attempt: u32, length: usize) -> String {
     let mut hasher = Sha256::new();
     for (index, part) in parts.iter().enumerate() {
@@ -920,7 +926,10 @@ mod tests {
             &no_collision,
         )
         .unwrap();
-        assert!(hash_part(&wisp).trim_start_matches("w-").len() >= MIN_HASH_LEN);
+        let (_, wisp_hash) = wisp
+            .rsplit_once("-w-")
+            .expect("a wisp id has the wisp infix");
+        assert!(wisp_hash.len() >= MIN_HASH_LEN);
     }
 
     #[test]
@@ -965,5 +974,6 @@ mod tests {
             domain_digest_suffix(&["ab", "c"], 0, 8)
         );
         assert_eq!(domain_digest_suffix(&["a"], 0, 0).len(), 1);
+        assert_eq!(domain_digest_suffix(&["a"], 0, 100).len(), 50);
     }
 }

@@ -289,19 +289,34 @@ pub(crate) fn check_type(value: &str) -> Result<()> {
     }
 }
 
+/// Labels sorted and deduplicated, with the number of blank labels (empty or
+/// whitespace-only) left out. `convert-from-bd` counts those under
+/// `dropped.labels` instead of refusing them.
+pub(crate) fn normalise_labels_collecting<'a>(
+    labels: impl IntoIterator<Item = &'a String>,
+) -> (Vec<String>, usize) {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut blank = 0;
+    for label in labels {
+        if label.trim().is_empty() {
+            blank += 1;
+        } else {
+            set.insert(label.clone());
+        }
+    }
+    (set.into_iter().collect(), blank)
+}
+
 /// Labels are stored sorted and deduplicated, and an empty label is refused,
 /// so `create` and `update` produce the same list for the same labels.
 pub(crate) fn normalise_labels<'a>(
     labels: impl IntoIterator<Item = &'a String>,
 ) -> Result<Vec<String>> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    for label in labels {
-        if label.trim().is_empty() {
-            return Err(Error::Validation("label must not be empty".to_string()));
-        }
-        set.insert(label.clone());
+    let (labels, blank) = normalise_labels_collecting(labels);
+    if blank > 0 {
+        return Err(Error::Validation("label must not be empty".to_string()));
     }
-    Ok(set.into_iter().collect())
+    Ok(labels)
 }
 pub(crate) fn check_priority(priority: i64) -> Result<()> {
     if (0..=4).contains(&priority) {

@@ -709,6 +709,16 @@ fn a_three_character_hash_is_not_a_bad_id() {
 
     let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
     assert_eq!(report.summary.error, 0, "{report:?}");
+    let notes = report
+        .checks
+        .iter()
+        .find(|check| check.check == "notes")
+        .expect("the notes check");
+    assert!(
+        notes.message.contains("2 of 2 note(s)"),
+        "the notes check parsed both notes: {}",
+        notes.message
+    );
     let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
 }
 

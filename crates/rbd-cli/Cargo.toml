@@ -16,7 +16,6 @@ rbd-mcp.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 relate.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

@@ -24,7 +24,8 @@ pub const MAX_KEY_LEN: usize = MAX_MEMORY_KEY_LEN;
 
 /// The room left for the `-2`..`-9` suffix on a derived-key collision: the
 /// base is truncated to this many characters before the suffix is appended.
-const SUFFIX_BASE_LEN: usize = MAX_KEY_LEN - 2;
+/// `convert-from-bd` shares it for the memory keys it derives.
+pub(crate) const SUFFIX_BASE_LEN: usize = MAX_KEY_LEN - 2;
 
 /// The suffixes a colliding derived key tries, in order.
 const SUFFIXES: std::ops::RangeInclusive<u32> = 2..=9;
@@ -130,8 +131,9 @@ fn latin_base(ch: char) -> Option<&'static str> {
 
 /// Truncate `key` to at most `max` characters: at the last `-` before the
 /// limit when that dash stands after the 20th character (so a long key keeps
-/// whole words), else hard-cut at the limit.
-fn truncate_key(key: &str, max: usize) -> String {
+/// whole words), else hard-cut at the limit. `convert-from-bd` cuts the base of
+/// a colliding derived memory key the same way.
+pub(crate) fn truncate_key(key: &str, max: usize) -> String {
     let chars: Vec<char> = key.chars().collect();
     if chars.len() <= max {
         return key.to_string();

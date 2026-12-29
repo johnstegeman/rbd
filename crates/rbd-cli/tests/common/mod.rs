@@ -406,9 +406,16 @@ impl TwoClones {
 }
 
 /// Create two clones at `A-<tag>` and `B-<tag>` against one bare remote at
-/// `remotes/<tag>.git`: A runs `init --remote <bare>` and syncs (publishing the
-/// orphan branch), B runs the same `init` and syncs (fetching it).
+/// `remotes/<tag>.git`, both with the store prefix `rbd`: A runs
+/// `init --remote <bare>` and syncs (publishing the orphan branch), B runs the
+/// same `init` and syncs (fetching it).
 pub fn two_clones(f: &Fixture, tag: &str) -> TwoClones {
+    two_clones_with_prefix(f, tag, "rbd")
+}
+
+/// [`two_clones`] with the store prefix `prefix` instead of `rbd`: every clone
+/// is initialised with `init --remote <bare> --prefix <prefix>`.
+pub fn two_clones_with_prefix(f: &Fixture, tag: &str, prefix: &str) -> TwoClones {
     let a_rel = format!("A-{tag}");
     let b_rel = format!("B-{tag}");
     layout_a_at(f, &a_rel).expect("layout A");
@@ -428,7 +435,7 @@ pub fn two_clones(f: &Fixture, tag: &str) -> TwoClones {
     run_as(
         f,
         &a,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        &["init", "--remote", &bare_arg, "--prefix", prefix],
         ACTOR_A,
     )
     .ok();
@@ -436,7 +443,7 @@ pub fn two_clones(f: &Fixture, tag: &str) -> TwoClones {
     run_as(
         f,
         &b,
-        &["init", "--remote", &bare_arg, "--prefix", "rbd"],
+        &["init", "--remote", &bare_arg, "--prefix", prefix],
         ACTOR_B,
     )
     .ok();

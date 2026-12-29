@@ -23,12 +23,16 @@ use serde_json::{Map, Value};
 
 use crate::deps::{find_cycle, precedence_edge};
 use crate::error::{Error, Result};
-use crate::ids::{domain_digest_suffix, hash_length, label_shape_reason, SHORT_ID_LEN};
+use crate::ids::{
+    domain_digest_suffix, hash_length, label_shape_reason, MAX_ID_LEN, PADDED_BASE36_LEN,
+    SHORT_ID_LEN,
+};
 use crate::issues::{
-    list_of_strings, opt_str, params, run, text, texts, DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES,
+    list_of_strings, normalise_labels_collecting, opt_str, run, text, texts, DEFAULT_PRIORITY,
+    DEFAULT_TYPE, TYPES,
 };
 use crate::lock::{exclusive, sleep_short_random, LockDeadline};
-use crate::memories::{derive_key, is_valid_key, MAX_KEY_LEN, MAX_MEMORY_BYTES};
+use crate::memories::{derive_key, is_valid_key, truncate_key, MAX_MEMORY_BYTES, SUFFIX_BASE_LEN};
 use crate::store::{
     is_write_conflict, map_relate_error, open_within, refuse_unfinished_merge, OpenMode,
     WRITE_CONFLICT_RETRIES,
@@ -181,8 +185,7 @@ impl BdComment {
 pub fn parse_export(text: &str) -> Result<Vec<Record>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
-        let line = raw.trim_end_matches('\r');
+    for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -379,14 +382,16 @@ pub fn normalise_ts(text: &str) -> Option<String> {
 /// `bd-id:...`), sorted and deduplicated, with the number of empty labels
 /// dropped (`dropped.labels`).
 pub fn normalise_labels(bd_labels: &[String], extra: &[String]) -> (Vec<String>, usize) {
-    let mut dropped = 0;
-    let mut kept = BTreeSet::new();
-    for label in bd_labels.iter().chain(extra) {
-        if label.trim().is_empty() {
-            dropped += 1;
-        } else {
-            kept.insert(label.clone());
-        }
+    // Only bd labels are counted as dropped: the extras are the conversion's
+    // own, never blank (`debug_assert!` below), and go straight into the set.
+    let (bd, dropped) = normalise_labels_collecting(bd_labels.iter());
+    let mut kept: BTreeSet<String> = bd.into_iter().collect();
+    for label in extra {
+        debug_assert!(
+            !label.trim().is_empty(),
+            "a conversion extra label is never blank: {label:?}"
+        );
+        kept.insert(label.clone());
     }
     (kept.into_iter().collect(), dropped)
 }
@@ -578,8 +583,8 @@ pub struct EdgeCounts {
 }
 
 impl EdgeCounts {
-    /// Count one created edge by its label; anything that is not an edge
-    /// label is ignored.
+    /// Count one created edge by its label. Every label [`plan_edges`]
+    /// creates is one of the five; anything else trips a `debug_assert!`.
     fn add(&mut self, type_: &str) {
         match type_ {
             "BLOCKS" => self.blocks += 1,
@@ -1083,7 +1088,8 @@ pub struct GateOutcome {
     pub created: usize,
     /// Gate pairs an earlier run already converted (`existing_skipped.gates`).
     pub existing_skipped: usize,
-    /// Bd gate ids with no converted gated issue (`skipped.orphan_gates`).
+    /// Bd gate ids with no converted gated issue (`skipped.orphan_gates`), in
+    /// gate-record order: the report sorts the list by id.
     pub orphans: Vec<String>,
     /// The created gates counted by the bd gate's `await_type`
     /// (`gates.by_await_type`); `none` for a gate classified by
@@ -1107,7 +1113,8 @@ pub struct GateOutcome {
 /// are dropped and counted, and each created gate bumps `by_await_type` under
 /// the gate's `await_type` or `none`. A repeated gate record for the same bd
 /// id in one export is skipped and counted under `existing_skipped`; the
-/// first record wins.
+/// first record wins, and the repeat's own labels and comments are dropped and
+/// counted like any other record's.
 pub fn plan_gates(
     gate_records: &[BdIssue],
     candidates: &[DependencyCandidate],
@@ -1117,14 +1124,17 @@ pub fn plan_gates(
     let mut outcome = GateOutcome::default();
     let mut seen_gate_ids: BTreeSet<String> = BTreeSet::new();
     for gate in gate_records {
+        // A gate record's own labels and comments are dropped whatever
+        // happens to the record, including a repeat of a bd id this export
+        // already holds.
+        outcome.dropped_labels += gate.labels().len();
+        outcome.dropped_comments += gate.comments().len();
         if !seen_gate_ids.insert(gate.id.clone()) {
             // A second record for the same bd gate in one export: the first
             // wins and the repeat is skipped.
             outcome.existing_skipped += 1;
             continue;
         }
-        outcome.dropped_labels += gate.labels().len();
-        outcome.dropped_comments += gate.comments().len();
         let mut gated: BTreeSet<String> = BTreeSet::new();
         for candidate in candidates {
             if !matches!(candidate.dep_type.as_str(), "blocks" | "waits-for") {
@@ -1220,12 +1230,22 @@ pub fn comment_id(issue_id: &str, bd_comment_id: &str, attempt: u32) -> String {
 /// the hash cut from the SHA-256 digest of ([`CONVERSION_TAG`], the bd id) at
 /// `length` characters (the length `create` would use for a new wisp). The
 /// bd id is kept as the label `bd-id:<id>` so a re-run finds the wisp even if
-/// the hash length grew.
+/// the hash length grew. A `length` past the padded digest's width repeats the
+/// same digest, so a collision search must stop at [`max_wisp_hash_len`].
 pub fn wisp_id(prefix: &str, bd_id: &str, length: usize) -> String {
     format!(
         "{prefix}-w-{}",
         domain_digest_suffix(&[CONVERSION_TAG, bd_id], 0, length)
     )
+}
+
+/// The longest hash a converted wisp id can use for `prefix`: the padded
+/// digest's width ([`PADDED_BASE36_LEN`], past which [`wisp_id`] repeats the
+/// same digest) and the room left inside [`MAX_ID_LEN`] beside `<prefix>-w-`,
+/// whichever is smaller. A collision search beyond it cannot find a new id.
+fn max_wisp_hash_len(prefix: &str) -> usize {
+    let room = MAX_ID_LEN.saturating_sub(prefix.chars().count() + "-w-".len());
+    room.min(PADDED_BASE36_LEN)
 }
 
 /// One Issue or Wisp note the conversion will create (contract sections 4 and
@@ -1510,6 +1530,19 @@ pub struct Plan {
     pub blocked: bool,
 }
 
+impl Plan {
+    /// True when the plan creates nothing: no notes, gates, comments, edges
+    /// or memories. A re-run that finds everything already in the store is
+    /// empty, so it commits nothing and checkpoints nothing.
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+            && self.gates.is_empty()
+            && self.comments.is_empty()
+            && self.edges.is_empty()
+            && self.memories.is_empty()
+    }
+}
+
 /// What a conversion returns: the report and whether preflight blocks it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConversionOutcome {
@@ -1519,27 +1552,6 @@ pub struct ConversionOutcome {
     /// `--skip-invalid` did not drop them (`!problems.is_empty() &&
     /// !skip_invalid`). Nothing is written then.
     pub blocked: bool,
-}
-
-/// The room left for a `-2`..`-9` suffix on a colliding derived memory key:
-/// the base is cut to this many characters before the suffix is appended,
-/// [`MAX_KEY_LEN`] minus two, the same as `remember`.
-const SUFFIX_BASE_LEN: usize = MAX_KEY_LEN - 2;
-
-/// `key` cut to at most [`SUFFIX_BASE_LEN`] characters the way `remember`
-/// cuts a colliding derived key: at the last `-` before the limit when that
-/// dash stands after the 20th character, else hard-cut at the limit.
-fn suffix_base(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    if chars.len() <= SUFFIX_BASE_LEN {
-        return key.to_string();
-    }
-    if let Some(position) = chars[..SUFFIX_BASE_LEN].iter().rposition(|&ch| ch == '-') {
-        if position >= 20 {
-            return chars[..position].iter().collect();
-        }
-    }
-    chars[..SUFFIX_BASE_LEN].iter().collect()
 }
 
 /// The prefix part of a bd id: everything before the first `-`, or the whole
@@ -1791,14 +1803,29 @@ impl Planner<'_> {
         self.planned_wisp_bd_labels.insert(bd_label.clone());
         let mut length =
             hash_length((self.state.wisp_ids.len() + self.planned_wisp_ids.len()) as u64);
+        let max_length = max_wisp_hash_len(self.prefix);
         let id = loop {
             let candidate = wisp_id(self.prefix, &issue.id, length);
             if !self.state.wisp_ids.contains(&candidate)
                 && !self.planned_wisp_ids.contains(&candidate)
             {
-                break candidate;
+                break Some(candidate);
             }
             length += 1;
+            if length > max_length {
+                break None;
+            }
+        };
+        let Some(id) = id else {
+            self.report.problems.push(Problem {
+                code: "bad_id",
+                id: issue.id.clone(),
+                detail: format!(
+                    "no unused wisp id is available for the store prefix {:?}: every hash length up to {max_length} characters is taken",
+                    self.prefix
+                ),
+            });
+            return;
         };
         self.planned_wisp_ids.insert(id.clone());
         let note = self.build_note(
@@ -1837,8 +1864,8 @@ impl Planner<'_> {
     /// a blank text is dropped and counted, an id the store or this plan
     /// already holds is skipped as existing, and the rest become
     /// [`PlannedComment`]s. A bd comment with no id is hashed with its
-    /// 0-based index on the issue (`#<index>`) so two id-less comments on one
-    /// issue get distinct ids.
+    /// 0-based index on the issue (`#idx-<index>`, which no bd comment id
+    /// can be) so two id-less comments on one issue get distinct ids.
     fn comments_for(&mut self, issue: &BdIssue, issue_created_at: &str) {
         for (index, comment) in issue.comments().into_iter().enumerate() {
             if comment.text.trim().is_empty() {
@@ -1847,7 +1874,7 @@ impl Planner<'_> {
             }
             let bd_comment_id = match &comment.id {
                 Some(id) => id.clone(),
-                None => format!("#{index}"),
+                None => format!("#idx-{index}"),
             };
             let id = comment_id(&issue.id, &bd_comment_id, 0);
             if self.state.comment_ids.contains(&id) || self.planned_comment_ids.contains(&id) {
@@ -2046,15 +2073,16 @@ impl Planner<'_> {
 
     /// The key a memory is stored under when bd's key is not a valid rbd key:
     /// `derive_key`'s base, then the `-2`..`-9` suffixes on the base cut to
-    /// [`SUFFIX_BASE_LEN`], looking at the store's memories and the ones this
-    /// plan already holds. When every suffix is taken by different text the
-    /// base comes back and the caller reports the conflict on it.
+    /// [`SUFFIX_BASE_LEN`] the way `remember` cuts it ([`truncate_key`]),
+    /// looking at the store's memories and the ones this plan already holds.
+    /// When every suffix is taken by different text the base comes back and
+    /// the caller reports the conflict on it.
     fn free_memory_key(&self, base: String, value: &str) -> String {
         match self.memory_text(&base) {
             None => base,
             Some(existing) if existing == value => base,
             Some(_) => {
-                let suffix_base = suffix_base(&base);
+                let suffix_base = truncate_key(&base, SUFFIX_BASE_LEN);
                 for suffix in 2..=9 {
                     let candidate = format!("{suffix_base}-{suffix}");
                     match self.memory_text(&candidate) {
@@ -2356,7 +2384,7 @@ fn read_export_stream<R: Read>(mut reader: R) -> Result<String> {
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
-        .map_err(|err| Error::Unexpected(format!("cannot read stdin: {err}")))?;
+        .map_err(|err| Error::Unexpected(format!("cannot read the export: {err}")))?;
     decode(&bytes)
 }
 
@@ -2499,8 +2527,9 @@ fn push_opt<'a>(props: &mut Vec<(&'a str, relate::Value)>, key: &'a str, value: 
     }
 }
 
-/// Write one new node of `label` with the given properties.
-fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value)]) -> Result<()> {
+/// The `CREATE` clause's property assignment list (`key: $key`, comma-joined)
+/// and the properties bound as query parameters, for one property slice.
+fn props_clause(props: &[(&str, relate::Value)]) -> (String, BTreeMap<String, relate::Value>) {
     let assignments: Vec<String> = props
         .iter()
         .map(|(key, _)| format!("{key}: ${key}"))
@@ -2509,9 +2538,15 @@ fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value
         .iter()
         .map(|(key, value)| ((*key).to_string(), value.clone()))
         .collect();
+    (assignments.join(", "), bound)
+}
+
+/// Write one new node of `label` with the given properties.
+fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value)]) -> Result<()> {
+    let (assignments, bound) = props_clause(props);
     run(
         conn,
-        &format!("CREATE (n:{label} {{{}}})", assignments.join(", ")),
+        &format!("CREATE (n:{label} {{{assignments}}})"),
         bound,
     )?;
     Ok(())
@@ -2558,21 +2593,13 @@ fn write_gate(conn: &mut Connection, gate: &PlannedGate) -> Result<()> {
     ];
     push_opt(&mut props, "checked_at", &gate.checked_at);
     push_opt(&mut props, "created_by", &gate.created_by);
-    let assignments: Vec<String> = props
-        .iter()
-        .map(|(key, _)| format!("{key}: ${key}"))
-        .collect();
-    let mut bound: BTreeMap<String, relate::Value> = props
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), value.clone()))
-        .collect();
+    let (assignments, mut bound) = props_clause(&props);
     bound.insert("issue".to_string(), text(&gate.issue));
     run(
         conn,
         &format!(
             "MATCH (i:Issue {{name: $issue}}) \
-             CREATE (g:Gate {{{}}})-[:GATES]->(i)",
-            assignments.join(", ")
+             CREATE (g:Gate {{{assignments}}})-[:GATES]->(i)"
         ),
         bound,
     )?;
@@ -2581,18 +2608,20 @@ fn write_gate(conn: &mut Connection, gate: &PlannedGate) -> Result<()> {
 
 /// Write one Comment note and its `ON` edge to the converted issue.
 fn write_comment(conn: &mut Connection, comment: &PlannedComment) -> Result<()> {
+    let props: Vec<(&str, relate::Value)> = vec![
+        ("name", text(&comment.id)),
+        ("author", text(&comment.author)),
+        ("created_at", text(&comment.created_at)),
+        ("description", text(&comment.text)),
+    ];
+    let (assignments, mut bound) = props_clause(&props);
+    bound.insert("issue".to_string(), text(&comment.issue));
     run(
         conn,
-        "MATCH (i:Issue {name: $issue}) \
-         CREATE (c:Comment {name: $name, author: $author, created_at: $created_at, \
-         description: $text})-[:ON]->(i)",
-        params(&[
-            ("issue", text(&comment.issue)),
-            ("name", text(&comment.id)),
-            ("author", text(&comment.author)),
-            ("created_at", text(&comment.created_at)),
-            ("text", text(&comment.text)),
-        ]),
+        &format!(
+            "MATCH (i:Issue {{name: $issue}}) CREATE (c:Comment {{{assignments}}})-[:ON]->(i)"
+        ),
+        bound,
     )?;
     Ok(())
 }
@@ -2603,23 +2632,15 @@ fn write_edge(conn: &mut Connection, edge: &PlannedEdge) -> Result<()> {
     let mut props: Vec<(&str, relate::Value)> = vec![("created_at", text(&edge.created_at))];
     push_opt(&mut props, "created_by", &edge.created_by);
     push_opt(&mut props, "metadata", &edge.metadata);
-    let assignments: Vec<String> = props
-        .iter()
-        .map(|(key, _)| format!("{key}: ${key}"))
-        .collect();
-    let mut bound: BTreeMap<String, relate::Value> = props
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), value.clone()))
-        .collect();
+    let (assignments, mut bound) = props_clause(&props);
     bound.insert("from".to_string(), text(&edge.from));
     bound.insert("to".to_string(), text(&edge.to));
     run(
         conn,
         &format!(
             "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
-             CREATE (a)-[:{}{{{}}}]->(b)",
+             CREATE (a)-[:{}{{{assignments}}}]->(b)",
             edge.type_,
-            assignments.join(", ")
         ),
         bound,
     )?;
@@ -2720,12 +2741,7 @@ fn convert_once(
             blocked: true,
         });
     }
-    if plan.notes.is_empty()
-        && plan.gates.is_empty()
-        && plan.comments.is_empty()
-        && plan.edges.is_empty()
-        && plan.memories.is_empty()
-    {
+    if plan.is_empty() {
         // Nothing new to create: a re-run leaves every file byte-identical, so
         // there is no commit and no checkpoint to rewrite the notes.
         let _ = conn.rollback();
@@ -3153,6 +3169,8 @@ mod tests {
         assert_eq!(parse_priority(Some(&json!(-1))), Err(()));
         assert_eq!(parse_priority(Some(&json!(5))), Err(()));
         assert_eq!(parse_priority(Some(&s("1"))), Err(()));
+        assert_eq!(parse_priority(Some(&json!(1.5))), Err(()));
+        assert_eq!(parse_priority(Some(&json!(true))), Err(()));
     }
 
     // --- timestamp table ------------------------------------------------
@@ -4552,8 +4570,8 @@ mod tests {
         )];
         let outcome = plan_of(&records, &StoreState::default(), false);
         assert_eq!(outcome.comments.len(), 2);
-        assert_eq!(outcome.comments[0].id, comment_id("bd-aaa", "#0", 0));
-        assert_eq!(outcome.comments[1].id, comment_id("bd-aaa", "#1", 0));
+        assert_eq!(outcome.comments[0].id, comment_id("bd-aaa", "#idx-0", 0));
+        assert_eq!(outcome.comments[1].id, comment_id("bd-aaa", "#idx-1", 0));
         assert_ne!(outcome.comments[0].id, outcome.comments[1].id);
         assert_eq!(outcome.report.created.comments, 2);
         assert_eq!(outcome.report.existing_skipped.comments, 0);
@@ -4822,6 +4840,27 @@ mod tests {
         );
         assert_eq!(outcome.notes[0].id.len(), base.len() + 1);
         assert_eq!(label_shape_reason("Wisp", &outcome.notes[0].id, "bd"), None);
+    }
+
+    #[test]
+    fn a_wisp_whose_hash_length_is_exhausted_is_a_problem_not_a_hang() {
+        // Every candidate hash length the id shape allows is taken: the search
+        // stops at the limit and the record becomes a `bad_id` problem instead
+        // of looping on the same digest forever.
+        let mut state = StoreState::default();
+        for length in hash_length(0)..=max_wisp_hash_len("bd") {
+            state.wisp_ids.insert(wisp_id("bd", "bd-wisp-ddt", length));
+        }
+        let records = [record(
+            "bd-wisp-ddt",
+            &[("title", s("eph")), ("ephemeral", json!(true))],
+        )];
+        let outcome = plan_of(&records, &state, false);
+        assert!(outcome.notes.is_empty());
+        assert_eq!(outcome.report.created.wisps, 0);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_id");
+        assert_eq!(outcome.report.problems[0].id, "bd-wisp-ddt");
     }
 
     #[test]
@@ -5766,11 +5805,11 @@ mod tests {
         let fixture_text = std::fs::read_to_string(&fixture).expect("read the fixture");
 
         let ok = root.join("bd-ok.sh");
-        std::fs::write(
-            &ok,
-            format!("#!/bin/sh\ncat '{}'\nexit 0\n", fixture.display()),
-        )
-        .expect("write the ok script");
+        // Single-quote the path for `sh`, escaping any `'` the temp path holds
+        // (the shell's `'\''` idiom).
+        let quoted_fixture = fixture.display().to_string().replace('\'', r"'\''");
+        std::fs::write(&ok, format!("#!/bin/sh\ncat '{quoted_fixture}'\nexit 0\n"))
+            .expect("write the ok script");
         std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755))
             .expect("make the ok script executable");
         let text =

@@ -177,7 +177,7 @@ fn remove_stubs(
 ) -> Result<()> {
     for label in NOTE_LABELS {
         for name in node_names(conn, label)? {
-            if created.contains(&(label.to_string(), name.clone())) {
+            if !created.is_empty() && created.contains(&(label.to_string(), name.clone())) {
                 continue;
             }
             if note_path(data, label, &name).is_file() {
