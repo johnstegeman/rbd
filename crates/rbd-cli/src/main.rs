@@ -1030,7 +1030,15 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
 /// `rbd ready`: open digests with no reason, in `list` order.
 fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, limit))?;
+    let digests = with_store_read(&where_out.data, |conn| {
+        ready_issues(
+            conn,
+            &ListFilter {
+                limit,
+                ..ListFilter::default()
+            },
+        )
+    })?;
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {

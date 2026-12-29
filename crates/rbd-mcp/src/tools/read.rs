@@ -60,7 +60,7 @@ pub struct StatsArgs {}
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {
-        rbd_core::ready_issues(conn, None)
+        rbd_core::ready_issues(conn, &ListFilter::default())
     })?;
     paging::page(items, args.limit, args.cursor.as_deref())
 }

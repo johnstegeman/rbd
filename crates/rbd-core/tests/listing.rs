@@ -5,8 +5,8 @@ mod common;
 
 use common::{fresh, NOW};
 use rbd_core::{
-    blocked_issues, close_wisp, create_issue, create_wisp, dep_add, list_issues, ready_issues,
-    with_store_read, with_store_write, Digest, ListFilter, NewIssue,
+    add_gate, blocked_issues, close_wisp, create_issue, create_wisp, dep_add, list_issues,
+    ready_issues, with_store_read, with_store_write, Digest, ListFilter, NewIssue,
 };
 
 #[test]
@@ -62,7 +62,8 @@ fn listing_rows_are_the_digest_plus_labels_and_updated_at() {
     );
     assert_eq!(serde_json::to_string(row).expect("json"), expected);
 
-    let ready = with_store_read(&data, |conn| ready_issues(conn, None)).expect("ready");
+    let ready =
+        with_store_read(&data, |conn| ready_issues(conn, &ListFilter::default())).expect("ready");
     assert_eq!(ready.len(), 1);
     assert!(ready[0].labels == ["alpha", "zeta"] && ready[0].updated_at == NOW);
 
@@ -371,4 +372,123 @@ fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
         })),
         want
     );
+}
+
+/// `ready` takes a `ListFilter`: the default filter is the old `ready` (open
+/// issues with no reason), `include_wisps` adds open wisps only (a closed wisp
+/// stays out, exactly as a closed issue does, and a blocked issue stays out),
+/// label filters apply, and `limit` truncates after the blocked rows are
+/// dropped.
+#[test]
+fn ready_takes_a_list_filter_and_can_include_wisps() {
+    let data = fresh("listing-ready-filter");
+    let (ready_issue, open_wisp, closed_wisp) = with_store_write(&data, |conn| {
+        let ready_issue = create_issue(
+            conn,
+            &NewIssue {
+                title: "Ready work".to_string(),
+                labels: vec!["ship".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        // A pending human gate is a `gate` reason: the issue is blocked and
+        // its absence from `ready` is the blocked-row check.
+        let blocked_issue = create_issue(
+            conn,
+            &NewIssue {
+                title: "Blocked work".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        add_gate(conn, &blocked_issue, Some("waiting"), "human", "ada", NOW)?;
+        let open_wisp = create_wisp(
+            conn,
+            &NewIssue {
+                title: "Scratch".to_string(),
+                labels: vec!["ship".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        let closed_wisp = create_wisp(
+            conn,
+            &NewIssue {
+                title: "Old scratch".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "ada",
+            NOW,
+        )?
+        .id;
+        close_wisp(conn, &closed_wisp, "rbd", Some("done"), NOW)?;
+        Ok((ready_issue, open_wisp, closed_wisp))
+    })
+    .expect("seed");
+
+    let ready = |filter: &ListFilter| -> Vec<String> {
+        with_store_read(&data, |conn| ready_issues(conn, filter))
+            .expect("ready")
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    };
+    let sorted = |mut ids: Vec<String>| -> Vec<String> {
+        ids.sort();
+        ids
+    };
+
+    // The default filter is the old `ready`: the ready issue alone; no wisp,
+    // no blocked issue.
+    assert_eq!(ready(&ListFilter::default()), vec![ready_issue.clone()]);
+
+    // With include_wisps: the ready issue and the open wisp are in, the
+    // blocked issue and the closed wisp are out.
+    let with_wisps = sorted(ready(&ListFilter {
+        include_wisps: true,
+        ..ListFilter::default()
+    }));
+    assert_eq!(
+        with_wisps,
+        sorted(vec![ready_issue.clone(), open_wisp.clone()])
+    );
+    assert!(!with_wisps.contains(&closed_wisp));
+
+    // Label filters apply to the ready listing, wisp rows included.
+    assert_eq!(
+        sorted(ready(&ListFilter {
+            labels: vec!["ship".to_string()],
+            include_wisps: true,
+            ..ListFilter::default()
+        })),
+        sorted(vec![ready_issue.clone(), open_wisp.clone()])
+    );
+
+    // limit truncates after the blocked rows are dropped.
+    assert_eq!(
+        ready(&ListFilter {
+            limit: Some(1),
+            ..ListFilter::default()
+        })
+        .len(),
+        1
+    );
+    let limited = ready(&ListFilter {
+        limit: Some(1),
+        include_wisps: true,
+        ..ListFilter::default()
+    });
+    assert_eq!(limited.len(), 1);
+    assert!(limited[0] == ready_issue || limited[0] == open_wisp);
 }

@@ -2,8 +2,9 @@
 //! issues stored as `Wisp/<id>.md` notes in the vault's gitignored `Wisp/`
 //! folder. A wisp carries the Issue properties with the Wisp id shape
 //! `<prefix>-w-<hash>` and is standalone: no dependency edges, comments or
-//! gates. Wisps are never in `ready`, `blocked` or issue counts, and `list`
-//! shows them only when asked for (`ListFilter::include_wisps`).
+//! gates. Wisps are never in `blocked` or issue counts, `list` and `ready`
+//! show them only when asked for (`ListFilter::include_wisps`), and `ready`
+//! keeps a closed wisp out.
 //!
 //! Every function here runs inside a connection handed over by
 //! [`crate::store::with_store_write`] or [`crate::store::with_store_read`];

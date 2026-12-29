@@ -3,7 +3,7 @@
 
 mod common;
 use common::{build_graph, temp_data, Graph, NOW};
-use rbd_core::{blocked_issues, ready_issues, with_store_read, with_store_write};
+use rbd_core::{blocked_issues, ready_issues, with_store_read, with_store_write, ListFilter};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -102,7 +102,10 @@ fn check_case(case: &Case) {
 
 fn assert_case(data: &Path, case: &Case) {
     let (ready, blocked) = with_store_read(data, |conn| {
-        Ok((ready_issues(conn, None)?, blocked_issues(conn)?))
+        Ok((
+            ready_issues(conn, &ListFilter::default())?,
+            blocked_issues(conn)?,
+        ))
     })
     .expect("read ready and blocked");
     let mut ready_ids: Vec<String> = ready.iter().map(|d| d.id.clone()).collect();
@@ -226,7 +229,10 @@ fn a_merged_cycle_still_answers() {
     };
     build_graph(&data, &graph).expect("build");
     let (ready, blocked) = with_store_read(&data, |conn| {
-        Ok((ready_issues(conn, None)?, blocked_issues(conn)?))
+        Ok((
+            ready_issues(conn, &ListFilter::default())?,
+            blocked_issues(conn)?,
+        ))
     })
     .expect("read");
     assert!(ready.is_empty());
@@ -303,8 +309,14 @@ fn ready_and_blocked_keep_list_order_and_the_ready_limit_applies_after_ordering(
             digests.into_iter().map(|digest| digest.id).collect()
         };
         Ok((
-            ids(ready_issues(conn, None)?),
-            ids(ready_issues(conn, Some(1))?),
+            ids(ready_issues(conn, &ListFilter::default())?),
+            ids(ready_issues(
+                conn,
+                &ListFilter {
+                    limit: Some(1),
+                    ..ListFilter::default()
+                },
+            )?),
             blocked_issues(conn)?
                 .into_iter()
                 .map(|issue| issue.digest.id)

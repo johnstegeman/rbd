@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::ids::{mint_short_id, random_nonce};
 use crate::issues::{
-    opt_str, params, resolve_issue_id_refusing_wisp, run, text as str_value, IdMode,
+    opt_str, params, resolve_issue_id_refusing_wisp, run, text as str_value, IdMode, ListFilter,
 };
 
 /// The gate types v0.1 offers: only a person (`human`).
@@ -257,9 +257,11 @@ fn read_gate(conn: &mut Connection, gate_id: &str) -> Result<Option<Gate>> {
 /// True when the resolved issue `issue_id` is in the ready frontier: open and
 /// with no remaining readiness reason ([`crate::readiness::ready_issues`]).
 fn issue_ready(conn: &mut Connection, issue_id: &str) -> Result<bool> {
-    Ok(crate::readiness::ready_issues(conn, None)?
-        .iter()
-        .any(|digest| digest.id == issue_id))
+    Ok(
+        crate::readiness::ready_issues(conn, &ListFilter::default())?
+            .iter()
+            .any(|digest| digest.id == issue_id),
+    )
 }
 
 fn gate_from_row(row: &[Value]) -> Option<Gate> {

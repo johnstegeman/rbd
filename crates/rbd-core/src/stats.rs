@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::gates::list_gates;
-use crate::issues::{opt_str, run};
+use crate::issues::{opt_str, run, ListFilter};
 use crate::readiness::{blocked_issues, ready_issues};
 
 /// `Issue` counts by stored status, and the total number of `Issue` nodes.
@@ -73,7 +73,7 @@ pub fn stats(conn: &mut Connection) -> Result<Stats> {
             closed: statuses.get("closed").copied().unwrap_or(0),
             total,
         },
-        ready: ready_issues(conn, None)?.len() as i64,
+        ready: ready_issues(conn, &ListFilter::default())?.len() as i64,
         blocked_by_reasons: blocked_issues(conn)?.len() as i64,
         by_type,
         gates_pending: list_gates(conn, None, false)?.len() as i64,
