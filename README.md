@@ -248,14 +248,36 @@ rbd convert-from-bd --from - --skip-invalid --report report.json
 ```
 
 `convert-from-bd` reads `bd export --all --include-memories` from `--bd-dir` (default: the current
-directory) or a saved export from `--from <file|->`, and creates the converted issues, gates,
-edges, comments, wisps and memories in the existing store in one transaction; ids already in the
-store are skipped, never modified. `--dry-run` prints the report and writes nothing,
-`--skip-invalid` drops records that fail preflight instead of refusing the whole conversion, and
-`--report <path>` also writes the JSON report to a new path. Exit codes are 0 converted (or dry
-run), 2 usage (bd missing, bad flags, empty input, an existing `--report` path), 3 missing store or
-export file, 5 busy, 6 preflight problems (nothing written) and 1 unexpected. The command is not an
-MCP tool; see `docs/design/convert-from-bd.md` for the mapping and the report.
+directory) or a saved export from `--from <file|->`. Before you start, the rbd store's prefix must
+equal the bd prefix (`rbd init --prefix <bd prefix>`): bd ids are kept as they are, and an id that
+does not fit is a preflight problem that names both prefixes. bd is only read: the one bd command
+rbd runs is `bd export --all --include-memories`.
+
+Suggested order: `--dry-run` first and read the report, then the real run, then `rbd sync`.
+
+What each bd record becomes:
+
+- Issues become rbd issues, with ids, labels and timestamps kept.
+- Dependencies become rbd edges with the bd directions inverted; bd-only types become `RELATED` with the bd type kept.
+- Gates: every gate becomes a human gate per gated issue, resolved with `rbd gate resolve`; the bd condition is kept in the gate's reason.
+- Ephemeral issues become wisps with new ids, local only.
+- Templates become `deferred` issues labelled `template` (closed templates stay closed).
+- Pinned issues get the label `pinned`.
+- Comments become rbd comments on their issue.
+- Memories become rbd memories.
+- Molecules and infra beads are skipped and counted.
+
+Re-runs skip every id already in the store and never modify it, so a re-run adds only new records;
+edits made in bd after a conversion are not picked up. Convert into a fresh store to refresh.
+
+`convert-from-bd` creates the converted issues, gates, edges, comments, wisps and memories in the
+existing store in one transaction. `--dry-run` prints the report and writes nothing,
+`--skip-invalid` drops the records that fail preflight and the edges to them, exits 0, and lists
+them in the report's `problems`, and `--report <path>` also writes the JSON report to a new path.
+Exit codes are 0 converted (or dry run), 2 usage (bd missing, bad flags, empty input, an existing
+`--report` path), 3 missing store or export file, 5 busy, 6 preflight problems (nothing written)
+and 1 unexpected. The command is not an MCP tool; see `docs/design/convert-from-bd.md` for the
+mapping and the report.
 
 ### JSON output, global flags and exit codes
 
