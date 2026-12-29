@@ -9,12 +9,16 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::args::OneOrMany;
 use crate::tools::serialize;
 use crate::{args, paging, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyArgs {
+    pub label: Option<OneOrMany>,
+    pub label_any: Option<OneOrMany>,
+    pub include_wisps: Option<bool>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
@@ -33,7 +37,9 @@ pub struct ListArgs {
     #[serde(rename = "type")]
     pub r#type: Option<String>,
     pub assignee: Option<String>,
-    pub label: Option<String>,
+    pub label: Option<OneOrMany>,
+    pub label_any: Option<OneOrMany>,
+    pub include_wisps: Option<bool>,
     pub priority: Option<i64>,
     pub all: Option<bool>,
     pub limit: Option<i64>,
@@ -59,8 +65,14 @@ pub struct StatsArgs {}
 
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;
+    let filter = ListFilter {
+        labels: args.label.map(OneOrMany::values).unwrap_or_default(),
+        label_any: args.label_any.map(OneOrMany::values).unwrap_or_default(),
+        include_wisps: args.include_wisps.unwrap_or(false),
+        ..ListFilter::default()
+    };
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {
-        rbd_core::ready_issues(conn, &ListFilter::default())
+        rbd_core::ready_issues(conn, &filter)
     })?;
     paging::page(items, args.limit, args.cursor.as_deref())
 }
@@ -77,11 +89,11 @@ pub fn list(state: &ServerState, value: serde_json::Value) -> Result<serde_json:
         status: args.status,
         type_: args.r#type,
         assignee: args.assignee,
-        labels: args.label.into_iter().collect(),
-        label_any: Vec::new(),
+        labels: args.label.map(OneOrMany::values).unwrap_or_default(),
+        label_any: args.label_any.map(OneOrMany::values).unwrap_or_default(),
         priority: args.priority,
         all: args.all.unwrap_or(false),
-        include_wisps: false,
+        include_wisps: args.include_wisps.unwrap_or(false),
         limit: None,
     };
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {

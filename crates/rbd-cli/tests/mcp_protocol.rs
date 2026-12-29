@@ -163,6 +163,11 @@ fn data(result: &CallToolResult) -> Value {
         .expect("structuredContent")
 }
 
+/// The `items` array of a paged read tool result.
+fn items(result: &CallToolResult) -> Vec<Value> {
+    data(result)["items"].as_array().expect("items").clone()
+}
+
 fn seed_issues(cwd: &Path, count: usize) {
     let data_dir = cwd.join(".rbd").join("data");
     rbd_core::with_store_write(&data_dir, |conn| {
@@ -251,6 +256,69 @@ async fn read_tools_return_cli_shapes() {
     let stats = data(&call(&client, "stats", json!({})).await);
     assert_eq!(stats["issues"]["total"], json!(2));
 
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn list_and_ready_take_label_filters_and_include_wisps() {
+    let f = Fixture::new("mcp-label-filters").expect("fixture");
+    let cwd = store(&f);
+    let x = common::run_as(
+        &f,
+        &cwd,
+        &["--json", "create", "Labelled x", "--label", "x"],
+        ACTOR_A,
+    );
+    x.ok();
+    let y = common::run_as(
+        &f,
+        &cwd,
+        &["--json", "create", "Labelled y", "--label", "y"],
+        ACTOR_A,
+    );
+    y.ok();
+    let wisp = common::run_as(&f, &cwd, &["--json", "wisp", "create", "Scratch"], ACTOR_A);
+    wisp.ok();
+    let client = connect(&f, &cwd, &[]).await;
+
+    // A string value splits on commas, so both `x` and `y` are required (AND).
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": "x,y"})).await).len(),
+        0
+    );
+    // An array element splits the same way: ["x,y"] also requires both.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": ["x,y"]})).await).len(),
+        0
+    );
+    // `label_any` is OR over a comma value.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label_any": "x,y"})).await).len(),
+        2
+    );
+    // An empty array is no filter at all.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": []})).await).len(),
+        2
+    );
+    // `ready` takes the same label filters.
+    let labelled = items(&call(&client, "ready", json!({"label": "x"})).await);
+    assert_eq!(labelled.len(), 1);
+    assert_eq!(labelled[0]["labels"], json!(["x"]));
+    // Wisps appear only when asked for, marked, and with no parent.
+    let ready = items(&call(&client, "ready", json!({"include_wisps": true})).await);
+    assert!(
+        ready
+            .iter()
+            .any(|row| row["wisp"] == json!(true) && row["parent"].is_null()),
+        "{ready:?}"
+    );
+    assert!(
+        items(&call(&client, "ready", json!({})).await)
+            .iter()
+            .all(|row| row.get("wisp").is_none()),
+        "an issue row omits the wisp marker"
+    );
     client.cancel().await.expect("cancel");
 }
 

@@ -31,7 +31,7 @@ pub struct ToolSpec {
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ready",
-        summary: "Return ready open issues (unblocked digests) paged as {items, next_cursor}; limit default 50, max 200.",
+        summary: "Return ready open issues (unblocked digests), optionally with wisps (include_wisps) and label filters (label, label_any), paged as {items, next_cursor}; limit default 50, max 200.",
         hidden: false,
         read_only: true,
         destructive: false,
@@ -51,7 +51,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "list",
-        summary: "Return issue digests filtered by status, type, assignee, label, priority or all, paged as {items, next_cursor}.",
+        summary: "Return issue digests filtered by status, type, assignee, label, label_any, priority, all or include_wisps, paged as {items, next_cursor}.",
         hidden: false,
         read_only: true,
         destructive: false,
