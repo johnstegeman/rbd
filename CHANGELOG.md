@@ -6,6 +6,8 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Added
 
 - `rbd convert-from-bd [--from <file|->] [--bd-dir <path>] [--dry-run] [--skip-invalid] [--report <path>]`:
