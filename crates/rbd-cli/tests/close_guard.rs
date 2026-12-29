@@ -78,7 +78,8 @@ fn close_force_succeeds_on_a_blocked_issue() {
     let run = run_as(&f, &cwd, &["--json", "close", &blocked, "--force"], "ada");
     run.ok();
     let value = run.json();
-    assert_eq!(value["data"]["status"], "closed", "{value}");
+    assert_eq!(value["data"]["closed"][0]["status"], "closed", "{value}");
+    assert_eq!(value["data"]["refused"], json!([]), "{value}");
 
     // The blocker is untouched and the forced close records nothing.
     let shown = common::show(&f, &cwd, &blocker);
@@ -91,4 +92,134 @@ fn close_force_succeeds_on_a_blocked_issue() {
         conflicts.is_empty(),
         "a forced close records nothing: {conflicts}"
     );
+}
+
+#[test]
+fn close_closes_several_ids_in_either_order() {
+    for (tag, reverse) in [
+        ("close-guard-several-ab", false),
+        ("close-guard-several-ba", true),
+    ] {
+        let (f, cwd) = store(tag);
+        let a = create_issue(&f, &cwd, "A", "ada");
+        let b = create_issue(&f, &cwd, "B", "ada");
+        run_as(&f, &cwd, &["dep", "add", &a, "blocks", &b], "ada").ok();
+        let args: Vec<&str> = if reverse {
+            vec!["--json", "close", &b, &a]
+        } else {
+            vec!["--json", "close", &a, &b]
+        };
+        let run = run_as(&f, &cwd, &args, "ada");
+        run.ok();
+        let value = run.json();
+        assert_eq!(value["ok"], true, "{tag}: {value}");
+        let closed = value["data"]["closed"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{tag}: closed is not an array: {value}"));
+        assert_eq!(closed.len(), 2, "{tag}: {value}");
+        let mut ids: Vec<&str> = closed
+            .iter()
+            .map(|digest| digest["id"].as_str().expect("a closed digest id"))
+            .collect();
+        ids.sort();
+        let mut expected = vec![a.as_str(), b.as_str()];
+        expected.sort();
+        assert_eq!(ids, expected, "{tag}: {value}");
+        assert!(
+            closed.iter().all(|digest| digest["status"] == "closed"),
+            "{tag}: {value}"
+        );
+        assert_eq!(value["data"]["refused"], json!([]), "{tag}: {value}");
+        assert_eq!(value["data"]["warnings"], json!([]), "{tag}: {value}");
+    }
+}
+
+#[test]
+fn close_reports_partial_failure_with_exit_4() {
+    let (f, cwd) = store("close-guard-partial");
+    let blocker = create_issue(&f, &cwd, "Blocker", "ada");
+    let held = create_issue(&f, &cwd, "Held", "ada");
+    let free = create_issue(&f, &cwd, "Free", "ada");
+    run_as(&f, &cwd, &["dep", "add", &blocker, "blocks", &held], "ada").ok();
+
+    let run = run_as(&f, &cwd, &["--json", "close", &free, &held], "ada");
+    run.failed(4);
+    let value = run.json();
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "blocked", "{value}");
+    assert_eq!(
+        value["error"]["details"]["closed"],
+        json!([free]),
+        "{value}"
+    );
+    assert_eq!(
+        value["error"]["details"]["refused"],
+        json!([{"id": held, "blockers": [blocker], "gates": []}]),
+        "{value}"
+    );
+    assert_eq!(common::show(&f, &cwd, &free)["status"], "closed");
+    assert_eq!(common::show(&f, &cwd, &held)["status"], "open");
+
+    // Text mode prints the closed line, then the refusal on stderr, and exits 4.
+    let text = run_as(&f, &cwd, &["close", &free, &held], "ada");
+    text.failed(4);
+    assert_eq!(text.stdout.trim(), format!("closed {free}"));
+    assert!(
+        text.error_message()
+            .starts_with(&format!("cannot close blocked issue {held}")),
+        "{:?}",
+        text.stderr
+    );
+}
+
+#[test]
+fn reopen_takes_several_ids() {
+    let (f, cwd) = store("close-guard-reopen");
+    let a = create_issue(&f, &cwd, "A", "ada");
+    let b = create_issue(&f, &cwd, "B", "ada");
+    run_as(&f, &cwd, &["close", &a, &b], "ada").ok();
+
+    let run = run_as(&f, &cwd, &["--json", "reopen", &a, &b], "ada");
+    run.ok();
+    let value = run.json();
+    assert_eq!(value["ok"], true, "{value}");
+    let reopened = value["data"]["reopened"]
+        .as_array()
+        .unwrap_or_else(|| panic!("reopened is not an array: {value}"));
+    assert_eq!(reopened.len(), 2, "{value}");
+    let mut ids: Vec<&str> = reopened
+        .iter()
+        .map(|digest| digest["id"].as_str().expect("a reopened digest id"))
+        .collect();
+    ids.sort();
+    let mut expected = vec![a.as_str(), b.as_str()];
+    expected.sort();
+    assert_eq!(ids, expected, "{value}");
+    assert!(
+        reopened.iter().all(|digest| digest["status"] == "open"),
+        "{value}"
+    );
+    assert_eq!(value["data"]["refused"], json!([]), "{value}");
+
+    // A non-closed id in the batch is refused with `conflict` and exit 4.
+    let open = create_issue(&f, &cwd, "Open", "ada");
+    run_as(&f, &cwd, &["close", &a], "ada").ok();
+    let run = run_as(&f, &cwd, &["--json", "reopen", &a, &open], "ada");
+    run.failed(4);
+    let value = run.json();
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "conflict", "{value}");
+    assert_eq!(value["error"]["details"]["reopened"], json!([a]), "{value}");
+    assert_eq!(
+        value["error"]["details"]["refused"],
+        json!([{
+            "id": open,
+            "blockers": [],
+            "gates": [],
+            "error": {"code": "conflict", "message": format!("issue {open} is not closed")}
+        }]),
+        "{value}"
+    );
+    assert_eq!(common::show(&f, &cwd, &a)["status"], "open");
+    assert_eq!(common::show(&f, &cwd, &open)["status"], "open");
 }

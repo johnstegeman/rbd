@@ -7,9 +7,9 @@ use std::path::Path;
 
 use common::{temp_data, NOW};
 use rbd_core::{
-    add_gate, close_issue, close_issue_unchecked, conflicts_path, create_issue, dep_add,
-    list_gates, show_issue, update_issue, with_store_read, with_store_write, Error, IssueUpdate,
-    NewIssue,
+    add_gate, close_issue, close_issue_unchecked, close_issues, conflicts_path, create_issue,
+    dep_add, list_gates, reopen_issues, show_issue, update_issue, with_store_read,
+    with_store_write, Error, IssueUpdate, NewIssue,
 };
 use serde_json::json;
 
@@ -275,5 +275,220 @@ fn a_blocker_closed_before_the_call_does_not_refuse() {
     let closed = with_store_write(&data, |conn| close_issue(conn, &a, None, false, NOW3))
         .expect("a closed blocker no longer refuses");
     assert_eq!(closed.status, "closed");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn close_order_is_independent() {
+    let mut results = Vec::new();
+    for order in ["a-then-b", "b-then-a"] {
+        let data = temp_data(&format!("close-guard-order-{order}"));
+        let a = seed(&data, "A", None);
+        let b = seed(&data, "B", None);
+        with_store_write(&data, |conn| dep_add(conn, &a, "blocks", &b, "tester", NOW))
+            .expect("add the blocking edge");
+        let ids = if order == "a-then-b" {
+            vec![a.clone(), b.clone()]
+        } else {
+            vec![b.clone(), a.clone()]
+        };
+        let batch = with_store_write(&data, |conn| close_issues(conn, &ids, None, false, NOW2))
+            .expect("a closed blocker and its dependent both close");
+        assert!(batch.refused.is_empty(), "{order}: {:?}", batch.refused);
+        assert!(batch.warnings.is_empty(), "{order}: {:?}", batch.warnings);
+        assert!(
+            batch.closed.iter().all(|d| d.status == "closed"),
+            "{order}: {:?}",
+            batch.closed
+        );
+        let order_closed: Vec<&str> = batch
+            .closed
+            .iter()
+            .map(|digest| {
+                if digest.id == a {
+                    "a"
+                } else if digest.id == b {
+                    "b"
+                } else {
+                    "?"
+                }
+            })
+            .collect();
+        assert_eq!(
+            order_closed,
+            vec!["a", "b"],
+            "{order}: the blocker closes before its dependent"
+        );
+        results.push(order_closed);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+    assert_eq!(
+        results[0], results[1],
+        "the argument order does not change what closes"
+    );
+}
+
+#[test]
+fn a_refused_blocker_keeps_its_dependent_refused() {
+    let data = temp_data("close-guard-refused-blocker");
+    let z = seed(&data, "External Z", None);
+    let a = seed(&data, "A", None);
+    let b = seed(&data, "B", None);
+    with_store_write(&data, |conn| {
+        dep_add(conn, &z, "blocks", &a, "tester", NOW)?;
+        dep_add(conn, &a, "blocks", &b, "tester", NOW)
+    })
+    .expect("Z blocks A and A blocks B");
+
+    let batch = with_store_write(&data, |conn| {
+        close_issues(conn, &[a.clone(), b.clone()], None, false, NOW2)
+    })
+    .expect("the batch reports its refusals");
+    assert!(batch.closed.is_empty(), "{:?}", batch.closed);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+    let refused: Vec<&str> = batch.refused.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(refused, vec![a.as_str(), b.as_str()]);
+    assert_eq!(batch.refused[0].blockers, vec![z.clone()]);
+    assert_eq!(batch.refused[1].blockers, vec![a.clone()]);
+    assert!(batch
+        .refused
+        .iter()
+        .all(|r| r.gates.is_empty() && r.error.is_none()));
+
+    // The dependent is still open and the single close refuses with exit 4.
+    let err = with_store_write(&data, |conn| close_issue(conn, &b, None, false, NOW2))
+        .expect_err("b is still blocked by the refused a");
+    assert_eq!(err.exit_code(), 4, "{err:?}");
+    assert_eq!(err.code(), "blocked");
+    assert_eq!(
+        err.details(),
+        Some(&json!({
+            "closed": [],
+            "refused": [{"id": b, "blockers": [a], "gates": []}]
+        }))
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn already_closed_id_in_the_batch_counts_as_closed() {
+    let data = temp_data("close-guard-batch-closed");
+    let a = seed(&data, "A", None);
+    let b = seed(&data, "B", None);
+    with_store_write(&data, |conn| dep_add(conn, &a, "blocks", &b, "tester", NOW))
+        .expect("add the blocking edge");
+    let first = with_store_write(&data, |conn| close_issue(conn, &a, None, false, NOW2))
+        .expect("close a before the batch");
+    assert_eq!(first.updated_at, NOW2);
+
+    let batch = with_store_write(&data, |conn| {
+        close_issues(conn, &[a.clone(), b.clone()], None, false, NOW3)
+    })
+    .expect("a already closed counts as closed for b");
+    assert!(batch.refused.is_empty(), "{:?}", batch.refused);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+    let closed: Vec<String> = batch.closed.iter().map(|d| d.id.clone()).collect();
+    assert_eq!(closed, vec![a.clone(), b.clone()]);
+    let a_digest = batch
+        .closed
+        .iter()
+        .find(|d| d.id == a)
+        .expect("a appears in closed");
+    assert_eq!(a_digest.updated_at, NOW2, "a was not rewritten");
+    assert_eq!(a_digest.status, "closed");
+    let shown_a = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
+    assert_eq!(shown_a.updated_at, NOW2, "a's updated_at is untouched");
+    let shown_b = with_store_read(&data, |conn| show_issue(conn, &b, false)).expect("show b");
+    assert_eq!(shown_b.status, "closed");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn missing_id_fails_the_whole_batch() {
+    let data = temp_data("close-guard-missing-id");
+    let a = seed(&data, "A", None);
+    let err = with_store_write(&data, |conn| {
+        close_issues(
+            conn,
+            &[a.clone(), "rbd-ffff".to_string()],
+            None,
+            false,
+            NOW2,
+        )
+    })
+    .expect_err("a missing id fails the whole batch");
+    assert_eq!(err.exit_code(), 3, "{err:?}");
+    assert_eq!(err.code(), "not_found");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
+    assert_eq!(shown.status, "open", "nothing was written");
+
+    let err = with_store_write(&data, |conn| {
+        close_issues(
+            conn,
+            &[a.clone(), "not a valid id".to_string()],
+            None,
+            false,
+            NOW2,
+        )
+    })
+    .expect_err("a malformed id fails the whole batch");
+    assert_eq!(err.exit_code(), 6, "{err:?}");
+    assert_eq!(err.code(), "validation");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
+    assert_eq!(shown.status, "open", "nothing was written");
+
+    let err = with_store_write(&data, |conn| {
+        reopen_issues(conn, &[a.clone(), "rbd-ffff".to_string()], NOW2)
+    })
+    .expect_err("a missing id fails the whole reopen batch");
+    assert_eq!(err.exit_code(), 3, "{err:?}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn reopen_issues_reopens_several_and_refuses_an_open_one() {
+    let data = temp_data("close-guard-reopen-batch");
+    let a = seed(&data, "A", None);
+    let b = seed(&data, "B", None);
+    with_store_write(&data, |conn| {
+        close_issues(conn, &[a.clone(), b.clone()], None, false, NOW2)
+    })
+    .expect("close a and b");
+
+    let batch = with_store_write(&data, |conn| {
+        reopen_issues(conn, &[a.clone(), b.clone()], NOW3)
+    })
+    .expect("reopen a and b");
+    assert!(batch.refused.is_empty(), "{:?}", batch.refused);
+    let reopened: Vec<String> = batch.reopened.iter().map(|d| d.id.clone()).collect();
+    assert_eq!(reopened, vec![a.clone(), b.clone()]);
+    assert!(batch.reopened.iter().all(|d| d.status == "open"));
+    let shown = with_store_read(&data, |conn| show_issue(conn, &a, false)).expect("show a");
+    assert_eq!(shown.status, "open");
+
+    // A batch with one closed and one open id reopens the closed one and
+    // refuses the open one with `conflict`.
+    let closed = seed(&data, "Closed", None);
+    let open = seed(&data, "Open", None);
+    with_store_write(&data, |conn| close_issue(conn, &closed, None, false, NOW2))
+        .expect("close the closed id");
+    let partial = with_store_write(&data, |conn| {
+        reopen_issues(conn, &[closed.clone(), open.clone()], NOW3)
+    })
+    .expect("the batch reports its refusals");
+    let reopened: Vec<String> = partial.reopened.iter().map(|d| d.id.clone()).collect();
+    assert_eq!(reopened, vec![closed.clone()]);
+    assert_eq!(partial.reopened[0].status, "open");
+    assert_eq!(partial.refused.len(), 1);
+    let refusal = &partial.refused[0];
+    assert_eq!(refusal.id, open);
+    assert!(refusal.blockers.is_empty());
+    assert!(refusal.gates.is_empty());
+    let error = refusal
+        .error
+        .as_ref()
+        .expect("an error on a refused reopen");
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.message, format!("issue {open} is not closed"));
     let _ = std::fs::remove_dir_all(&data);
 }

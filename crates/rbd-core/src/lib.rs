@@ -74,10 +74,11 @@ pub use init::{
     DATA_ONTOLOGY, ONTOLOGY_FILE, ONTOLOGY_VERSION, STORE_GITIGNORE,
 };
 pub use issues::{
-    close_issue, close_issue_unchecked, create_issue, list_issues, reopen_issue, resolve_actor,
-    resolve_issue_id, show_issue, update_issue, CloseBatch, CloseWarning, Digest, EdgeRef,
-    EdgeSides, Edges, FullIssue, GateRefusal, IdMode, IssueUpdate, ListFilter, NewIssue, Refusal,
-    DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
+    close_issue, close_issue_unchecked, close_issues, create_issue, list_issues, reopen_issue,
+    reopen_issues, resolve_actor, resolve_issue_id, show_issue, update_issue, CloseBatch,
+    CloseWarning, Digest, EdgeRef, EdgeSides, Edges, FullIssue, GateRefusal, IdMode, IssueUpdate,
+    ListFilter, NewIssue, Refusal, RefusalError, ReopenBatch, DEFAULT_PRIORITY, DEFAULT_TYPE,
+    EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
 };
 pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,

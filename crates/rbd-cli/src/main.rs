@@ -9,11 +9,11 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
+    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
+    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
     sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
     ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
@@ -167,22 +167,24 @@ enum Command {
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
     },
-    /// Close an issue (a closed issue is a no-op success); blocked or
+    /// Close one or more issues (a closed issue is a no-op success); blocked or
     /// gate-held issues are refused unless --force is given.
     Close {
-        /// The issue id.
-        id: String,
-        /// Why the issue is closed.
+        /// The issue ids.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
+        /// Why the issues are closed.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
-        /// Close even when the issue is blocked or held by a pending gate.
+        /// Close even when an issue is blocked or held by a pending gate.
         #[arg(long)]
         force: bool,
     },
-    /// Reopen a closed issue.
+    /// Reopen one or more closed issues.
     Reopen {
-        /// The issue id.
-        id: String,
+        /// The issue ids.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
     },
     /// Claim an open, ready issue for this actor.
     Claim {
@@ -590,8 +592,8 @@ fn run() -> Result<u8, Error> {
                 external_ref: external_ref.clone(),
             },
         ),
-        Some(Command::Close { id, reason, force }) => cmd_close(&cli, id, reason.clone(), *force),
-        Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
+        Some(Command::Close { ids, reason, force }) => cmd_close(&cli, ids, reason.clone(), *force),
+        Some(Command::Reopen { ids }) => cmd_reopen(&cli, ids),
         Some(Command::Claim { id }) => cmd_claim(&cli, id),
         Some(Command::Release { id, force }) => cmd_release(&cli, id, *force),
         Some(Command::Dep { command }) => match command {
@@ -954,32 +956,100 @@ fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
     Ok(0)
 }
 
-/// `rbd close`: one transaction; closing a closed issue writes nothing.
-fn cmd_close(cli: &Cli, id: &str, reason: Option<String>, force: bool) -> Result<u8, Error> {
+/// `rbd close`: one transaction, best effort. With no refusal the `--json`
+/// data is the batch (`closed` digests, `refused`, `warnings`); with a refusal
+/// it prints the exit-4 `blocked` envelope carrying the details (the closed
+/// ids sorted, the refusals in argument order).
+fn cmd_close(cli: &Cli, ids: &[String], reason: Option<String>, force: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| {
-        close_issue(conn, id, reason.as_deref(), force, &now)
+    let batch = with_store_write(&where_out.data, |conn| {
+        close_issues(conn, ids, reason.as_deref(), force, &now)
     })?;
-    if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
-        println!("closed {}", digest.id);
+    if batch.refused.is_empty() {
+        if cli.json {
+            println!("{}", Envelope::success(&batch).to_json());
+        } else {
+            for digest in &batch.closed {
+                println!("closed {}", digest.id);
+            }
+        }
+        return Ok(0);
     }
-    Ok(0)
+    let message = batch
+        .refused
+        .iter()
+        .map(|refusal| refusal.message())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut closed_ids: Vec<String> = batch
+        .closed
+        .iter()
+        .map(|digest| digest.id.clone())
+        .collect();
+    closed_ids.sort();
+    let details = serde_json::json!({"closed": closed_ids, "refused": batch.refused});
+    if cli.json {
+        println!(
+            "{}",
+            Envelope::failure(&Error::Blocked(message).with_details(details)).to_json()
+        );
+    } else {
+        for digest in &batch.closed {
+            println!("closed {}", digest.id);
+        }
+        for refusal in &batch.refused {
+            eprintln!("error: {}", refusal.message());
+        }
+    }
+    Ok(4)
 }
 
-/// `rbd reopen`: one transaction.
-fn cmd_reopen(cli: &Cli, id: &str) -> Result<u8, Error> {
+/// `rbd reopen`: one transaction, best effort. With no refusal the `--json`
+/// data is the batch (`reopened` digests, `refused`); with a refusal it prints
+/// the exit-4 `conflict` envelope carrying the details (the reopened ids
+/// sorted, the refusals in argument order).
+fn cmd_reopen(cli: &Cli, ids: &[String]) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| reopen_issue(conn, id, &now))?;
-    if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
-        println!("reopened {}", digest.id);
+    let batch = with_store_write(&where_out.data, |conn| reopen_issues(conn, ids, &now))?;
+    if batch.refused.is_empty() {
+        if cli.json {
+            println!("{}", Envelope::success(&batch).to_json());
+        } else {
+            for digest in &batch.reopened {
+                println!("reopened {}", digest.id);
+            }
+        }
+        return Ok(0);
     }
-    Ok(0)
+    let message = batch
+        .refused
+        .iter()
+        .map(|refusal| refusal.message())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut reopened_ids: Vec<String> = batch
+        .reopened
+        .iter()
+        .map(|digest| digest.id.clone())
+        .collect();
+    reopened_ids.sort();
+    let details = serde_json::json!({"reopened": reopened_ids, "refused": batch.refused});
+    if cli.json {
+        println!(
+            "{}",
+            Envelope::failure(&Error::Conflict(message).with_details(details)).to_json()
+        );
+    } else {
+        for digest in &batch.reopened {
+            println!("reopened {}", digest.id);
+        }
+        for refusal in &batch.refused {
+            eprintln!("error: {}", refusal.message());
+        }
+    }
+    Ok(4)
 }
 
 /// `rbd claim`: one transaction under the exclusive lock. `--json` data is the

@@ -405,7 +405,7 @@ fn id_resolution_follows_the_read_and_write_rules() {
         .unwrap()
         .contains("full id"));
     let value = project.ok_json(&["close", "aa11"]);
-    assert_eq!(value["data"]["status"], "closed");
+    assert_eq!(value["data"]["closed"][0]["status"], "closed");
     let (code, value) = project.fail_json(&["reopen", "a"]);
     assert_eq!(code, 3, "{value}");
     assert!(value["error"]["message"]
@@ -413,7 +413,7 @@ fn id_resolution_follows_the_read_and_write_rules() {
         .unwrap()
         .contains("full id"));
     let value = project.ok_json(&["reopen", "rbd-aa11"]);
-    assert_eq!(value["data"]["status"], "open");
+    assert_eq!(value["data"]["reopened"][0]["status"], "open");
 
     // create --parent follows the write rule too.
     let value = project.ok_json(&[
@@ -592,7 +592,7 @@ fn status_transitions_follow_the_rules() {
 
     // Closing sets status, closed_at, close_reason and updated_at.
     let closed = project.ok_json(&["close", &id, "--reason", "finished"]);
-    assert_eq!(closed["data"]["status"], "closed");
+    assert_eq!(closed["data"]["closed"][0]["status"], "closed");
     let after_close = project.ok_json(&["show", &id]);
     assert_eq!(after_close["data"]["status"], "closed");
     assert!(after_close["data"]["closed_at"].is_string());
@@ -609,7 +609,7 @@ fn status_transitions_follow_the_rules() {
 
     // Closing a closed issue is an idempotent no-op: updated_at untouched.
     let again = project.ok_json(&["close", &id, "--reason", "again"]);
-    assert_eq!(again["data"]["status"], "closed");
+    assert_eq!(again["data"]["closed"][0]["status"], "closed");
     let after_again = project.ok_json(&["show", &id]);
     assert_eq!(after_again["data"]["updated_at"], closed_at.as_str());
     assert_eq!(after_again["data"]["close_reason"], "finished");
@@ -634,7 +634,7 @@ fn status_transitions_follow_the_rules() {
     let before_reopen = project.ok_json(&["show", &id]);
     assert_eq!(before_reopen["data"]["claimed_by"], "ada");
     let reopened = project.ok_json(&["reopen", &id]);
-    assert_eq!(reopened["data"]["status"], "open");
+    assert_eq!(reopened["data"]["reopened"][0]["status"], "open");
     let after_reopen = project.ok_json(&["show", &id]);
     assert_eq!(after_reopen["data"]["status"], "open");
     assert_eq!(after_reopen["data"]["closed_at"], Value::Null);

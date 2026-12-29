@@ -1102,12 +1102,35 @@ pub struct CloseBatch {
 }
 
 /// One id the close guard refused: the open `BLOCKS` blockers and the
-/// pending gates that held it. Both keys are always present.
+/// One id the close guard refused: the open `BLOCKS` blockers and the
+/// pending gates that held it. `blockers` and `gates` are always present; a
+/// refusal from a batch call that is not the close guard (`reopen` of an
+/// issue that is not closed) adds `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refusal {
     pub id: String,
     pub blockers: Vec<String>,
     pub gates: Vec<GateRefusal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RefusalError>,
+}
+
+/// The machine-readable error of a per-id refusal that is not the close guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusalError {
+    pub code: String,
+    pub message: String,
+}
+
+impl Refusal {
+    /// The human message for this refusal: the close guard's message for a
+    /// guard refusal, the per-id `error`'s message otherwise.
+    pub fn message(&self) -> String {
+        match &self.error {
+            Some(error) => error.message.clone(),
+            None => blocked_message(&self.id, &self.blockers, &self.gates),
+        }
+    }
 }
 
 /// One pending gate in a refusal: its id, its type (`type` in JSON) and its
@@ -1140,12 +1163,23 @@ pub fn close_issue_unchecked(
     now: &str,
 ) -> Result<Digest> {
     let id = resolve_issue_id(conn, id, IdMode::Write)?;
-    let status = read_status(conn, &id)?;
-    if status == "closed" {
+    if read_status(conn, &id)? == "closed" {
         return read_digest(conn, &id);
     }
+    close_resolved_unchecked(conn, &id, reason, now)
+}
+
+/// The write of [`close_issue_unchecked`] for an id already resolved and
+/// known not to be closed: set `status`, `closed_at` and `updated_at`, and
+/// `close_reason` when given. The claim fields stay.
+fn close_resolved_unchecked(
+    conn: &mut Connection,
+    id: &str,
+    reason: Option<&str>,
+    now: &str,
+) -> Result<Digest> {
     let mut bound = params(&[
-        ("id", text(&id)),
+        ("id", text(id)),
         ("closed_at", text(now)),
         ("updated_at", text(now)),
     ]);
@@ -1160,7 +1194,7 @@ pub fn close_issue_unchecked(
     }
     let cypher = format!("MATCH (i:Issue {{name: $id}}) SET {}", set.join(", "));
     run(conn, &cypher, bound)?;
-    read_digest(conn, &id)
+    read_digest(conn, id)
 }
 
 /// The open direct `BLOCKS` blockers of `id`, sorted by id.
@@ -1232,66 +1266,158 @@ fn blocked_message(id: &str, blockers: &[String], gates: &[GateRefusal]) -> Stri
     )
 }
 
-/// The guarded close of one issue as a one-entry [`CloseBatch`]: the guard
-/// runs, the write goes through [`close_issue_unchecked`], and an open child
-/// becomes a [`CloseWarning`]. A refused id is [`Error::Blocked`] carrying
-/// the exit-4 `details`; an already closed id is in `closed` with no write
-/// and no warning.
-fn guarded_close(
+/// The `BLOCKS` edges among the batch's ids, sorted: `(blocker, blocked)`
+/// pairs used only to order the walk.
+fn batch_block_edges(conn: &mut Connection, ids: &[String]) -> Result<Vec<(String, String)>> {
+    let rows = run(
+        conn,
+        "MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE b.name IN $ids AND i.name IN $ids \
+         RETURN b.name, i.name ORDER BY b.name, i.name",
+        params(&[("ids", Value::List(Arc::new(texts(ids))))]),
+    )?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let blocker = row.first().and_then(opt_str)?;
+            let blocked = row.get(1).and_then(opt_str)?;
+            Some((blocker, blocked))
+        })
+        .collect())
+}
+
+/// The close walk order: topological over the batch's `BLOCKS` edges
+/// (blockers before what they block), ties broken by id so the answer does not
+/// depend on argument order. `dep add` refuses a cycle, so the graph is
+/// acyclic normally; any ids left over by a hand-edited cycle follow in id
+/// order and are evaluated like the rest.
+fn close_order(ids: &[String], edges: &[(String, String)]) -> Vec<String> {
+    let nodes: BTreeSet<String> = ids.iter().cloned().collect();
+    let mut indegree: BTreeMap<String, usize> = nodes.iter().map(|id| (id.clone(), 0)).collect();
+    let mut successors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (blocker, blocked) in edges {
+        if blocker == blocked || !nodes.contains(blocker) || !nodes.contains(blocked) {
+            continue;
+        }
+        successors
+            .entry(blocker.clone())
+            .or_default()
+            .push(blocked.clone());
+        if let Some(degree) = indegree.get_mut(blocked) {
+            *degree += 1;
+        }
+    }
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut order: Vec<String> = Vec::with_capacity(nodes.len());
+    while let Some(next) = ready.pop_first() {
+        order.push(next.clone());
+        if let Some(blocked) = successors.get(&next) {
+            for child in blocked {
+                if let Some(degree) = indegree.get_mut(child) {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    if order.len() < nodes.len() {
+        let seen: BTreeSet<String> = order.iter().cloned().collect();
+        order.extend(nodes.into_iter().filter(|id| !seen.contains(id)));
+    }
+    order
+}
+
+/// Close several issues as one batch, evaluated against the batch's end state
+/// (ADR 0016), inside the caller's write transaction.
+///
+/// 1. Every id is resolved first (`IdMode::Write`): a malformed id (exit 6) or
+///    a missing one (exit 3) fails the whole call with nothing written.
+/// 2. The `BLOCKS` edges among the batch's ids order the walk topologically
+///    (a blocker before what it blocks), ties broken by id so the result does
+///    not depend on argument order.
+/// 3. Walking that order: an id already `closed` joins `closed` with its
+///    unchanged digest (no write, no warning) and counts as closed for the
+///    rest; an id that is `force`d, or whose open blockers and pending gates
+///    are both empty, closes with [`close_resolved_unchecked`] and records a
+///    [`CloseWarning`] when it still has open children; anything else joins
+///    `refused` and stays open for its dependents.
+/// 4. `closed` and `warnings` follow the walk, `refused` follows argument
+///    order. Nothing is written when every id is refused.
+pub fn close_issues(
     conn: &mut Connection,
-    id: &str,
+    ids: &[String],
     reason: Option<&str>,
     force: bool,
     now: &str,
 ) -> Result<CloseBatch> {
-    let id = resolve_issue_id(conn, id, IdMode::Write)?;
-    if read_status(conn, &id)? == "closed" {
-        let digest = read_digest(conn, &id)?;
-        return Ok(CloseBatch {
-            closed: vec![digest],
-            refused: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-    if !force {
-        let blockers = close_blockers(conn, &id)?;
-        let gates = close_gates(conn, &id)?;
-        if !blockers.is_empty() || !gates.is_empty() {
-            return Err(
-                Error::Blocked(blocked_message(&id, &blockers, &gates)).with_details(
-                    serde_json::json!({
-                        "closed": [],
-                        "refused": [Refusal {
-                            id: id.clone(),
-                            blockers,
-                            gates,
-                        }],
-                    }),
-                ),
-            );
+    let mut resolved: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resolved_id = resolve_issue_id(conn, id, IdMode::Write)?;
+        if !resolved.contains(&resolved_id) {
+            resolved.push(resolved_id);
         }
     }
-    let digest = close_issue_unchecked(conn, &id, reason, now)?;
-    let children = open_children(conn, &id)?;
-    let warnings = if children.is_empty() {
-        Vec::new()
-    } else {
-        vec![CloseWarning {
-            id: id.clone(),
-            children,
-        }]
-    };
+    let edges = batch_block_edges(conn, &resolved)?;
+    let order = close_order(&resolved, &edges);
+    let positions: BTreeMap<&str, usize> = resolved
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let mut closed: Vec<Digest> = Vec::new();
+    let mut refused: Vec<Refusal> = Vec::new();
+    let mut warnings: Vec<CloseWarning> = Vec::new();
+    for id in order {
+        if read_status(conn, &id)? == "closed" {
+            closed.push(read_digest(conn, &id)?);
+            continue;
+        }
+        if !force {
+            let blockers = close_blockers(conn, &id)?;
+            let gates = close_gates(conn, &id)?;
+            if !blockers.is_empty() || !gates.is_empty() {
+                refused.push(Refusal {
+                    id,
+                    blockers,
+                    gates,
+                    error: None,
+                });
+                continue;
+            }
+        }
+        let digest = close_resolved_unchecked(conn, &id, reason, now)?;
+        let children = open_children(conn, &id)?;
+        if !children.is_empty() {
+            warnings.push(CloseWarning {
+                id: id.clone(),
+                children,
+            });
+        }
+        closed.push(digest);
+    }
+    refused.sort_by_key(|refusal| {
+        positions
+            .get(refusal.id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
     Ok(CloseBatch {
-        closed: vec![digest],
-        refused: Vec::new(),
+        closed,
+        refused,
         warnings,
     })
 }
 
-/// Close an issue, refusing when the close guard holds (ADR 0016): an open
-/// direct `BLOCKS` blocker or a pending gate (any non-closed status) is
-/// `Error::Blocked` (exit 4) unless `force` is true. Closing an already
-/// closed issue is an idempotent no-op: success, `updated_at` untouched.
+/// Close one issue through the batch: the guarded entry point the CLI and the
+/// MCP call (ADR 0016). A refusal is [`Error::Blocked`] carrying the exit-4
+/// `details`; an already closed issue is an idempotent no-op success with its
+/// `updated_at` untouched.
 pub fn close_issue(
     conn: &mut Connection,
     id: &str,
@@ -1299,8 +1425,22 @@ pub fn close_issue(
     force: bool,
     now: &str,
 ) -> Result<Digest> {
-    let mut batch = guarded_close(conn, id, reason, force, now)?;
+    let ids = [id.to_string()];
+    let mut batch = close_issues(conn, &ids, reason, force, now)?;
+    if let Some(refusal) = batch.refused.first() {
+        let message = refusal.message();
+        let details = serde_json::json!({"closed": [], "refused": [refusal]});
+        return Err(Error::Blocked(message).with_details(details));
+    }
     Ok(batch.closed.remove(0))
+}
+
+/// The result of a reopen: the digests that reopened, and the per-id refusals
+/// (an id that was not closed carries `error.code` `conflict`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReopenBatch {
+    pub reopened: Vec<Digest>,
+    pub refused: Vec<Refusal>,
 }
 
 /// Reopen a closed issue: status back to `open`, and clear `closed_at`,
@@ -1312,14 +1452,52 @@ pub fn reopen_issue(conn: &mut Connection, id: &str, now: &str) -> Result<Digest
     if status != "closed" {
         return Err(Error::Conflict(format!("issue {id} is not closed")));
     }
+    reopen_resolved(conn, &id, now)
+}
+
+/// The write of a reopen for an id already resolved and known to be closed.
+fn reopen_resolved(conn: &mut Connection, id: &str, now: &str) -> Result<Digest> {
     run(
         conn,
         "MATCH (i:Issue {name: $id}) SET i.status = 'open', i.closed_at = null, \
          i.close_reason = null, i.claimed_by = null, i.claimed_at = null, \
          i.updated_at = $updated_at",
-        params(&[("id", text(&id)), ("updated_at", text(now))]),
+        params(&[("id", text(id)), ("updated_at", text(now))]),
     )?;
-    read_digest(conn, &id)
+    read_digest(conn, id)
+}
+
+/// Reopen several issues, best effort, in one transaction: every id is
+/// resolved first (a malformed id is exit 6 and a missing one exit 3, failing
+/// the whole call with nothing written); an id that is not closed becomes a
+/// `refused` entry with `error.code` `conflict`, and the rest reopen with no
+/// guard (ADR 0016).
+pub fn reopen_issues(conn: &mut Connection, ids: &[String], now: &str) -> Result<ReopenBatch> {
+    let mut resolved: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resolved_id = resolve_issue_id(conn, id, IdMode::Write)?;
+        if !resolved.contains(&resolved_id) {
+            resolved.push(resolved_id);
+        }
+    }
+    let mut reopened: Vec<Digest> = Vec::new();
+    let mut refused: Vec<Refusal> = Vec::new();
+    for id in resolved {
+        if read_status(conn, &id)? != "closed" {
+            refused.push(Refusal {
+                error: Some(RefusalError {
+                    code: "conflict".to_string(),
+                    message: format!("issue {id} is not closed"),
+                }),
+                id,
+                blockers: Vec::new(),
+                gates: Vec::new(),
+            });
+            continue;
+        }
+        reopened.push(reopen_resolved(conn, &id, now)?);
+    }
+    Ok(ReopenBatch { reopened, refused })
 }
 
 // --- shared reads ----------------------------------------------------------
@@ -1552,7 +1730,7 @@ mod tests {
         .expect("seed a parent and its open child");
 
         let batch = crate::with_store_write(&data, |conn| {
-            guarded_close(conn, &parent, None, false, later)
+            close_issues(conn, std::slice::from_ref(&parent), None, false, later)
         })
         .expect("an issue with open children closes");
         assert_eq!(batch.closed.len(), 1);
@@ -1589,7 +1767,7 @@ mod tests {
         .expect("seed a grandchild")
         .id;
         let batch = crate::with_store_write(&data, |conn| {
-            guarded_close(conn, &grandchild, None, false, later)
+            close_issues(conn, std::slice::from_ref(&grandchild), None, false, later)
         })
         .expect("an issue with an open ancestor closes");
         assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
