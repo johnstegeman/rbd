@@ -12,6 +12,8 @@ All notable changes to rbd are recorded in this file. The format is based on
   suite, and the macOS and Windows test jobs run on pushes to `main`, on `workflow_dispatch` or
   when the pull request carries the `full-ci` label. Each job caches the Cargo registry and
   `target/`, keyed by `Cargo.lock` and `mise.toml`, so repeat runs rebuild only what changed.
+  The macOS jobs run on the Intel `macos-15-intel` runner, since GitHub's arm64 macOS pool is
+  often at capacity.
 
 ## [0.2.0] - 2026-12-29
 
@@ -30,8 +32,9 @@ All notable changes to rbd are recorded in this file. The format is based on
   `lint` drops the macOS leg (fmt and clippy are platform-independent; the macOS test job still
   compiles and tests the crate), and the duplicate `test-linux` job is gone because `test` on
   Ubuntu covers the same suite. The release workflow builds its five targets in one job per OS
-  instead of one job per target, so it queues for three runners (one macOS arm64, one Ubuntu, one
-  Windows) instead of five.
+  instead of one job per target, so it queues for three runners (macOS, Ubuntu, Windows) instead
+  of five; the macOS jobs use `macos-15-intel`, because GitHub's arm64 macOS pool is often at
+  capacity and the Intel runner can build both darwin targets.
 
 ## [0.1.0] - 2026-12-28
 
