@@ -30,9 +30,9 @@ rbd convert-from-bd [--from <file|->] [--bd-dir <path>] [--dry-run] [--skip-inva
 - The command is available in the CLI only. It is not an MCP tool (a migration is a human action).
 - The store is resolved as for every other command. A missing store is exit 3 (`rbd init` first). The store's `config.yaml` prefix decides which bd ids are valid (section 3).
 
-Output (text): the counts block of section 8, then one line per problem class with the first five ids and `(+n more)`. `--json`: the envelope with `data` set to the report object of section 8.
+Output (text): the counts block of section 8, then one line per problem class with the first five ids and `(+n more)`. `--json`: the envelope with `data` set to the report object of section 8. When preflight fails (exit 6) the report is still printed — with `--json`, a success envelope carrying the report, as `rbd doctor` does — and `--report` is still written; nothing is written to the store.
 
-Exit codes: 0 converted (or dry-run complete), also when records were skipped by design; 2 usage (bd missing, bad flags, empty input); 5 busy; 6 preflight validation failure (nothing written); 1 unexpected. No new exit codes or error codes.
+Exit codes: 0 converted (or dry-run complete), also when records were skipped by design or by `--skip-invalid`; 2 usage (bd missing, bad flags, empty input, an existing `--report` path); 3 missing store or missing `--from` file; 5 busy; 6 preflight validation failure (nothing written); 1 unexpected. No new exit codes or error codes.
 
 ## 2. Reading the export
 
@@ -54,13 +54,15 @@ Problems:
 
 | Code | Condition |
 |---|---|
-| `bad_id` | The id fails `validate_id` for its label, including the store prefix check. The report names the prefixes found in the export and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
+| `bad_id` | The id fails the same shape check `doctor` and `sync` validation use (`label_shape_reason`), including the store prefix check and the validation hash floor of 3 (section 3a). Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. Preflight and `doctor` must never disagree. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). A memory line whose key is invalid and whose text has no word to derive a key from is also a `bad_id` problem. So is a wisp whose minted id is taken at every hash length the id shape allows (section 7): the collision search stops at the padded digest width or the 64-character id limit instead of looping. |
 | `duplicate_id` | The same id twice in the input. |
-| `bad_priority` | Priority outside 0 to 4. |
+| `bad_priority` | Priority outside 0 to 4, on an Issue or Wisp record (a gate's priority is not written, so it is never checked). |
 | `bad_timestamp` | `created_at` missing or unparsable. |
 | `bad_text` | A memory over 2,048 bytes. Never truncated. |
 
-Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem.
+**3a. Hash floor (ruling 2026-12-28).** bd's default ids have a 3-character hash (`bd-lci`), while rbd mints at least 4 (ADR 0005, `MIN_HASH_LEN`). The two are separated: ids rbd mints keep the floor of 4, and the shape check that validates an existing id (`label_shape_reason`, used by `validate_store` rule 6, `doctor` and this preflight) accepts a hash of 3 or more. A converted store therefore passes `doctor`, and a hash under 3 is a `bad_id` problem. The change applies to Issue and Wisp validation alike and to nothing that mints ids.
+
+Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem. When preflight blocks a real conversion the report's `created` counts are all zero, `gates.by_await_type` is empty and `templates` is zero; a blocked `--dry-run` keeps the counts it would have made.
 
 ## 4. Issues
 
@@ -81,8 +83,8 @@ Mapping:
 | `type` | `issue_type` | `task`, `bug`, `feature`, `epic`, `chore` kept. Empty becomes `task`. Any other value (`decision`, `spike`, `story`, `milestone`, ...) becomes `task` plus the label `bd-type:<value>`. |
 | `priority` | `priority` | Same number, 0 to 4. |
 | `assignee` | `assignee` | Copied. |
-| `labels` | `labels` | Copied, in order, deduplicated, plus the labels added by this section. A label rbd would refuse (its normal label validation) is dropped and counted under `dropped.labels`. |
-| `created_at`, `updated_at`, `closed_at`, `close_reason` | same | Preserved as in bd. A `closed` issue with no `closed_at` gets `updated_at`. |
+| `labels` | `labels` | Copied, then deduplicated and sorted (the way `create` stores them), plus the labels added by this section. A blank (empty or whitespace-only) label is dropped and counted under `dropped.labels`; every other label is kept. |
+| `created_at`, `updated_at`, `closed_at`, `close_reason` | same | Preserved as in bd. A `closed` issue with no `closed_at` gets `updated_at`. `closed_at` and `close_reason` are written only when the converted status is `closed`. |
 | `created_by` | `created_by` | Copied; absent stays absent. |
 | `external_ref` | `external_ref` | Copied. |
 | `claimed_by`, `claimed_at` | see below | Only for `in_progress`. |
@@ -125,10 +127,10 @@ Each created edge carries `created_at` and `created_by` from the bd dependency (
 
 Edge rules, applied in this order; a dropped edge is counted with its reason under `dropped.edges`:
 
-1. **Dangling**: either endpoint is not a converted Issue (skipped infra, preflight-dropped, a gate, or a wisp). Dropped. Exception: an edge whose `depends_on_id` is a bd **gate** issue is the gate attachment (section 6), not an edge.
-2. **Wisp endpoint**: wisps carry no edges. Dropped.
-3. **Second parent**: an issue has at most one `PARENT_OF` parent. When bd has several `parent-child` edges for one child, the earliest `created_at` (ties: smaller `depends_on_id`) is kept and the others become `RELATED` with `bd_type` `parent-child`, counted under `notes.extra_parent`.
-4. **Cycle**: the `BLOCKS`/`WAITS_FOR`/`PARENT_OF` edges are added in `created_at` order (ties by ids). An edge that would close a cycle in the blocking relation, or a `PARENT_OF` cycle, becomes `RELATED` with `bd_type` set and is counted under `notes.cycle_downgraded`, with the edge named in the report. The blocking relation was supposed to be acyclic in bd; this keeps a damaged store from importing a deadlock.
+1. **Wisp endpoint**: wisps carry no edges. Dropped.
+2. **Dangling**: either endpoint is not a converted Issue (skipped infra, preflight-dropped, or a gate). Dropped. Exception: an edge whose `depends_on_id` is a bd **gate** issue is the gate attachment (section 6), not an edge.
+3. **Second parent**: an issue has at most one `PARENT_OF` parent. When bd has several `parent-child` edges for one child, the kept parent follows `validate_store` rule 4 so a converted store never trips it at sync: for a dotted child id (`<parent>.<n>`) the parent named by the id wins when it is among the edges; otherwise the earliest `created_at` (ties: smaller `depends_on_id`) wins. The other edges become `RELATED` with `bd_type` `parent-child`, counted under `notes.extra_parent`.
+4. **Cycle**: the `BLOCKS`/`WAITS_FOR`/`PARENT_OF` edges are added in walk order: `created_at` order, ties by edge type and then the two ids. An edge that would close a cycle in the blocking relation, or a `PARENT_OF` cycle, becomes `RELATED` with `bd_type` set and is counted under `notes.cycle_downgraded`, with the edge named in the report. An edge whose precedence pair the blocking relation already holds without closing a cycle stays as it is: no downgrade, and `notes.cycle_downgraded` stays empty for it. The blocking relation was supposed to be acyclic in bd; this keeps a damaged store from importing a deadlock.
 5. **Self edge**: dropped.
 6. **Duplicate**: two bd edges that map to the same rbd edge collapse to one.
 
@@ -140,7 +142,7 @@ A bd gate is an issue (`issue_type` gate or `await_type` set) that other issues 
 |---|---|
 | `name` | `gate-` plus 8 lowercase base-36 characters: the last 8 of the SHA-256 digest of (`"convert-from-bd"`, G id, X id). Deterministic, so a re-run finds the same id and skips (section 9). A collision with a different existing gate retries with an attempt counter, as for `gate add`. |
 | `type` | `human` |
-| `state` | `passed` when G's status is `closed` (then `checked_at` = G's `closed_at`, else `updated_at`); otherwise `pending`. |
+| `state` | `passed` when G's status is `closed` (then `checked_at` = G's `closed_at`, else G's `updated_at`, which is `created_at` when bd has none); otherwise `pending` with no `checked_at`. |
 | `reason` | Built text, below. |
 | `created_at`, `updated_at`, `created_by` | From G (`updated_at` from G). |
 
@@ -158,9 +160,9 @@ Wisp ids are **minted**, not kept: bd wisp ids (`bd-wisp-...`) do not have the r
 
 ## 8. Comments, memories, report
 
-**Comments.** Each bd comment on a converted Issue becomes an rbd `Comment`: `name` `cmt-<8>` cut from the SHA-256 of (`"convert-from-bd"`, issue id, bd comment id), `author` and `created_at` from bd, the text as the body, an `ON` edge to the issue. Comments on wisps, skipped issues and gates are dropped and counted. An empty text is dropped and counted.
+**Comments.** Each bd comment on a converted Issue becomes an rbd `Comment`: `name` `cmt-<8>` cut from the SHA-256 of (`"convert-from-bd"`, issue id, bd comment id), `author` and `created_at` from bd, the text as the body, an `ON` edge to the issue. Comments on wisps, skipped issues and gates are dropped and counted. An empty text is dropped and counted. A bd comment with no id of its own is hashed with a positional discriminator instead, `#idx-<index>` (its 0-based index on the issue), which keeps two id-less comments on one issue apart but is stable only while the comment list is unchanged.
 
-**Memories.** For each memory line: the key is kept when it matches `^[a-z0-9]+(-[a-z0-9]+)*$` and is at most 60 characters. Otherwise the key is derived as `remember` derives one (lowercase, runs of other characters to one dash, truncated at 58 characters, collision suffix `-2` to `-9`), counted under `notes.memory_key_changed` with old and new keys in the report. An existing memory with that key is never changed: same text is a no-op (counted as skipped-existing), different text is a skip and is listed under `conflicts`. Over 2,048 bytes is a preflight problem (`bad_text`).
+**Memories.** For each memory line: the key is kept when it matches `^[a-z0-9]+(-[a-z0-9]+)*$` and is at most 60 characters. Otherwise the key is derived as `remember` derives one (lowercase, runs of other characters to one dash, truncated at 58 characters, collision suffix `-2` to `-9`), counted under `notes.memory_key_changed` with old and new keys in the report. A memory is written through the same writer `remember` uses, with no `updated_at` (bd memory lines carry no timestamp and no "now" is invented). An existing memory with that key is never changed: same text is a no-op (counted as skipped-existing), different text is a skip and is listed under `conflicts`. Over 2,048 bytes is a preflight problem (`bad_text`).
 
 **Report** (`--json` `data`, also the text counts):
 
@@ -173,22 +175,22 @@ Wisp ids are **minted**, not kept: bd wisp ids (`bd-wisp-...`) do not have the r
   "skipped": {"infra": {"total": 0, "by_type": {}}, "orphan_gates": [], "unknown_type": 0},
   "gates": {"by_await_type": {}},
   "dropped": {"edges": {"dangling": 0, "wisp": 0, "identity": 0, "self": 0, "duplicate": 0}, "fields": {}, "labels": 0, "comments": 0},
-  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": []},
+  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": [], "empty_title": 0},
   "templates": 0,
   "problems": [{"code": "bad_id", "id": "...", "detail": "..."}],
-  "conflicts": []
+  "conflicts": [{"key": "...", "detail": "..."}]
 }
 ```
 
-Maps are keyed by the observed value and sorted; arrays are sorted by id. The report is deterministic for one input and one store state.
+Maps are keyed by the observed value and sorted. Arrays are sorted: `problems` by code then id, `orphan_gates` by id, `cycle_downgraded` by edge text, `memory_key_changed` by old then new key, `conflicts` by key. A `conflicts` entry is `{"key": "<memory key>", "detail": "..."}` (an existing memory has different text); a `cycle_downgraded` entry is an edge-text string like `"BLOCKS bd-a -> bd-b"`. `source.prefixes` is the sorted set of prefixes seen on Issue-classified records (never wisps or gates). The report is deterministic for one input and one store state.
 
 ## 9. Writing, idempotence, atomicity
 
-- One write transaction under the exclusive lock (`busy` is exit 5, retryable). Validation (`rbd doctor`'s note checks for every created note) runs before the explicit checkpoint, as for `sync` (ADR 0011). Any failure rolls the whole conversion back: either every record is created or none is.
+- One write transaction under the exclusive lock (`busy` is exit 5, retryable). Validation runs before the explicit checkpoint, as for `sync` (ADR 0011), through `validate_store` with one addition: relate writes note files only at checkpoint, so rule 1 (delete every node with no note file) would delete everything this transaction just created. `validate_store` gains a parameter, the set of `(label, name)` nodes created in this transaction, which rule 1 treats as present; `sync` and `doctor` pass an empty set, and no rule is copied into a second function. In a conversion every other rule must find nothing to fix (the plan already guarantees it); any `ConflictRecord` it returns is a bug, not a repair: the transaction rolls back and the command exits 1 (`unexpected`) with the records in `error.details`. Any failure rolls the whole conversion back: either every record is created or none is. The new parameter is covered by a test that a `sync`/`doctor` call with an empty set behaves as before.
 - **Existing ids are skipped, never modified**: an Issue or Wisp whose id already exists, a Gate or Comment whose derived id already exists, an edge already present, a memory key already present. A re-run after more bd work adds only what is new. This is deliberately not a merge: an issue edited in bd after the first conversion is not updated in rbd. Re-converting after rbd-side changes is safe; re-converting to pick up bd-side edits is not supported (convert into a fresh store instead).
 - An edge whose endpoint exists only in the store from an earlier run is valid (the target is looked up in the store as well as the plan).
 - Creation order inside the transaction: issues and wisps, then gates and comments, then edges, then memories. `updated_at` and all timestamps are the bd values, never "now": a converted issue sorts and merges exactly as the bd data says. No converted note gets a "now" timestamp.
-- The command never writes outside the store, never runs `rbd sync`, and never touches git or jj. The report says the next step in its last text line: `converted; run rbd sync to publish`. No version-control step is prescribed in this document or in the command's output beyond that line.
+- The command never writes outside the store, never runs `rbd sync`, and never touches git or jj. The report says the next step in its last text line: `converted; run rbd sync to publish`, or `converted (<N> records dropped); run rbd sync to publish` when `--skip-invalid` dropped N records. No version-control step is prescribed in this document or in the command's output beyond that line.
 - Windows: `bd` is run by name (`bd`, `bd.exe`), paths use the platform separator, and the export is read as UTF-8 with a leading BOM tolerated.
 
 ## 10. Spec and doc changes
@@ -215,7 +217,8 @@ One bead, rbd-gg9k (this design is its contract). Suggested split inside it, in 
 - **Source**: `--from file`, `--from -`, empty input exit 2, invalid JSON exit 6 with the line number, `bd` missing exit 2 (PATH override in the test), a fake `bd` script that prints the fixture (and one that fails, giving exit 1 with stderr in details). A test with the real `bd` runs only where bd is installed and is `#[ignore]` otherwise.
 - **Sync**: after conversion and `rbd sync`, a clone sees the same issues, gates and comments and no wisps; merging a second clone's converted data of the same fixture gives zero conflicts (deterministic gate and comment ids).
 - **Windows**: the CRLF and BOM export, the `bd.exe` lookup, and path separators in `--report`.
-- **Scale**: 2,000 issues with 3,000 edges converts in under 10 seconds (an `#[ignore]`d perf probe, like the others).
+- **Scale**: 2,000 issues with 3,000 edges, an `#[ignore]`d perf probe like the others, with two budgets. The phase rbd controls, the read, the mapping, the edge rules and the preflight, runs as a dry run over the same export and stays under 10 seconds. The whole conversion allows 60 seconds, because relate's checkpoint writes one note per note at about 9.5 ms per note on APFS (ADR 0001), roughly 19 s for 2,000 notes, and rbd cannot shorten that.
+- **Derivation and time helpers**: golden tests pin the exact `gate add` and `comment add` ids the current `mint_short_id` produces for fixed inputs and keep passing unchanged (existing stores hold those ids); `parse_rfc3339_any_millis` truncates fractions beyond milliseconds (never rounds) and converts offsets to UTC, tested with a nanosecond fraction, a negative offset that crosses midnight into the next UTC day, and a plain `Z`.
 
 ## 13. Builder checks (answer in the bead before coding)
 
@@ -223,4 +226,4 @@ One bead, rbd-gg9k (this design is its contract). Suggested split inside it, in 
 2. Is `validate_id` for a Gate and Comment id strict enough that a derived `gate-<8>` and `cmt-<8>` pass it (they do by shape, but confirm)?
 3. Which timestamp formatter does `create` use, so converted values match the stored format?
 4. Does rbd's label validation have a rule that rejects `bd-type:<value>` or `bd-id:<id>` (a colon)? If so, propose the replacement spelling in the bead; do not change the label rules.
-5. Does the cycle check need the existing store's edges as well as the plan (section 5, rule 4)? It must.
+5. Does the cycle check need the existing store's edges as well as the plan (section 5, rule 4)? It must; start from `precedence_edges(conn)`.

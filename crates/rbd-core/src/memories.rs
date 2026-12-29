@@ -1,7 +1,9 @@
 //! Memories (`docs/design/remaining-commands.md` section 5): durable project
 //! facts stored as `Memory/<key>.md` notes. A Memory note carries `name` (the
 //! key), `updated_at` and the text in the `description` body property; it has
-//! no `created_at` and no `created_by` (the owner's ruling for step 7a).
+//! no `created_at` and no `created_by` (the owner's ruling for step 7a). A
+//! memory converted from bd carries no `updated_at` at all (bd memory lines
+//! have no timestamp and no "now" is invented); `remember` still sets it.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +24,8 @@ pub const MAX_KEY_LEN: usize = MAX_MEMORY_KEY_LEN;
 
 /// The room left for the `-2`..`-9` suffix on a derived-key collision: the
 /// base is truncated to this many characters before the suffix is appended.
-const SUFFIX_BASE_LEN: usize = MAX_KEY_LEN - 2;
+/// `convert-from-bd` shares it for the memory keys it derives.
+pub(crate) const SUFFIX_BASE_LEN: usize = MAX_KEY_LEN - 2;
 
 /// The suffixes a colliding derived key tries, in order.
 const SUFFIXES: std::ops::RangeInclusive<u32> = 2..=9;
@@ -128,8 +131,9 @@ fn latin_base(ch: char) -> Option<&'static str> {
 
 /// Truncate `key` to at most `max` characters: at the last `-` before the
 /// limit when that dash stands after the 20th character (so a long key keeps
-/// whole words), else hard-cut at the limit.
-fn truncate_key(key: &str, max: usize) -> String {
+/// whole words), else hard-cut at the limit. `convert-from-bd` cuts the base of
+/// a colliding derived memory key the same way.
+pub(crate) fn truncate_key(key: &str, max: usize) -> String {
     let chars: Vec<char> = key.chars().collect();
     if chars.len() <= max {
         return key.to_string();
@@ -180,7 +184,7 @@ pub fn remember(
                 }
                 update_memory(conn, key, text, now)?;
             } else {
-                create_memory(conn, key, text, now)?;
+                create_memory(conn, key, text, Some(now))?;
             }
             Ok(RememberOutcome {
                 key: key.to_string(),
@@ -203,7 +207,7 @@ pub fn remember(
                 }
                 Some(_) => {}
                 None => {
-                    create_memory(conn, &base, text, now)?;
+                    create_memory(conn, &base, text, Some(now))?;
                     return Ok(RememberOutcome {
                         key: base,
                         changed: true,
@@ -222,7 +226,7 @@ pub fn remember(
                     }
                     Some(_) => continue,
                     None => {
-                        create_memory(conn, &candidate, text, now)?;
+                        create_memory(conn, &candidate, text, Some(now))?;
                         return Ok(RememberOutcome {
                             key: candidate,
                             changed: true,
@@ -318,16 +322,25 @@ fn read_memory(conn: &mut Connection, key: &str) -> Result<Option<Memory>> {
     }))
 }
 
-fn create_memory(conn: &mut Connection, key: &str, body: &str, now: &str) -> Result<()> {
-    run(
-        conn,
-        "CREATE (:Memory {name: $key, updated_at: $updated_at, description: $text})",
-        params(&[
-            ("key", text(key)),
-            ("updated_at", text(now)),
-            ("text", text(body)),
-        ]),
-    )?;
+/// Write one new `Memory` note. `now` is the `updated_at` timestamp when
+/// `Some`; a conversion passes `None` so the converted note carries no
+/// `updated_at` at all (bd memory lines have no timestamp and no "now" is
+/// invented).
+pub(crate) fn create_memory(
+    conn: &mut Connection,
+    key: &str,
+    body: &str,
+    now: Option<&str>,
+) -> Result<()> {
+    let mut bound = params(&[("key", text(key)), ("text", text(body))]);
+    let cypher = match now {
+        Some(now) => {
+            bound.insert("updated_at".to_string(), text(now));
+            "CREATE (:Memory {name: $key, updated_at: $updated_at, description: $text})"
+        }
+        None => "CREATE (:Memory {name: $key, description: $text})",
+    };
+    run(conn, cypher, bound)?;
     Ok(())
 }
 

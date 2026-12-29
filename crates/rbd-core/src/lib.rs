@@ -5,6 +5,7 @@ pub mod claims;
 pub mod comments;
 pub mod config;
 pub mod conflicts;
+pub mod convert;
 pub mod deps;
 pub mod doctor;
 pub mod driver;
@@ -37,6 +38,17 @@ pub use config::{
 pub use conflicts::{
     append_conflict, conflicts_path, read_conflicts, ConflictRecord, CONFLICTS_FILE,
 };
+pub use convert::{
+    bd_program, classify, comment_id, convert_from_bd, dropped_fields, gate_id, gate_reason,
+    map_dependency, map_status, map_type, merge_metadata, normalise_labels, normalise_ts,
+    parse_export, parse_priority, plan, plan_edges, plan_gates, read_input, run_bd_export,
+    title_of, wisp_id, BdComment, BdDependency, BdIssue, Class, ConversionOutcome,
+    ConversionReport, ConvertInput, ConvertRequest, CreatedReport, DepMapping, DependencyCandidate,
+    DroppedEdges, DroppedReport, EdgeCounts, EdgeOutcome, ExistingGate, ExistingSkippedReport,
+    GateOutcome, GatesReport, InfraSkipped, MemoryConflict, MemoryKeyChange, NotesReport, Plan,
+    PlannedComment, PlannedEdge, PlannedGate, PlannedMemory, PlannedNote, Problem, Record,
+    SkippedReport, SourceReport, StatusMapping, StoreState, CONVERSION_TAG,
+};
 pub use deps::{
     dep_add, dep_list, dep_remove, dependency_cycle_message, find_cycle, find_cycles,
     find_two_parents, parent_edges, precedence_edge, precedence_edges, DepEdge, DEP_TYPES,
@@ -54,7 +66,7 @@ pub use git::git_user_name;
 pub use ids::{
     child_id, generate_id, generate_wisp_id, hash_length, hash_part, id_shape_reason,
     label_shape_reason, mint_short_id, random_nonce, structural_shape_reason, validate_id,
-    MAX_ID_LEN, MIN_HASH_LEN, SHORT_ID_LEN,
+    MAX_ID_LEN, MIN_HASH_LEN, MIN_VALID_HASH_LEN, SHORT_ID_LEN,
 };
 pub use init::{
     init_store, init_store_with, merge_driver_command, quote_shell_word, register_merge_driver,
@@ -90,7 +102,9 @@ pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, 
 pub use sync::{
     settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,
 };
-pub use time::{format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_millis};
+pub use time::{
+    format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_any_millis, parse_rfc3339_millis,
+};
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
 pub use wisps::{

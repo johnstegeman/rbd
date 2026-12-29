@@ -14,15 +14,20 @@ use crate::error::{Error, Result};
 /// The longest id rbd will write (spec section 4).
 pub const MAX_ID_LEN: usize = 64;
 
-/// The shortest hash part of an id.
+/// The shortest hash part of an id rbd mints (ADR 0005).
 pub const MIN_HASH_LEN: usize = 4;
 
+/// The shortest hash part of an *existing* id the shape checks accept:
+/// validation is looser than minting so bd ids with 3-character hashes
+/// (ADR 0014) stay valid in a converted store. [`MIN_HASH_LEN`] stays the floor
+/// for every id rbd mints.
+pub const MIN_VALID_HASH_LEN: usize = 3;
 /// The length, in characters, of the hash in a Gate or Comment id.
 pub const SHORT_ID_LEN: usize = 8;
 
 /// The length of the left-padded base-36 SHA-256 digest that id hashes are
 /// cut from.
-const PADDED_BASE36_LEN: usize = 50;
+pub(crate) const PADDED_BASE36_LEN: usize = 50;
 /// The base-36 alphabet (lowercase, so ids stay lowercase).
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -61,23 +66,22 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
 pub const MAX_MEMORY_KEY_LEN: usize = 60;
 
-/// The structural shape an id must have for its label, independent of the
-/// store's prefix and its adaptive hash length: `None` when `name` has the
-/// right form.
+/// The structural shape of `name` for `label`, with a Wisp's hash checked
+/// against `hash_floor`: `None` when `name` has the right form.
 ///
 /// - `Issue`: any well-formed id ([`id_shape_reason`]).
 /// - `Wisp`: `<prefix>-w-<hash>`, exactly two dashes so a wisp id can never
 ///   read as an issue id, the middle part `w` and a hash of at least
-///   [`MIN_HASH_LEN`] base-36 characters.
+///   `hash_floor` base-36 characters.
 /// - `Gate`: `gate-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
 /// - `Comment`: `cmt-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
 /// - `Memory`: a slug key, `^[a-z0-9]+(-[a-z0-9]+)*$`, of at most 60
 ///   characters.
 /// - any other label: `Some("unknown label")`.
-pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+fn shape_reason(label: &str, name: &str, hash_floor: usize) -> Option<&'static str> {
     match label {
         "Issue" => id_shape_reason(name),
-        "Wisp" => wisp_shape_reason(name),
+        "Wisp" => wisp_shape_reason(name, hash_floor),
         "Gate" => short_id_shape_reason(name, "gate", "a Gate id is gate-<8>"),
         "Comment" => short_id_shape_reason(name, "cmt", "a Comment id is cmt-<8>"),
         "Memory" => memory_key_shape_reason(name),
@@ -85,15 +89,28 @@ pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> 
     }
 }
 
+/// The structural shape an id must have for its label, independent of the
+/// store's prefix and its adaptive hash length: `None` when `name` has the
+/// right form. See [`shape_reason`] for the per-label rules.
+///
+/// This is the minting-shape check (`MIN_HASH_LEN`); the validation shape check
+/// [`label_shape_reason`] accepts a 3-character hash ([`MIN_VALID_HASH_LEN`]).
+pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> {
+    shape_reason(label, name, MIN_HASH_LEN)
+}
+
 /// Why `name` is not a valid id for `label` in a store whose prefix is
-/// `prefix`, or `None` when the id is valid: [`structural_shape_reason`]
-/// first, then for `Issue` and `Wisp` the part before the hash must be the
-/// store's prefix. The hash length is only checked against the floor
-/// [`MIN_HASH_LEN`]: ADR 0005 mints an id at the length the store needed when
-/// it was created and never lengthens one, so a shorter pre-existing hash
-/// stays valid forever.
+/// `prefix`, or `None` when the id is valid: the structural shape of
+/// [`shape_reason`] with a Wisp's hash checked at the validation floor
+/// [`MIN_VALID_HASH_LEN`] (not the minting floor [`MIN_HASH_LEN`]), then for
+/// `Issue` and `Wisp` the part before the hash must be the store's prefix.
+/// ADR 0005 mints an id at the length the store needed when it was created
+/// and never lengthens one, and ADR 0014 accepts a
+/// converted bd id's 3-character hash, so a shorter pre-existing hash stays
+/// valid forever. Nothing that mints ids uses this floor: minting keeps
+/// [`MIN_HASH_LEN`].
 pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'static str> {
-    if let Some(reason) = structural_shape_reason(label, name) {
+    if let Some(reason) = shape_reason(label, name, MIN_VALID_HASH_LEN) {
         return Some(reason);
     }
     match label {
@@ -105,18 +122,18 @@ pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'sta
             // counts the hash itself, the part before the first `.`.
             let hash = hash_part(name);
             let hash = hash.split_once('.').map_or(hash, |(before, _)| before);
-            if hash.chars().count() < MIN_HASH_LEN {
+            if hash.chars().count() < MIN_VALID_HASH_LEN {
                 return Some("the hash is too short");
             }
             None
         }
         "Wisp" => {
-            // `structural_shape_reason` already checked `<prefix>-w-<hash>`
-            // with two dashes, so the prefix is what remains and
-            // `split_once('-')` cannot fail.
+            // The Wisp check above already checked `<prefix>-w-<hash>` with
+            // two dashes, so the prefix is what remains and `split_once('-')`
+            // cannot fail.
             let (wisp_prefix, _) = name
                 .split_once('-')
-                .expect("structural_shape_reason checked the two dashes");
+                .expect("wisp_shape_reason checked the two dashes");
             if wisp_prefix != prefix {
                 return Some("the prefix is not the store's prefix");
             }
@@ -141,9 +158,11 @@ fn is_base36(ch: char) -> bool {
 }
 
 /// Why `name` is not `<prefix>-w-<hash>`: exactly two dashes, a non-empty
-/// dash-free prefix, the middle part `w` and a hash of at least
-/// [`MIN_HASH_LEN`] base-36 characters.
-fn wisp_shape_reason(name: &str) -> Option<&'static str> {
+/// dash-free prefix, the middle part `w` and a hash of at least `hash_floor`
+/// base-36 characters. [`structural_shape_reason`] passes [`MIN_HASH_LEN`]
+/// (the minting floor); [`label_shape_reason`] passes [`MIN_VALID_HASH_LEN`]
+/// (the validation floor).
+fn wisp_shape_reason(name: &str, hash_floor: usize) -> Option<&'static str> {
     let parts: Vec<&str> = name.split('-').collect();
     if parts.len() != 3 || parts[0].is_empty() {
         return Some("a Wisp id is <prefix>-w-<hash> with exactly two dashes");
@@ -152,7 +171,7 @@ fn wisp_shape_reason(name: &str) -> Option<&'static str> {
         return Some("the middle part of a Wisp id is `w`");
     }
     let hash = parts[2];
-    if hash.chars().count() < MIN_HASH_LEN {
+    if hash.chars().count() < hash_floor {
         return Some("the hash is too short");
     }
     if !hash.chars().all(is_base36) {
@@ -419,6 +438,34 @@ fn digest_base36(title: &str, created_at: &str, nonce: &[u8; 16], attempt: u32) 
 fn padded_base36(bytes: &[u8]) -> String {
     let encoded = base36(bytes);
     format!("{:0>width$}", encoded, width = PADDED_BASE36_LEN)
+}
+
+/// The base-36 SHA-256 digest of a domain-separated tuple of parts, cut to its
+/// last `length` characters. Each part's bytes are hashed with one `0u8`
+/// separator before every part after the first, and when `attempt > 0` the
+/// digest also covers a `0u8` and the big-endian attempt bytes, so attempts
+/// differ. The length is clamped to at least one and at most the padded
+/// digest's length.
+///
+/// A part must not contain a NUL byte: the `0u8` separator is what makes the
+/// encoding of the tuple injective, so a part with a NUL in it could be made
+/// to hash like a different tuple (no bd id or tag does).
+pub(crate) fn domain_digest_suffix(parts: &[&str], attempt: u32, length: usize) -> String {
+    let mut hasher = Sha256::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    if attempt > 0 {
+        hasher.update([0u8]);
+        hasher.update(attempt.to_be_bytes());
+    }
+    let padded = padded_base36(&hasher.finalize());
+    let length = length.clamp(1, padded.len());
+    let start = padded.len() - length;
+    padded[start..].to_string()
 }
 
 /// Big-endian base-36 encoding of a byte string, lowercased.
@@ -814,19 +861,119 @@ mod tests {
     #[test]
     fn label_shape_checks_the_prefix_and_the_hash_floor() {
         // ADR 0005 mints an id at the length the store needed at creation time
-        // and never lengthens it, so a 4-character issue hash stays valid
-        // whatever the issue count, and only a hash under the floor is refused.
+        // and never lengthens it, so a pre-existing hash stays valid whatever
+        // the issue count. The validation floor is 3 (ADR 0014): bd ids have
+        // 3-character hashes; ids rbd mints keep the minting floor of 4.
         assert_eq!(label_shape_reason("Issue", "rbd-abcd", "rbd"), None);
         assert!(label_shape_reason("Issue", "abc-x", "rbd").is_some());
-        assert!(label_shape_reason("Issue", "rbd-abc", "rbd").is_some());
+        assert_eq!(label_shape_reason("Issue", "rbd-abc", "rbd"), None);
+        assert_eq!(
+            label_shape_reason("Issue", "rbd-ab", "rbd"),
+            Some("the hash is too short")
+        );
         // A child id's `.n` suffix is not part of the hash: `rbd-a.11` has a
-        // one-character hash and is refused, while `rbd-aaaa.1` is fine.
-        assert_eq!(label_shape_reason("Issue", "rbd-aaaa.1", "rbd"), None);
+        // one-character hash and is refused, `rbd-ab.1` a two-character one,
+        // while `rbd-abc.1` meets the validation floor of 3.
+        assert_eq!(label_shape_reason("Issue", "rbd-abc.1", "rbd"), None);
+        assert!(label_shape_reason("Issue", "rbd-ab.1", "rbd").is_some());
         assert!(label_shape_reason("Issue", "rbd-a.11", "rbd").is_some());
         assert_eq!(label_shape_reason("Wisp", "rbd-w-abcd", "rbd"), None);
+        assert_eq!(label_shape_reason("Wisp", "rbd-w-abc", "rbd"), None);
+        assert_eq!(
+            label_shape_reason("Wisp", "rbd-w-ab", "rbd"),
+            Some("the hash is too short")
+        );
         assert!(label_shape_reason("Wisp", "abc-w-abcd", "rbd").is_some());
-        assert!(label_shape_reason("Wisp", "rbd-w-abc", "rbd").is_some());
         assert_eq!(label_shape_reason("Gate", "gate-12345678", "rbd"), None);
         assert!(label_shape_reason("Gate", "gate-1234567", "rbd").is_some());
+    }
+
+    #[test]
+    fn the_validation_floor_is_three_for_issue_and_wisp_ids() {
+        assert_eq!(label_shape_reason("Issue", "bd-lci", "bd"), None);
+        assert_eq!(label_shape_reason("Issue", "bd-lci.1", "bd"), None);
+        assert_eq!(
+            label_shape_reason("Issue", "bd-ab", "bd"),
+            Some("the hash is too short")
+        );
+        assert_eq!(
+            label_shape_reason("Issue", "bd-a.1", "bd"),
+            Some("the hash is too short")
+        );
+        assert_eq!(label_shape_reason("Wisp", "bd-w-lci", "bd"), None);
+        assert_eq!(
+            label_shape_reason("Wisp", "bd-w-ab", "bd"),
+            Some("the hash is too short")
+        );
+        // Minting is unchanged: every id the generators produce still has a
+        // hash >= MIN_HASH_LEN.
+        let id = generate_id(
+            "bd",
+            "T",
+            "2026-12-23T10:00:00.000Z",
+            &[1u8; 16],
+            0,
+            &no_collision,
+        )
+        .unwrap();
+        assert!(hash_part(&id).len() >= MIN_HASH_LEN);
+        let wisp = generate_wisp_id(
+            "bd",
+            "T",
+            "2026-12-23T10:00:00.000Z",
+            &[1u8; 16],
+            0,
+            &no_collision,
+        )
+        .unwrap();
+        let (_, wisp_hash) = wisp
+            .rsplit_once("-w-")
+            .expect("a wisp id has the wisp infix");
+        assert!(wisp_hash.len() >= MIN_HASH_LEN);
+    }
+
+    #[test]
+    fn mint_short_id_golden_values_do_not_change() {
+        let at = "2026-12-23T10:00:00.000Z";
+        let nonce = [7u8; 16];
+        assert_eq!(
+            mint_short_id("gate", "rbd-abc", "alice", at, &nonce, 0),
+            "gate-ud3auyvn"
+        );
+        assert_eq!(
+            mint_short_id("cmt", "rbd-abc", "alice", at, &nonce, 0),
+            "cmt-ud3auyvn"
+        );
+        assert_eq!(
+            mint_short_id("gate", "rbd-abc", "alice", at, &nonce, 1),
+            "gate-s1shakb6"
+        );
+        assert_eq!(
+            mint_short_id("cmt", "rbd-a-longer-id", "bob", at, &[9u8; 16], 0),
+            "cmt-vnax2vti"
+        );
+    }
+
+    #[test]
+    fn domain_digest_suffix_is_deterministic_attempt_sensitive_and_nul_separated() {
+        let a = domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 0, 8);
+        assert_eq!(
+            a,
+            domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 0, 8)
+        );
+        assert_eq!(a.len(), 8);
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert_ne!(
+            a,
+            domain_digest_suffix(&["convert-from-bd", "bd-a", "bd-b"], 1, 8)
+        );
+        assert_ne!(
+            domain_digest_suffix(&["a", "bc"], 0, 8),
+            domain_digest_suffix(&["ab", "c"], 0, 8)
+        );
+        assert_eq!(domain_digest_suffix(&["a"], 0, 0).len(), 1);
+        assert_eq!(domain_digest_suffix(&["a"], 0, 100).len(), 50);
     }
 }

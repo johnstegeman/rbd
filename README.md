@@ -239,6 +239,46 @@ rbd sync --dry-run                                    # report what a sync would
 
 `claim` exits 4 when another actor holds the issue and 6 when the issue is not open and ready. `sync` publishes the store to the data branch (`rbd-data`) of the project remote; it exits 7 when the remote is unreachable, 4 when a push is rejected twice, and 6 when a merge leaves a path that needs a person. On a store created with `--local` there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
 
+### Converting from bd
+
+```sh
+rbd convert-from-bd                                   # run bd export and convert the store
+rbd convert-from-bd --from export.jsonl --dry-run     # plan a saved export, writing nothing
+rbd convert-from-bd --from - --skip-invalid --report report.json
+```
+
+`convert-from-bd` reads `bd export --all --include-memories` from `--bd-dir` (default: the current
+directory) or a saved export from `--from <file|->`. Before you start, the rbd store's prefix must
+equal the bd prefix (`rbd init --prefix <bd prefix>`): bd ids are kept as they are, and an id that
+does not fit is a preflight problem that names both prefixes. bd is only read: the one bd command
+rbd runs is `bd export --all --include-memories`.
+
+Suggested order: `--dry-run` first and read the report, then the real run, then `rbd sync`.
+
+What each bd record becomes:
+
+- Issues become rbd issues, with ids, labels and timestamps kept.
+- Dependencies become rbd edges, inverted into rbd's edge directions; bd-only types become `RELATED` with the bd type kept.
+- Gates: every gate becomes a human gate per gated issue, resolved with `rbd gate resolve`; the bd condition is kept in the gate's reason.
+- Ephemeral issues become wisps with new ids, local only.
+- Templates become `deferred` issues labelled `template` (closed templates stay closed).
+- Pinned issues get the label `pinned`.
+- Comments become rbd comments on their issue.
+- Memories become rbd memories.
+- Molecules and infra beads are skipped and counted.
+
+Re-runs skip every id already in the store and never modify it, so a re-run adds only new records;
+edits made in bd after a conversion are not picked up. Convert into a fresh store to refresh.
+
+`convert-from-bd` creates the converted issues, gates, edges, comments, wisps and memories in the
+existing store in one transaction. `--dry-run` prints the report and writes nothing,
+`--skip-invalid` drops the records that fail preflight and the edges to them, exits 0, and lists
+them in the report's `problems`, and `--report <path>` also writes the JSON report to a new path.
+Exit codes are 0 converted (or dry run), 2 usage (bd missing, bad flags, empty input, an existing
+`--report` path), 3 missing store or export file, 5 busy, 6 preflight problems (nothing written)
+and 1 unexpected. The command is not an MCP tool; see `docs/design/convert-from-bd.md` for the
+mapping and the report.
+
 ### JSON output, global flags and exit codes
 
 Every command accepts `--json`; success prints `{"ok":true,"data":...}` and failure prints `{"ok":false,"error":{"code","message","retryable","details"?}}`. The global flags are `--json`, `--dir <path>` (same as `RBD_DIR`) and `--actor <name>` (default `RBD_ACTOR`, then the git user name, else `unknown`).
@@ -290,7 +330,7 @@ The JSONL is a one-way exit, ordered by kind (`issue`, `gate`, `comment`, `memor
   panics or is cancelled after the write began returns `outcome unknown: read the issue before
   retrying`; read the issue before retrying.
 - **There is no general `import`.** `rbd export` (JSONL, bd field names where they exist) is the one-way
-  exit path. A bd store comes in through `rbd convert-from-bd` once it is built (ADR 0014).
+  exit path. A bd store comes in through `rbd convert-from-bd` (ADR 0014).
 - **The macOS archive is unsigned and not notarized.** After installing, the first run is blocked
   by Gatekeeper; remove the quarantine attribute with `xattr -d com.apple.quarantine <path>`.
 - **git is required on `PATH`.** Store resolution and sync both drive the git CLI.

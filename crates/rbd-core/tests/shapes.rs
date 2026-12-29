@@ -3,6 +3,7 @@
 //! with the wrong shape are reported by label.
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use common::{fresh, params, text};
@@ -40,7 +41,7 @@ fn wisp_note_is_accepted_and_not_durable() {
     let data = fresh("shapes-wisp");
     build_wisp_note(&data, "rbd-w-abcd"); // writes Wisp/rbd-w-abcd.md and the node
     with_store_write(&data, |conn| {
-        let records = validate_store(conn, &data, "rbd", ACTOR, AT)?;
+        let records = validate_store(conn, &data, "rbd", ACTOR, AT, &BTreeSet::new())?;
         assert!(records.is_empty(), "{records:?}");
         Ok(())
     })
@@ -67,7 +68,7 @@ fn bad_ids_are_reported_per_label() {
         .unwrap();
     }
     with_store_write(&data, |conn| {
-        let records = validate_store(conn, &data, "rbd", ACTOR, AT)?;
+        let records = validate_store(conn, &data, "rbd", ACTOR, AT, &BTreeSet::new())?;
         let bad: Vec<&ConflictRecord> = records.iter().filter(|r| r.kind == "bad_id").collect();
         let mut ids: Vec<&str> = bad.iter().map(|r| r.id.as_str()).collect();
         ids.sort_unstable();

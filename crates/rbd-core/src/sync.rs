@@ -1177,7 +1177,7 @@ fn validate_and_checkpoint(
     let records = {
         let mut conn = store.connect()?;
         conn.begin().map_err(map_relate_error)?;
-        match validate_store(&mut conn, data, prefix, actor, at) {
+        match validate_store(&mut conn, data, prefix, actor, at, &BTreeSet::new()) {
             Ok(records) => {
                 if let Err(err) = conn.commit() {
                     let _ = conn.rollback();
