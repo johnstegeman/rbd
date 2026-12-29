@@ -1,16 +1,15 @@
 //! Conversion of a bd store into rbd (`rbd convert-from-bd`; contract
 //! `docs/design/convert-from-bd.md` sections 2 to 8).
 //!
-//! This is the pure mapping layer: no store and no process. It reads a bd
-//! export (JSONL), classifies each issue line and maps bd's status, type,
-//! priority, timestamp, label, title, dropped-field, dependency and gate
-//! tables onto rbd's, applies the six edge rules to the dependency candidates
-//! and derives the gates the converted issues hold.
-//! tables onto rbd's, applies the six edge rules to the dependency candidates,
-//! derives the gates the converted issues hold, plans the comments, wisps and
-//! memories and runs the preflight, and assembles the plan and the report of
-//! contract section 8. The store writer and the `bd export` subprocess live in
-//! the conversion layer built on top of these functions.
+//! The module has two layers. The pure mapping layer (no store and no
+//! process) reads a bd export (JSONL), classifies each issue line and maps
+//! bd's status, type, priority, timestamp, label, title, dropped-field,
+//! dependency and gate tables onto rbd's, applies the six edge rules to the
+//! dependency candidates, derives the gates the converted issues hold, plans
+//! the comments, wisps and memories, runs the preflight, and assembles the
+//! plan and the report of contract section 8. Built on top of it is the
+//! store and process layer: the store reader and writer of contract section 9
+//! and the `bd export` subprocess of contract section 1.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -202,16 +201,10 @@ pub fn parse_export(text: &str) -> Result<Vec<Record>> {
                 )))
             }
         };
-        let record = match map.get("_type").and_then(Value::as_str) {
-            None | Some("issue") => {
-                let id = map
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                Record::Issue(BdIssue { id, map })
-            }
-            Some("memory") => Record::Memory {
+        let record = match map.get("_type") {
+            None => issue_record(map),
+            Some(Value::String(kind)) if kind == "issue" => issue_record(map),
+            Some(Value::String(kind)) if kind == "memory" => Record::Memory {
                 key: field_text(map.get("key")).unwrap_or_default(),
                 value: map
                     .get("value")
@@ -219,11 +212,23 @@ pub fn parse_export(text: &str) -> Result<Vec<Record>> {
                     .unwrap_or_default()
                     .to_string(),
             },
-            Some(kind) => Record::Unknown(kind.to_string()),
+            Some(Value::String(kind)) => Record::Unknown(kind.clone()),
+            Some(other) => Record::Unknown(other.to_string()),
         };
         records.push(record);
     }
     Ok(records)
+}
+
+/// One issue line: its `id` (empty when missing or not a string) and the
+/// whole JSON object.
+fn issue_record(map: Map<String, Value>) -> Record {
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Record::Issue(BdIssue { id, map })
 }
 
 /// What a bd issue line becomes (contract section 4), first match wins.
@@ -767,9 +772,9 @@ fn report_order(a: &WorkingEdge, b: &WorkingEdge) -> std::cmp::Ordering {
 /// dependency candidates, and return the edges to create with the counts the
 /// report needs.
 ///
-/// The rules run in contract order: identity types are counted and dropped; a
-/// `blocks`/`waits-for` edge onto a converted gate is the gate attachment and
-/// is skipped silently; an edge touching a wisp is counted under `wisp`; an
+/// The rules run in this order: identity types are counted and dropped; an
+/// edge touching a wisp is counted under `wisp`; a `blocks`/`waits-for` edge
+/// onto a converted gate is the gate attachment and is skipped silently; an
 /// edge with an endpoint outside `converted_issues` is `dangling`; a self edge
 /// is dropped; the type is mapped, an unknown one bumping `unknown_dep_type`.
 /// The surviving candidates are ordered by `(created_at, type, from, to)` and
@@ -814,15 +819,15 @@ pub fn plan_edges(
             outcome.identity += 1;
             continue;
         };
-        if matches!(candidate.dep_type.as_str(), "blocks" | "waits-for")
-            && converted_gates.contains(&candidate.depends_on_id)
-        {
-            continue;
-        }
         if wisp_endpoints.contains(&candidate.issue_id)
             || wisp_endpoints.contains(&candidate.depends_on_id)
         {
             outcome.wisp += 1;
+            continue;
+        }
+        if matches!(candidate.dep_type.as_str(), "blocks" | "waits-for")
+            && converted_gates.contains(&candidate.depends_on_id)
+        {
             continue;
         }
         if !converted_issues.contains(&candidate.issue_id)
@@ -904,19 +909,12 @@ fn resolve_parents(
     }
     for (child, parents) in parents_by_child {
         // A child that already has a parent in the store keeps it; a new edge
-        // never replaces an existing one. The existing parent's own candidate
-        // edge stays `PARENT_OF` so the store check skips it as existing
-        // (downgrading it would create a second, `RELATED`, edge on a re-run).
+        // never replaces an existing one.
         let store_parents: Vec<String> = state.parent_of.get(&child).cloned().unwrap_or_default();
         // The edges arrive in walk order, so the first is the earliest
         // `created_at`, with the smaller parent id on a tie. The parent the
         // child's dotted id names wins while it is one of them.
-        let keep = if let Some(existing) = parents
-            .iter()
-            .find(|edge| store_parents.contains(&edge.from))
-        {
-            Some(existing.from.clone())
-        } else if !store_parents.is_empty() {
+        let keep = if !store_parents.is_empty() {
             None
         } else {
             child
@@ -1107,7 +1105,9 @@ pub struct GateOutcome {
 /// and retries with the next attempt. A gate with no converted gated issue is
 /// an orphan, listed in `orphans`. A gate record's own labels and comments
 /// are dropped and counted, and each created gate bumps `by_await_type` under
-/// the gate's `await_type` or `none`.
+/// the gate's `await_type` or `none`. A repeated gate record for the same bd
+/// id in one export is skipped and counted under `existing_skipped`; the
+/// first record wins.
 pub fn plan_gates(
     gate_records: &[BdIssue],
     candidates: &[DependencyCandidate],
@@ -1115,7 +1115,14 @@ pub fn plan_gates(
     state: &StoreState,
 ) -> GateOutcome {
     let mut outcome = GateOutcome::default();
+    let mut seen_gate_ids: BTreeSet<String> = BTreeSet::new();
     for gate in gate_records {
+        if !seen_gate_ids.insert(gate.id.clone()) {
+            // A second record for the same bd gate in one export: the first
+            // wins and the repeat is skipped.
+            outcome.existing_skipped += 1;
+            continue;
+        }
         outcome.dropped_labels += gate.labels().len();
         outcome.dropped_comments += gate.comments().len();
         let mut gated: BTreeSet<String> = BTreeSet::new();
@@ -1149,7 +1156,7 @@ pub fn plan_gates(
             gate.str("closed_at")
                 .as_deref()
                 .and_then(normalise_ts)
-                .or(gate_updated_at)
+                .or_else(|| Some(updated_at.clone()))
         } else {
             None
         };
@@ -1482,7 +1489,7 @@ pub struct ConversionReport {
 }
 
 /// Everything one planning pass decided, plus the report of contract section
-/// 8.
+/// 8 and whether preflight blocks the conversion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     /// The Issue and Wisp notes to create.
@@ -1497,6 +1504,10 @@ pub struct Plan {
     pub memories: Vec<PlannedMemory>,
     /// The counts and lists the report carries.
     pub report: ConversionReport,
+    /// True when preflight blocks the conversion: problems are present and
+    /// `--skip-invalid` did not drop them (`!report.problems.is_empty() &&
+    /// !skip_invalid`). Nothing is written then.
+    pub blocked: bool,
 }
 
 /// What a conversion returns: the report and whether preflight blocks it.
@@ -1555,6 +1566,7 @@ struct Planner<'a> {
     planned_issue_ids: BTreeSet<String>,
     planned_wisp_ids: BTreeSet<String>,
     wisp_bd_ids: BTreeSet<String>,
+    planned_wisp_bd_labels: BTreeSet<String>,
     planned_comment_ids: BTreeSet<String>,
     planned_memory_texts: BTreeMap<String, String>,
 }
@@ -1567,9 +1579,10 @@ struct Planner<'a> {
 ///
 /// `prefix` is the store's id prefix, which decides which Issue-classified bd
 /// ids are valid. Problem records are never planned in either mode;
-/// `skip_invalid` decides only whether they block the conversion, which the
-/// caller records in [`ConversionOutcome::blocked`]. `report.mode` and
-/// `report.source.kind` stay empty for the caller to set.
+/// `skip_invalid` decides only whether they block the conversion, which is
+/// recorded in [`Plan::blocked`] and carried into
+/// [`ConversionOutcome::blocked`]. `report.mode` and `report.source.kind`
+/// stay empty for the caller to set.
 pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: bool) -> Plan {
     let mut planner = Planner {
         prefix,
@@ -1585,15 +1598,17 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
         planned_issue_ids: BTreeSet::new(),
         planned_wisp_ids: BTreeSet::new(),
         wisp_bd_ids: BTreeSet::new(),
+        planned_wisp_bd_labels: BTreeSet::new(),
         planned_comment_ids: BTreeSet::new(),
         planned_memory_texts: BTreeMap::new(),
     };
     planner.report.source.records = records.len();
-    let _ = skip_invalid;
     for record in records {
         planner.record(record);
     }
-    planner.finish()
+    let mut plan = planner.finish();
+    plan.blocked = !plan.report.problems.is_empty() && !skip_invalid;
+    plan
 }
 
 impl Planner<'_> {
@@ -1767,10 +1782,13 @@ impl Planner<'_> {
         self.gather_candidates(issue);
         self.report.dropped.comments += issue.comments().len();
         let bd_label = format!("bd-id:{}", issue.id);
-        if self.state.wisp_bd_ids.contains_key(&bd_label) {
+        if self.state.wisp_bd_ids.contains_key(&bd_label)
+            || self.planned_wisp_bd_labels.contains(&bd_label)
+        {
             self.report.existing_skipped.wisps += 1;
             return;
         }
+        self.planned_wisp_bd_labels.insert(bd_label.clone());
         let mut length =
             hash_length((self.state.wisp_ids.len() + self.planned_wisp_ids.len()) as u64);
         let id = loop {
@@ -1818,14 +1836,19 @@ impl Planner<'_> {
     /// Plan the comments of one converted Issue (new or already in the store):
     /// a blank text is dropped and counted, an id the store or this plan
     /// already holds is skipped as existing, and the rest become
-    /// [`PlannedComment`]s.
+    /// [`PlannedComment`]s. A bd comment with no id is hashed with its
+    /// 0-based index on the issue (`#<index>`) so two id-less comments on one
+    /// issue get distinct ids.
     fn comments_for(&mut self, issue: &BdIssue, issue_created_at: &str) {
-        for comment in issue.comments() {
+        for (index, comment) in issue.comments().into_iter().enumerate() {
             if comment.text.trim().is_empty() {
                 self.report.dropped.comments += 1;
                 continue;
             }
-            let bd_comment_id = comment.id.clone().unwrap_or_default();
+            let bd_comment_id = match &comment.id {
+                Some(id) => id.clone(),
+                None => format!("#{index}"),
+            };
             let id = comment_id(&issue.id, &bd_comment_id, 0);
             if self.state.comment_ids.contains(&id) || self.planned_comment_ids.contains(&id) {
                 self.report.existing_skipped.comments += 1;
@@ -2144,6 +2167,7 @@ impl Planner<'_> {
             edges: planned_edges,
             memories: self.memories,
             report: self.report,
+            blocked: false,
         }
     }
 }
@@ -2620,7 +2644,7 @@ pub fn convert_from_bd(request: &ConvertRequest) -> Result<ConversionOutcome> {
         return crate::store::with_store_read(&request.data, |conn| {
             let state = read_state(conn)?;
             let plan = planned(&records, &state, request, kind, "dry_run");
-            let blocked = !plan.report.problems.is_empty() && !request.skip_invalid;
+            let blocked = plan.blocked;
             Ok(ConversionOutcome {
                 report: plan.report,
                 blocked,
@@ -2688,7 +2712,7 @@ fn convert_once(
         }
     };
     let plan = planned(records, &state, request, kind, "convert");
-    if !plan.report.problems.is_empty() && !request.skip_invalid {
+    if plan.blocked {
         // Preflight blocks the conversion: nothing is written.
         let _ = conn.rollback();
         return Ok(ConversionOutcome {
@@ -2809,6 +2833,20 @@ mod tests {
         let err = parse_export("[1,2,3]\n").expect_err("not an object");
         assert_eq!(err.exit_code(), 6);
         assert!(err.message().contains("line 1"), "{}", err.message());
+    }
+
+    #[test]
+    fn parse_export_treats_a_non_string_type_as_unknown() {
+        let text = "{\"_type\":42,\"id\":\"bd-a\"}\n{\"_type\":null,\"id\":\"bd-b\"}\n{\"_type\":\"memory\",\"key\":\"k\",\"value\":\"v\"}\n";
+        let records = parse_export(text).expect("parse");
+        assert_eq!(records.len(), 3);
+        assert!(matches!(&records[0], Record::Unknown(_)));
+        assert!(matches!(&records[1], Record::Unknown(_)));
+        assert!(matches!(&records[2], Record::Memory { key, value } if key == "k" && value == "v"));
+        let outcome = plan(&records, &StoreState::default(), "bd", false);
+        assert_eq!(outcome.report.skipped.unknown_type, 2);
+        assert!(outcome.notes.is_empty());
+        assert!(outcome.report.problems.is_empty());
     }
 
     #[test]
@@ -4091,6 +4129,25 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_gate_record_is_skipped_once() {
+        let gate = gate_record(
+            "bd-g",
+            &[("title", s("Review")), ("await_type", s("human"))],
+        );
+        let outcome = plan_gates(
+            &[gate.clone(), gate],
+            &[blocks("bd-1", "bd-g")],
+            &id_set(&["bd-1"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.created, 1);
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(outcome.gates[0].id, gate_id("bd-g", "bd-1", 0));
+        assert_eq!(outcome.existing_skipped, 1);
+        assert!(outcome.orphans.is_empty());
+    }
+
+    #[test]
     fn a_passed_gate_carries_its_check_time() {
         let closed = gate_record(
             "bd-g",
@@ -4136,7 +4193,49 @@ mod tests {
             outcome.gates[0].checked_at.as_deref(),
             Some("2026-12-28T18:10:00.000Z")
         );
+        // Closed without `closed_at` and without a usable `updated_at`: the
+        // check time falls back to the resolved `updated_at`, which itself
+        // falls back to `created_at`.
+        let closed_only_created = gate_record(
+            "bd-g",
+            &[
+                ("title", s("T")),
+                ("status", s("closed")),
+                ("created_at", s("2026-12-28T18:00:00Z")),
+            ],
+        );
+        let outcome = plan_gates(
+            &[closed_only_created],
+            &[blocks("bd-1", "bd-g")],
+            &id_set(&["bd-1"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.gates[0].state, "passed");
+        assert_eq!(
+            outcome.gates[0].checked_at.as_deref(),
+            Some("2026-12-28T18:00:00.000Z")
+        );
 
+        let closed_bad_updated = gate_record(
+            "bd-g",
+            &[
+                ("title", s("T")),
+                ("status", s("closed")),
+                ("created_at", s("2026-12-28T18:00:00Z")),
+                ("updated_at", s("not a timestamp")),
+            ],
+        );
+        let outcome = plan_gates(
+            &[closed_bad_updated],
+            &[blocks("bd-1", "bd-g")],
+            &id_set(&["bd-1"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.gates[0].state, "passed");
+        assert_eq!(
+            outcome.gates[0].checked_at.as_deref(),
+            Some("2026-12-28T18:00:00.000Z")
+        );
         let open = gate_record("bd-g", &[("title", s("T")), ("status", s("open"))]);
         let outcome = plan_gates(
             &[open],
@@ -4437,6 +4536,30 @@ mod tests {
     }
 
     #[test]
+    fn id_less_comments_get_distinct_ids() {
+        let records = [record(
+            "bd-aaa",
+            &[
+                ("title", s("T")),
+                (
+                    "comments",
+                    json!([
+                        {"author": "ada", "text": "first"},
+                        {"author": "ada", "text": "second"}
+                    ]),
+                ),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.comments.len(), 2);
+        assert_eq!(outcome.comments[0].id, comment_id("bd-aaa", "#0", 0));
+        assert_eq!(outcome.comments[1].id, comment_id("bd-aaa", "#1", 0));
+        assert_ne!(outcome.comments[0].id, outcome.comments[1].id);
+        assert_eq!(outcome.report.created.comments, 2);
+        assert_eq!(outcome.report.existing_skipped.comments, 0);
+    }
+
+    #[test]
     fn an_empty_comment_text_is_dropped() {
         let records = [record(
             "bd-aaa",
@@ -4614,6 +4737,56 @@ mod tests {
         assert_eq!(label_shape_reason("Wisp", &note.id, "bd"), None);
         assert!(note.labels.contains(&"bd-id:bd-wisp-ddt".to_string()));
         assert_eq!(outcome.report.created.wisps, 1);
+    }
+
+    #[test]
+    fn a_repeated_wisp_record_is_skipped_once() {
+        let wisp = record(
+            "bd-wisp-ddt",
+            &[("title", s("eph")), ("ephemeral", json!(true))],
+        );
+        let outcome = plan_of(&[wisp.clone(), wisp], &StoreState::default(), false);
+        assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.report.created.wisps, 1);
+        assert_eq!(outcome.report.existing_skipped.wisps, 1);
+        assert!(outcome.notes[0]
+            .labels
+            .contains(&"bd-id:bd-wisp-ddt".to_string()));
+    }
+
+    #[test]
+    fn a_wisp_dependency_on_a_gate_counts_as_wisp_and_leaves_the_gate_orphan() {
+        let records = [
+            record("bd-g", &[("title", s("Gate")), ("await_type", s("human"))]),
+            record(
+                "bd-wisp-ddt",
+                &[
+                    ("title", s("Wisp")),
+                    ("ephemeral", json!(true)),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-wisp-ddt",
+                            "depends_on_id": "bd-g",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.report.dropped.edges.wisp, 1);
+        assert_eq!(
+            outcome.report.skipped.orphan_gates,
+            vec!["bd-g".to_string()]
+        );
+        assert_eq!(outcome.report.created.gates, 0);
+        assert_eq!(outcome.report.created.edges.blocks, 0);
+        assert!(outcome.edges.is_empty());
+        assert!(outcome.gates.is_empty());
     }
 
     #[test]
@@ -4935,28 +5108,23 @@ mod tests {
         ];
         let state = StoreState::default();
 
-        let skip_invalid = false;
-        let blocked_plan = plan_of(&records, &state, skip_invalid);
+        let blocked_plan = plan_of(&records, &state, false);
         assert_eq!(blocked_plan.report.problems.len(), 1);
-        let outcome = ConversionOutcome {
-            report: blocked_plan.report.clone(),
-            blocked: !blocked_plan.report.problems.is_empty() && !skip_invalid,
-        };
-        assert!(outcome.blocked);
+        assert!(blocked_plan.blocked);
         assert_eq!(blocked_plan.notes.len(), 1);
         assert_eq!(blocked_plan.notes[0].id, "bd-aaa");
         assert!(blocked_plan.notes.iter().all(|note| note.id != "bd-bbb"));
 
-        let skip_invalid = true;
-        let skipped_plan = plan_of(&records, &state, skip_invalid);
+        let skipped_plan = plan_of(&records, &state, true);
         assert_eq!(skipped_plan.report.problems.len(), 1);
-        let outcome = ConversionOutcome {
-            report: skipped_plan.report.clone(),
-            blocked: !skipped_plan.report.problems.is_empty() && !skip_invalid,
-        };
-        assert!(!outcome.blocked);
+        assert!(!skipped_plan.blocked);
         assert_eq!(skipped_plan.notes.len(), 1);
         assert_eq!(skipped_plan.notes[0].id, "bd-aaa");
+
+        // No problems: neither mode is blocked.
+        let clean = [record("bd-aaa", &[("title", s("Good"))])];
+        assert!(!plan_of(&clean, &state, false).blocked);
+        assert!(!plan_of(&clean, &state, true).blocked);
     }
 
     #[test]

@@ -54,7 +54,7 @@ Problems:
 
 | Code | Condition |
 |---|---|
-| `bad_id` | The id fails the same shape check `doctor` and `sync` validation use (`label_shape_reason`), including the store prefix check and the validation hash floor of 3 (section 3a). Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. Preflight and `doctor` must never disagree. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). |
+| `bad_id` | The id fails the same shape check `doctor` and `sync` validation use (`label_shape_reason`), including the store prefix check and the validation hash floor of 3 (section 3a). Applies to Issue-classified records only (the ids that are kept); a wisp's or gate's bd id never fails. Preflight and `doctor` must never disagree. The report names the prefixes found among those records and the store's prefix, so the fix is visible: run the conversion into a store created with the bd prefix (`rbd init --prefix <p>`). A memory line whose key is invalid and whose text has no word to derive a key from is also a `bad_id` problem. |
 | `duplicate_id` | The same id twice in the input. |
 | `bad_priority` | Priority outside 0 to 4. |
 | `bad_timestamp` | `created_at` missing or unparsable. |
@@ -83,7 +83,7 @@ Mapping:
 | `type` | `issue_type` | `task`, `bug`, `feature`, `epic`, `chore` kept. Empty becomes `task`. Any other value (`decision`, `spike`, `story`, `milestone`, ...) becomes `task` plus the label `bd-type:<value>`. |
 | `priority` | `priority` | Same number, 0 to 4. |
 | `assignee` | `assignee` | Copied. |
-| `labels` | `labels` | Copied, in order, deduplicated, plus the labels added by this section. A label rbd would refuse (its normal label validation) is dropped and counted under `dropped.labels`. |
+| `labels` | `labels` | Copied, then deduplicated and sorted (the way `create` stores them), plus the labels added by this section. A label rbd would refuse (its normal label validation) is dropped and counted under `dropped.labels`. |
 | `created_at`, `updated_at`, `closed_at`, `close_reason` | same | Preserved as in bd. A `closed` issue with no `closed_at` gets `updated_at`. |
 | `created_by` | `created_by` | Copied; absent stays absent. |
 | `external_ref` | `external_ref` | Copied. |
@@ -127,8 +127,8 @@ Each created edge carries `created_at` and `created_by` from the bd dependency (
 
 Edge rules, applied in this order; a dropped edge is counted with its reason under `dropped.edges`:
 
-1. **Dangling**: either endpoint is not a converted Issue (skipped infra, preflight-dropped, a gate, or a wisp). Dropped. Exception: an edge whose `depends_on_id` is a bd **gate** issue is the gate attachment (section 6), not an edge.
-2. **Wisp endpoint**: wisps carry no edges. Dropped.
+1. **Wisp endpoint**: wisps carry no edges. Dropped.
+2. **Dangling**: either endpoint is not a converted Issue (skipped infra, preflight-dropped, a gate, or a wisp). Dropped. Exception: an edge whose `depends_on_id` is a bd **gate** issue is the gate attachment (section 6), not an edge.
 3. **Second parent**: an issue has at most one `PARENT_OF` parent. When bd has several `parent-child` edges for one child, the kept parent follows `validate_store` rule 4 so a converted store never trips it at sync: for a dotted child id (`<parent>.<n>`) the parent named by the id wins when it is among the edges; otherwise the earliest `created_at` (ties: smaller `depends_on_id`) wins. The other edges become `RELATED` with `bd_type` `parent-child`, counted under `notes.extra_parent`.
 4. **Cycle**: the `BLOCKS`/`WAITS_FOR`/`PARENT_OF` edges are added in `created_at` order (ties by ids). An edge that would close a cycle in the blocking relation, or a `PARENT_OF` cycle, becomes `RELATED` with `bd_type` set and is counted under `notes.cycle_downgraded`, with the edge named in the report. The blocking relation was supposed to be acyclic in bd; this keeps a damaged store from importing a deadlock.
 5. **Self edge**: dropped.
