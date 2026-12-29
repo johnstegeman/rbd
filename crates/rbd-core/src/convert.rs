@@ -2384,7 +2384,11 @@ pub fn read_input(input: &ConvertInput) -> Result<(String, &'static str)> {
         ConvertInput::Bd { dir } => Ok((run_bd_export(dir)?, "bd_export")),
         ConvertInput::File(path) => {
             let bytes = std::fs::read(path).map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => {
+                // Only a file that is really gone is exit 3. Windows reports a
+                // directory read as NotFound too, so check that the path does
+                // not exist: a directory, or any other existing path that
+                // cannot be read, is exit 1 with path and OS error in details.
+                std::io::ErrorKind::NotFound if !path.exists() => {
                     Error::NotFound(format!("{} not found", path.display()))
                 }
                 _ => Error::Unexpected(format!("cannot read {}: {err}", path.display()))
