@@ -428,8 +428,15 @@ fn closing_a_gated_issue_hides_its_pending_gate_and_reopen_brings_it_back() {
     assert_eq!(listed_gate_ids(&f, &cwd, &["--all", &issue]), both);
 
     // Closing the issue hides its pending gate from the default list; `--all`
-    // still lists every gate.
-    run_as(&f, &cwd, &["close", &issue, "--reason", "done"], "ada").ok();
+    // still lists every gate. The pending gate makes plain `close` refuse, so
+    // the close goes through `--force` (ADR 0016).
+    run_as(
+        &f,
+        &cwd,
+        &["close", &issue, "--reason", "done", "--force"],
+        "ada",
+    )
+    .ok();
     assert!(
         listed_gate_ids(&f, &cwd, &[]).is_empty(),
         "a pending gate on a closed issue is not listed"
@@ -618,7 +625,15 @@ fn gate_resolve_reports_not_ready_for_a_closed_issue() {
         .as_str()
         .expect("gate id")
         .to_string();
-    run_as(&f, &cwd, &["close", &issue, "--reason", "done"], "ada").ok();
+    // The pending gate makes plain `close` refuse; `--force` leaves the gate
+    // pending (ADR 0016).
+    run_as(
+        &f,
+        &cwd,
+        &["close", &issue, "--reason", "done", "--force"],
+        "ada",
+    )
+    .ok();
 
     let run = run_as(&f, &cwd, &["--json", "gate", "resolve", &gate_id], "ada");
     run.ok();

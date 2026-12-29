@@ -129,7 +129,7 @@ pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json
     let args: CloseArgs = args::parse(value.as_object())?;
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::close_issue(conn, &args.id, args.reason.as_deref(), &now)
+        rbd_core::close_issue(conn, &args.id, args.reason.as_deref(), false, &now)
     })?;
     serialize(&digest)
 }

@@ -376,9 +376,10 @@ fn blocked_by_and_parent_are_filled_in_every_digest_command() {
     let shown = rbd_core::with_store_read(&data, |conn| rbd_core::show_issue(conn, &b, false))
         .expect("show");
     assert_eq!(shown.blocked_by, vec![a.clone()]);
-    let closed =
-        rbd_core::with_store_write(&data, |conn| rbd_core::close_issue(conn, &b, None, now2))
-            .expect("close b");
+    let closed = rbd_core::with_store_write(&data, |conn| {
+        rbd_core::close_issue_unchecked(conn, &b, None, now2)
+    })
+    .expect("close b");
     assert_eq!(closed.blocked_by, Vec::<String>::new());
     let updated = rbd_core::with_store_write(&data, |conn| {
         rbd_core::update_issue(

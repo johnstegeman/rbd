@@ -3,8 +3,8 @@
 mod common;
 use common::{build_graph, temp_data, Graph};
 use rbd_core::{
-    close_issue, create_issue, dep_add, dep_list, dep_remove, parent_edges, show_issue,
-    with_store_read, with_store_write, DepEdge, EdgeRef, NewIssue,
+    close_issue, close_issue_unchecked, create_issue, dep_add, dep_list, dep_remove, parent_edges,
+    show_issue, with_store_read, with_store_write, DepEdge, EdgeRef, NewIssue,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ fn dep_add_reports_changed_false_for_an_existing_edge() {
 fn dep_add_and_dep_rm_work_on_closed_issues() {
     let data = temp_data("dep-closed");
     let (a, b) = create_two(&data, NOW);
-    with_store_write(&data, |conn| close_issue(conn, &b, None, NOW)).expect("close b");
+    with_store_write(&data, |conn| close_issue_unchecked(conn, &b, None, NOW)).expect("close b");
 
     let added = with_store_write(&data, |conn| {
         dep_add(conn, &a, "blocks", &b, "tester", NOW2)
@@ -146,7 +146,7 @@ fn dep_add_and_dep_rm_work_on_closed_issues() {
 fn a_second_add_of_an_existing_edge_on_a_closed_issue_is_a_noop() {
     let data = temp_data("dep-closed-noop");
     let (a, b) = create_two(&data, NOW);
-    with_store_write(&data, |conn| close_issue(conn, &a, None, NOW)).expect("close a");
+    with_store_write(&data, |conn| close_issue(conn, &a, None, false, NOW)).expect("close a");
 
     let first = with_store_write(&data, |conn| {
         dep_add(conn, &a, "blocks", &b, "tester", NOW2)

@@ -167,13 +167,17 @@ enum Command {
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
     },
-    /// Close an issue (a closed issue is a no-op success).
+    /// Close an issue (a closed issue is a no-op success); blocked or
+    /// gate-held issues are refused unless --force is given.
     Close {
         /// The issue id.
         id: String,
         /// Why the issue is closed.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
+        /// Close even when the issue is blocked or held by a pending gate.
+        #[arg(long)]
+        force: bool,
     },
     /// Reopen a closed issue.
     Reopen {
@@ -586,7 +590,7 @@ fn run() -> Result<u8, Error> {
                 external_ref: external_ref.clone(),
             },
         ),
-        Some(Command::Close { id, reason }) => cmd_close(&cli, id, reason.clone()),
+        Some(Command::Close { id, reason, force }) => cmd_close(&cli, id, reason.clone(), *force),
         Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
         Some(Command::Claim { id }) => cmd_claim(&cli, id),
         Some(Command::Release { id, force }) => cmd_release(&cli, id, *force),
@@ -951,11 +955,11 @@ fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
 }
 
 /// `rbd close`: one transaction; closing a closed issue writes nothing.
-fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<u8, Error> {
+fn cmd_close(cli: &Cli, id: &str, reason: Option<String>, force: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let digest = with_store_write(&where_out.data, |conn| {
-        close_issue(conn, id, reason.as_deref(), &now)
+        close_issue(conn, id, reason.as_deref(), force, &now)
     })?;
     if cli.json {
         println!("{}", Envelope::success(&digest).to_json());

@@ -1092,10 +1092,48 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
 
 // --- close / reopen --------------------------------------------------------
 
-/// Close an issue: set `status`, `closed_at` and `updated_at`, and
-/// `close_reason` when given. The claim fields stay. Closing an already
-/// closed issue is an idempotent no-op: success, `updated_at` untouched.
-pub fn close_issue(
+/// The result of a close: the digests that closed, the refusals and a
+/// warning for each closed issue that still has open children (ADR 0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloseBatch {
+    pub closed: Vec<Digest>,
+    pub refused: Vec<Refusal>,
+    pub warnings: Vec<CloseWarning>,
+}
+
+/// One id the close guard refused: the open `BLOCKS` blockers and the
+/// pending gates that held it. Both keys are always present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refusal {
+    pub id: String,
+    pub blockers: Vec<String>,
+    pub gates: Vec<GateRefusal>,
+}
+
+/// One pending gate in a refusal: its id, its type (`type` in JSON) and its
+/// reason, `null` when unset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateRefusal {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub reason: Option<String>,
+}
+
+/// One warning: a closed issue that still has open children, which close with
+/// it instead of refusing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloseWarning {
+    pub id: String,
+    pub children: Vec<String>,
+}
+
+/// Close an issue without the guard: set `status`, `closed_at` and
+/// `updated_at`, and `close_reason` when given. The claim fields stay.
+/// Closing an already closed issue is an idempotent no-op: success,
+/// `updated_at` untouched. This is the unguarded core close (ADR 0016):
+/// internal callers use this and the CLI and MCP call [`close_issue`].
+pub fn close_issue_unchecked(
     conn: &mut Connection,
     id: &str,
     reason: Option<&str>,
@@ -1123,6 +1161,146 @@ pub fn close_issue(
     let cypher = format!("MATCH (i:Issue {{name: $id}}) SET {}", set.join(", "));
     run(conn, &cypher, bound)?;
     read_digest(conn, &id)
+}
+
+/// The open direct `BLOCKS` blockers of `id`, sorted by id.
+fn close_blockers(conn: &mut Connection, id: &str) -> Result<Vec<String>> {
+    let rows = run(
+        conn,
+        "MATCH (b:Issue)-[:BLOCKS]->(i:Issue {name: $id}) WHERE b.status <> 'closed' \
+         RETURN b.name ORDER BY b.name",
+        params(&[("id", text(id))]),
+    )?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(opt_str))
+        .collect())
+}
+
+/// The pending gates of `id` (`state <> 'passed'`), sorted by id.
+fn close_gates(conn: &mut Connection, id: &str) -> Result<Vec<GateRefusal>> {
+    let rows = run(
+        conn,
+        "MATCH (g:Gate)-[:GATES]->(i:Issue {name: $id}) WHERE g.state <> 'passed' \
+         RETURN g.name, g.type, g.reason ORDER BY g.name",
+        params(&[("id", text(id))]),
+    )?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let id = row.first().and_then(opt_str)?;
+            Some(GateRefusal {
+                id,
+                type_: row.get(1).and_then(opt_str).unwrap_or_default(),
+                reason: row.get(2).and_then(opt_str),
+            })
+        })
+        .collect())
+}
+
+/// The open direct children of `id`, sorted by id.
+fn open_children(conn: &mut Connection, id: &str) -> Result<Vec<String>> {
+    let rows = run(
+        conn,
+        "MATCH (i:Issue {name: $id})-[:PARENT_OF]->(c:Issue) WHERE c.status <> 'closed' \
+         RETURN c.name ORDER BY c.name",
+        params(&[("id", text(id))]),
+    )?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(opt_str))
+        .collect())
+}
+
+/// The close guard's refusal message (ADR 0016): each clause is omitted when
+/// its list is empty.
+fn blocked_message(id: &str, blockers: &[String], gates: &[GateRefusal]) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    if !blockers.is_empty() {
+        clauses.push(format!("blocked by [{}]", blockers.join(" ")));
+    }
+    if !gates.is_empty() {
+        let gate_ids: Vec<&str> = gates.iter().map(|gate| gate.id.as_str()).collect();
+        clauses.push(format!("held by gate [{}]", gate_ids.join(" ")));
+    }
+    format!(
+        "cannot close blocked issue {id}: {} (use --force to override)",
+        clauses.join(", ")
+    )
+}
+
+/// The guarded close of one issue as a one-entry [`CloseBatch`]: the guard
+/// runs, the write goes through [`close_issue_unchecked`], and an open child
+/// becomes a [`CloseWarning`]. A refused id is [`Error::Blocked`] carrying
+/// the exit-4 `details`; an already closed id is in `closed` with no write
+/// and no warning.
+fn guarded_close(
+    conn: &mut Connection,
+    id: &str,
+    reason: Option<&str>,
+    force: bool,
+    now: &str,
+) -> Result<CloseBatch> {
+    let id = resolve_issue_id(conn, id, IdMode::Write)?;
+    if read_status(conn, &id)? == "closed" {
+        let digest = read_digest(conn, &id)?;
+        return Ok(CloseBatch {
+            closed: vec![digest],
+            refused: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    if !force {
+        let blockers = close_blockers(conn, &id)?;
+        let gates = close_gates(conn, &id)?;
+        if !blockers.is_empty() || !gates.is_empty() {
+            return Err(
+                Error::Blocked(blocked_message(&id, &blockers, &gates)).with_details(
+                    serde_json::json!({
+                        "closed": [],
+                        "refused": [Refusal {
+                            id: id.clone(),
+                            blockers,
+                            gates,
+                        }],
+                    }),
+                ),
+            );
+        }
+    }
+    let digest = close_issue_unchecked(conn, &id, reason, now)?;
+    let children = open_children(conn, &id)?;
+    let warnings = if children.is_empty() {
+        Vec::new()
+    } else {
+        vec![CloseWarning {
+            id: id.clone(),
+            children,
+        }]
+    };
+    Ok(CloseBatch {
+        closed: vec![digest],
+        refused: Vec::new(),
+        warnings,
+    })
+}
+
+/// Close an issue, refusing when the close guard holds (ADR 0016): an open
+/// direct `BLOCKS` blocker or a pending gate (any non-closed status) is
+/// `Error::Blocked` (exit 4) unless `force` is true. Closing an already
+/// closed issue is an idempotent no-op: success, `updated_at` untouched.
+pub fn close_issue(
+    conn: &mut Connection,
+    id: &str,
+    reason: Option<&str>,
+    force: bool,
+    now: &str,
+) -> Result<Digest> {
+    let mut batch = guarded_close(conn, id, reason, force, now)?;
+    Ok(batch.closed.remove(0))
 }
 
 /// Reopen a closed issue: status back to `open`, and clear `closed_at`,
@@ -1328,5 +1506,93 @@ mod tests {
             value.get("wisp").is_none(),
             "issue rows omit the wisp marker"
         );
+    }
+
+    /// A fresh store directory's `data` dir, unique per call.
+    fn temp_data(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rbd-issues-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp vault");
+        data
+    }
+
+    #[test]
+    fn open_children_close_with_a_warning() {
+        let data = temp_data("close-warning");
+        let now = "2026-12-22T17:52:01.123Z";
+        let later = "2026-12-22T17:52:02.000Z";
+        let (parent, child) = crate::with_store_write(&data, |conn| {
+            let parent = create_issue(
+                conn,
+                &NewIssue {
+                    title: "Parent".into(),
+                    ..NewIssue::default()
+                },
+                "rbd",
+                "tester",
+                now,
+            )?
+            .id;
+            let child = create_issue(
+                conn,
+                &NewIssue {
+                    title: "Child".into(),
+                    parent: Some(parent.clone()),
+                    ..NewIssue::default()
+                },
+                "rbd",
+                "tester",
+                now,
+            )?
+            .id;
+            Ok::<_, Error>((parent, child))
+        })
+        .expect("seed a parent and its open child");
+
+        let batch = crate::with_store_write(&data, |conn| {
+            guarded_close(conn, &parent, None, false, later)
+        })
+        .expect("an issue with open children closes");
+        assert_eq!(batch.closed.len(), 1);
+        assert_eq!(batch.closed[0].status, "closed");
+        assert!(batch.refused.is_empty());
+        assert_eq!(
+            batch.warnings,
+            vec![CloseWarning {
+                id: parent.clone(),
+                children: vec![child.clone()],
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&batch.warnings).unwrap(),
+            serde_json::json!([{"id": parent, "children": [child]}]),
+            "a warning serializes with the id and children keys"
+        );
+
+        // An issue with an open ancestor warns about nothing: ancestors are not
+        // children (ADR 0016).
+        let grandchild = crate::with_store_write(&data, |conn| {
+            create_issue(
+                conn,
+                &NewIssue {
+                    title: "Grandparent".into(),
+                    parent: Some(child.clone()),
+                    ..NewIssue::default()
+                },
+                "rbd",
+                "tester",
+                later,
+            )
+        })
+        .expect("seed a grandchild")
+        .id;
+        let batch = crate::with_store_write(&data, |conn| {
+            guarded_close(conn, &grandchild, None, false, later)
+        })
+        .expect("an issue with an open ancestor closes");
+        assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

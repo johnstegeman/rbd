@@ -144,7 +144,7 @@ fn seed_golden_store(f: &Fixture) {
         rbd_core::claim_issue(conn, "rbd-iiii", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-hhhh", Some("owner review"), "human", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-ffff", None, "human", "ada", AT)?;
-        rbd_core::close_issue(conn, "rbd-ffff", Some("done"), AT)?;
+        rbd_core::close_issue_unchecked(conn, "rbd-ffff", Some("done"), AT)?;
 
         // Two memories: newest `updated_at` first; the first has a newline that
         // `prime` collapses to a space.

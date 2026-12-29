@@ -146,7 +146,7 @@ fn label_filter_truth_table() {
         // rows combining labels with status or type by AND have something to
         // return instead of only proving that nothing matches.
         let closed_x = seed("E", &["x"])?;
-        close_issue(conn, &closed_x, Some("done"), NOW)?;
+        close_issue(conn, &closed_x, Some("done"), false, NOW)?;
         let bug_x = create_issue(
             conn,
             &NewIssue {
