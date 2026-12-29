@@ -205,9 +205,15 @@ async fn read_tools_return_cli_shapes() {
             "assignee",
             "parent",
             "blocked_by",
+            "labels",
+            "updated_at",
         ] {
             assert!(digest.get(key).is_some(), "digest missing {key}: {digest}");
         }
+        assert!(
+            digest.get("wisp").is_none(),
+            "an issue row omits the wisp marker: {digest}"
+        );
     }
 
     let blocked = data(&call(&client, "blocked", json!({})).await);

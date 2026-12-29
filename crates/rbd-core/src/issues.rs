@@ -58,6 +58,16 @@ pub struct Digest {
     pub assignee: Option<String>,
     pub parent: Option<String>,
     pub blocked_by: Vec<String>,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+    /// True only on a wisp row of a merged listing; issue rows omit it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub wisp: bool,
+}
+
+/// The `skip_serializing_if` predicate for [`Digest::wisp`].
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One side of an edge type: outgoing and incoming entries, with the target's
@@ -622,6 +632,9 @@ pub fn create_issue(
         assignee: None,
         parent: resolved_parent,
         blocked_by: Vec::new(),
+        labels,
+        updated_at: now.to_string(),
+        wisp: false,
     })
 }
 
@@ -774,7 +787,7 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     let rows = run(
         conn,
         "MATCH (i:Issue) RETURN i.name, i.title, i.status, i.priority, i.type, \
-         i.assignee, i.created_at, i.labels",
+         i.assignee, i.created_at, i.labels, i.updated_at",
         BTreeMap::new(),
     )?;
 
@@ -804,8 +817,9 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
                 continue;
             }
         }
+        let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
+        labels.sort();
         if let Some(label) = &filter.label {
-            let labels = row.get(7).map(list_of_strings).unwrap_or_default();
             if !labels.iter().any(|value| value == label) {
                 continue;
             }
@@ -820,6 +834,9 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
             assignee,
             parent: None,
             blocked_by: Vec::new(),
+            labels,
+            updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
+            wisp: false,
         };
         picked.push((priority, created_at, digest));
     }
@@ -1078,7 +1095,8 @@ fn read_status(conn: &mut Connection, id: &str) -> Result<String> {
 pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
     let rows = run(
         conn,
-        "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, i.assignee",
+        "MATCH (i:Issue {name: $id}) RETURN i.title, i.status, i.priority, i.type, \
+         i.assignee, i.labels, i.updated_at",
         params(&[("id", text(id))]),
     )?;
     let row = rows
@@ -1099,6 +1117,13 @@ pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         assignee: row.get(4).and_then(opt_str),
         parent: parents.get(id).cloned(),
         blocked_by: blocked_by.get(id).cloned().unwrap_or_default(),
+        labels: {
+            let mut labels = row.get(5).map(list_of_strings).unwrap_or_default();
+            labels.sort();
+            labels
+        },
+        updated_at: row.get(6).and_then(opt_str).unwrap_or_default(),
+        wisp: false,
     })
 }
 
@@ -1224,12 +1249,21 @@ mod tests {
             assignee: None,
             parent: None,
             blocked_by: Vec::new(),
+            labels: vec!["alpha".into()],
+            updated_at: "2026-12-22T17:52:01.123Z".into(),
+            wisp: false,
         };
         let value = serde_json::to_value(&digest).unwrap();
         assert_eq!(value["type"], "task");
         assert!(value.get("parent").is_some());
         assert_eq!(value["parent"], serde_json::Value::Null);
         assert_eq!(value["blocked_by"], serde_json::json!([]));
+        assert_eq!(value["labels"], serde_json::json!(["alpha"]));
+        assert_eq!(value["updated_at"], "2026-12-22T17:52:01.123Z");
         assert!(value.get("type_").is_none());
+        assert!(
+            value.get("wisp").is_none(),
+            "issue rows omit the wisp marker"
+        );
     }
 }

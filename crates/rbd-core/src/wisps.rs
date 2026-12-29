@@ -130,6 +130,9 @@ pub fn create_wisp(
         assignee: None,
         parent: None,
         blocked_by: Vec::new(),
+        labels,
+        updated_at: now.to_string(),
+        wisp: false,
     })
 }
 
@@ -139,7 +142,7 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
     let rows = run(
         conn,
         "MATCH (w:Wisp) RETURN w.name, w.title, w.status, w.priority, w.type, w.assignee, \
-         w.created_at",
+         w.created_at, w.labels, w.updated_at",
         BTreeMap::new(),
     )?;
     let mut picked: Vec<(i64, String, Digest)> = Vec::new();
@@ -150,6 +153,8 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
         }
         let priority = row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY);
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
+        let mut labels = row.get(7).map(list_of_strings).unwrap_or_default();
+        labels.sort();
         let digest = Digest {
             id: row.first().and_then(opt_str).unwrap_or_default(),
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
@@ -162,6 +167,9 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
             assignee: row.get(5).and_then(opt_str),
             parent: None,
             blocked_by: Vec::new(),
+            labels,
+            updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
+            wisp: false,
         };
         picked.push((priority, created_at, digest));
     }
@@ -506,7 +514,8 @@ fn read_wisp_status(conn: &mut Connection, id: &str) -> Result<String> {
 fn read_wisp_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
     let rows = run(
         conn,
-        "MATCH (w:Wisp {name: $id}) RETURN w.title, w.status, w.priority, w.type, w.assignee",
+        "MATCH (w:Wisp {name: $id}) RETURN w.title, w.status, w.priority, w.type, w.assignee, \
+         w.labels, w.updated_at",
         params(&[("id", text(id))]),
     )?;
     let row = rows
@@ -525,6 +534,13 @@ fn read_wisp_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         assignee: row.get(4).and_then(opt_str),
         parent: None,
         blocked_by: Vec::new(),
+        labels: {
+            let mut labels = row.get(5).map(list_of_strings).unwrap_or_default();
+            labels.sort();
+            labels
+        },
+        updated_at: row.get(6).and_then(opt_str).unwrap_or_default(),
+        wisp: false,
     })
 }
 

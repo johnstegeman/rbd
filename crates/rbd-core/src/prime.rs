@@ -462,6 +462,9 @@ mod tests {
             assignee: None,
             parent: None,
             blocked_by: Vec::new(),
+            labels: Vec::new(),
+            updated_at: "2026-12-22T17:52:01.123Z".to_string(),
+            wisp: false,
         }
     }
 
