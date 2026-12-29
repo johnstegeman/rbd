@@ -14,13 +14,13 @@ use rbd_core::{
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
-    resolve_gate, resolve_store, resolve_wisp_id, run_merge_driver, show_issue, show_wisp, stats,
-    structural_shape_reason, sync_dry_run, sync_store, update_gate_metadata, update_issue, wisp_gc,
-    with_store_read, with_store_write, Comment, ConflictRecord, ConversionReport, ConvertInput,
-    ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
-    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
-    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
-    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
+    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
+    ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
+    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
+    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
+    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -977,63 +977,25 @@ fn parse_metadata_flags(raw: &[String]) -> Result<Vec<(String, String)>, Error> 
         .collect()
 }
 
-/// True when an update carries metadata flags and no other field: the only
-/// change a gate id accepts (ADR 0016).
-fn metadata_only_update(update: &IssueUpdate) -> bool {
-    let metadata_only = IssueUpdate {
-        id: update.id.clone(),
-        set_metadata: update.set_metadata.clone(),
-        remove_metadata: update.remove_metadata.clone(),
-        ..IssueUpdate::default()
-    };
-    *update == metadata_only
-}
-
-/// What `rbd update` changed: an issue digest, or a gate row when the id is a
-/// gate and only metadata flags were given.
-enum Updated {
-    Issue(Digest),
-    Gate(Gate),
-}
-
-/// `rbd update`: one transaction. A gate id accepts metadata flags only and
-/// returns the gate row; a wisp id refuses metadata flags; any other id is an
-/// issue and returns its digest.
+/// `rbd update`: one transaction, routed by id shape in `rbd-core`
+/// ([`update_routed`]). A gate id accepts metadata flags only and returns the
+/// gate row; a wisp id refuses metadata flags; any other id is an issue and
+/// returns its digest.
 fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
-    let updated = with_store_write(&where_out.data, |conn| {
-        if structural_shape_reason("Gate", &update.id).is_none() {
-            if !metadata_only_update(&update) {
-                return Err(Error::Usage(format!(
-                    "gate {} takes metadata only",
-                    update.id
-                )));
-            }
-            let gate = update_gate_metadata(
-                conn,
-                &update.id,
-                &update.set_metadata,
-                &update.remove_metadata,
-                &now,
-            )?;
-            return Ok(Updated::Gate(gate));
-        }
-        if metadata_given && resolve_wisp_id(conn, &update.id, &where_out.prefix).is_ok() {
-            return Err(Error::Usage("wisps have no metadata".to_string()));
-        }
-        Ok(Updated::Issue(update_issue(conn, &update, &now)?))
+    let outcome = with_store_write(&where_out.data, |conn| {
+        update_routed(conn, &update, &where_out.prefix, &now)
     })?;
-    match &updated {
-        Updated::Issue(digest) => {
+    match &outcome {
+        UpdateOutcome::Issue(digest) => {
             if cli.json {
                 println!("{}", Envelope::success(digest).to_json());
             } else {
                 println!("updated {}", digest.id);
             }
         }
-        Updated::Gate(gate) => {
+        UpdateOutcome::Gate(gate) => {
             if cli.json {
                 println!("{}", Envelope::success(gate).to_json());
             } else {

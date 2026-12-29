@@ -130,45 +130,13 @@ pub fn update(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         remove_metadata: args.remove_metadata.unwrap_or_default(),
     };
     let now = rbd_core::now_rfc3339_millis();
-    let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
     rbd_core::with_store_write(&state.workspace.data, |conn| {
-        // A gate id takes metadata flags only and returns the gate row.
-        if rbd_core::structural_shape_reason("Gate", &update.id).is_none() {
-            if !is_metadata_only(&update) {
-                return Err(Error::Usage(format!(
-                    "gate {} takes metadata only",
-                    update.id
-                )));
-            }
-            let gate = rbd_core::update_gate_metadata(
-                conn,
-                &update.id,
-                &update.set_metadata,
-                &update.remove_metadata,
-                &now,
-            )?;
-            return serialize(&gate);
+        let outcome = rbd_core::update_routed(conn, &update, &state.workspace.prefix, &now)?;
+        match &outcome {
+            rbd_core::UpdateOutcome::Issue(digest) => serialize(digest),
+            rbd_core::UpdateOutcome::Gate(gate) => serialize(gate),
         }
-        // Wisps have no metadata.
-        if metadata_given
-            && rbd_core::resolve_wisp_id(conn, &update.id, &state.workspace.prefix).is_ok()
-        {
-            return Err(Error::Usage("wisps have no metadata".to_string()));
-        }
-        serialize(&rbd_core::update_issue(conn, &update, &now)?)
     })
-}
-
-/// True when an update carries metadata flags and no other field: the only
-/// change a gate id accepts (ADR 0016).
-fn is_metadata_only(update: &IssueUpdate) -> bool {
-    let metadata_only = IssueUpdate {
-        id: update.id.clone(),
-        set_metadata: update.set_metadata.clone(),
-        remove_metadata: update.remove_metadata.clone(),
-        ..IssueUpdate::default()
-    };
-    *update == metadata_only
 }
 
 pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {

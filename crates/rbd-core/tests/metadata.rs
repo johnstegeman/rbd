@@ -11,8 +11,8 @@ use common::{fresh, params, text};
 use rbd_core::metadata::{self, MAX_KEYS, MAX_KEY_BYTES, MAX_VALUE_BYTES};
 use rbd_core::{
     add_gate, create_issue, create_wisp, list_gates, list_issues, resolve_gate, show_issue,
-    update_gate_metadata, update_issue, with_store_read, with_store_write, Error, IssueUpdate,
-    ListFilter, NewIssue,
+    update_gate_metadata, update_issue, update_routed, with_store_read, with_store_write, Error,
+    IssueUpdate, ListFilter, NewIssue, UpdateOutcome,
 };
 
 const AT: &str = "2026-12-29T12:00:00.000Z";
@@ -620,5 +620,131 @@ fn wisps_refuse_metadata() {
     assert!(matches!(err, Error::Usage(_)), "{err:?}");
     assert_eq!(err.exit_code(), 2);
     assert_eq!(err.message(), "wisps have no metadata");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_on_a_gate_id_touches_metadata_only() {
+    let data = fresh("metadata-routed-gate");
+    let gate_id = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("held by a gate"), "rbd", "tester", AT)?;
+        let gate = add_gate(conn, &issue.id, Some("review"), "human", "tester", AT)?;
+        let outcome = update_routed(
+            conn,
+            &IssueUpdate {
+                id: gate.id.clone(),
+                set_metadata: set(&[("review.verdict", "done")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )?;
+        match outcome {
+            UpdateOutcome::Gate(gate) => {
+                assert_eq!(
+                    gate.metadata.get("review.verdict").map(String::as_str),
+                    Some("done")
+                );
+                Ok(gate.id)
+            }
+            other => panic!("expected a gate row, got {other:?}"),
+        }
+    })
+    .expect("a gate id routes to update_gate_metadata");
+    with_store_read(&data, |conn| {
+        let gates = list_gates(conn, None, true)?;
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0].id, gate_id);
+        assert_eq!(
+            gates[0].metadata.get("review.verdict").map(String::as_str),
+            Some("done")
+        );
+        Ok(())
+    })
+    .expect("the gate row carries the metadata");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_on_a_gate_id_refuses_a_non_metadata_field() {
+    let data = fresh("metadata-routed-gate-title");
+    let err = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("held by a gate"), "rbd", "tester", AT)?;
+        let gate = add_gate(conn, &issue.id, Some("review"), "human", "tester", AT)?;
+        update_routed(
+            conn,
+            &IssueUpdate {
+                id: gate.id,
+                title: Some("x".to_string()),
+                set_metadata: set(&[("review.verdict", "done")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Usage(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.message().starts_with("gate gate-"), "{}", err.message());
+    assert!(
+        err.message().ends_with(" takes metadata only"),
+        "{}",
+        err.message()
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_on_a_wisp_id_refuses_metadata() {
+    let data = fresh("metadata-routed-wisp");
+    let err = with_store_write(&data, |conn| {
+        let wisp = create_wisp(conn, &new_issue("a wisp"), "rbd", "tester", AT)?;
+        update_routed(
+            conn,
+            &IssueUpdate {
+                id: wisp.id,
+                set_metadata: set(&[("cost.total", "0.12")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Usage(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.message(), "wisps have no metadata");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_on_an_issue_id_returns_its_digest() {
+    let data = fresh("metadata-routed-issue");
+    let id = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("ordinary issue"), "rbd", "tester", AT)?;
+        let outcome = update_routed(
+            conn,
+            &IssueUpdate {
+                id: issue.id.clone(),
+                set_metadata: set(&[("cost.total", "0.12")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )?;
+        match outcome {
+            UpdateOutcome::Issue(digest) => {
+                assert_eq!(digest.id, issue.id);
+                Ok(digest.id)
+            }
+            other => panic!("expected an issue digest, got {other:?}"),
+        }
+    })
+    .expect("an issue id routes to update_issue");
+    assert_eq!(
+        shown_metadata(&data, &id),
+        BTreeMap::from([("cost.total".to_string(), "0.12".to_string())])
+    );
     let _ = std::fs::remove_dir_all(&data);
 }

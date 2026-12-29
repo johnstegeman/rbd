@@ -1143,6 +1143,64 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
     read_digest(conn, &id)
 }
 
+/// What [`update_routed`] changed: an issue digest, or a gate row when the
+/// id is a gate id and only metadata flags were given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Issue(Digest),
+    Gate(crate::gates::Gate),
+}
+
+/// True when an update carries metadata flags and no other field: the only
+/// change a gate id accepts (ADR 0016).
+fn metadata_only(update: &IssueUpdate) -> bool {
+    update.title.is_none()
+        && update.description.is_none()
+        && update.design.is_none()
+        && update.acceptance.is_none()
+        && update.notes.is_none()
+        && update.status.is_none()
+        && update.priority.is_none()
+        && update.type_.is_none()
+        && update.assignee.is_none()
+        && update.external_ref.is_none()
+        && update.add_labels.is_empty()
+        && update.remove_labels.is_empty()
+}
+
+/// Route an update by id shape before resolving an issue: a gate id accepts
+/// metadata flags only and returns the gate row; a wisp id refuses metadata
+/// flags; any other id is an issue and returns its digest. `prefix` is the
+/// store's configured id prefix.
+pub fn update_routed(
+    conn: &mut Connection,
+    update: &IssueUpdate,
+    prefix: &str,
+    now: &str,
+) -> Result<UpdateOutcome> {
+    if structural_shape_reason("Gate", &update.id).is_none() {
+        if !metadata_only(update) {
+            return Err(Error::Usage(format!(
+                "gate {} takes metadata only",
+                update.id
+            )));
+        }
+        let gate = crate::gates::update_gate_metadata(
+            conn,
+            &update.id,
+            &update.set_metadata,
+            &update.remove_metadata,
+            now,
+        )?;
+        return Ok(UpdateOutcome::Gate(gate));
+    }
+    let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
+    if metadata_given && crate::wisps::resolve_wisp_id(conn, &update.id, prefix).is_ok() {
+        return Err(Error::Usage("wisps have no metadata".to_string()));
+    }
+    Ok(UpdateOutcome::Issue(update_issue(conn, update, now)?))
+}
+
 // --- close / reopen --------------------------------------------------------
 
 /// The result of a close: the digests that closed, the refusals and a
