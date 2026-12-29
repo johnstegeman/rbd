@@ -106,15 +106,19 @@ fn temp_input(tag: &str, content: &str) -> (PathBuf, TempRoot) {
     (path, TempRoot(dir))
 }
 
-/// An export with two valid issues (one `blocks` edge) and one bad-priority
-/// issue: preflight blocks the conversion while the plan still has records to
-/// create.
+/// An export with two valid issues (one `blocks` edge), one converted human
+/// gate, one template and one bad-priority issue: preflight blocks the
+/// conversion while the plan still has records to create.
 const BLOCKED_EXPORT: &str = concat!(
-    r#"{"_type":"issue","id":"bd-good1","title":"Blocker","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:55:54Z","updated_at":"2026-12-28T18:55:54Z","created_by":"tester"}"#,
+    r#"{"_type":"issue","id":"bd-good1","title":"Blocker","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:55:54Z","updated_at":"2026-12-28T18:55:54Z","created_by":"tester","dependencies":[{"issue_id":"bd-good1","depends_on_id":"bd-gate1","type":"blocks","created_at":"2026-12-28T18:55:54Z","created_by":"tester","metadata":"{}"}]}"#,
     "\n",
     r#"{"_type":"issue","id":"bd-good2","title":"Blocked","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:55:55Z","updated_at":"2026-12-28T18:55:55Z","created_by":"tester","dependencies":[{"issue_id":"bd-good2","depends_on_id":"bd-good1","type":"blocks","created_at":"2026-12-28T18:55:55Z","created_by":"tester","metadata":"{}"}]}"#,
     "\n",
-    r#"{"_type":"issue","id":"bd-bad","title":"Bad priority","status":"open","priority":9,"issue_type":"task","created_at":"2026-12-28T18:55:56Z","updated_at":"2026-12-28T18:55:56Z","created_by":"tester"}"#,
+    r#"{"_type":"issue","id":"bd-gate1","title":"Human gate","description":"Approve the release","status":"open","priority":2,"issue_type":"gate","await_type":"human","created_at":"2026-12-28T18:55:56Z","updated_at":"2026-12-28T18:55:56Z","created_by":"tester"}"#,
+    "\n",
+    r#"{"_type":"issue","id":"bd-tmpl1","title":"Template issue","status":"open","priority":2,"issue_type":"task","is_template":true,"created_at":"2026-12-28T18:55:57Z","updated_at":"2026-12-28T18:55:57Z","created_by":"tester"}"#,
+    "\n",
+    r#"{"_type":"issue","id":"bd-bad","title":"Bad priority","status":"open","priority":9,"issue_type":"task","created_at":"2026-12-28T18:55:58Z","updated_at":"2026-12-28T18:55:58Z","created_by":"tester"}"#,
     "\n",
 );
 
@@ -864,10 +868,12 @@ fn a_blocked_real_conversion_zeroes_the_created_counts_and_writes_nothing() {
         .expect("a blocked conversion is not an error");
     assert!(outcome.blocked);
     assert_eq!(outcome.report.mode, "convert");
-    assert_eq!(outcome.report.source.records, 3);
+    assert_eq!(outcome.report.source.records, 5);
     assert_eq!(outcome.report.problems.len(), 1);
     assert_eq!(outcome.report.problems[0].code, "bad_priority");
     assert_eq!(outcome.report.created, CreatedReport::default());
+    assert!(outcome.report.gates.by_await_type.is_empty());
+    assert_eq!(outcome.report.templates, 0);
     assert_eq!(
         read_tree(&data),
         before,
@@ -890,8 +896,14 @@ fn a_blocked_dry_run_keeps_the_planned_created_counts() {
     assert!(dry.blocked);
     assert_eq!(dry.report.mode, "dry_run");
     assert_eq!(dry.report.problems.len(), 1);
-    assert_eq!(dry.report.created.issues, 2);
+    assert_eq!(dry.report.created.issues, 3);
+    assert_eq!(dry.report.created.gates, 1);
     assert_eq!(dry.report.created.edges.blocks, 1);
+    assert_eq!(
+        dry.report.gates.by_await_type,
+        BTreeMap::from([("human".to_string(), 1)])
+    );
+    assert_eq!(dry.report.templates, 1);
     assert_eq!(
         read_tree(&data),
         before,

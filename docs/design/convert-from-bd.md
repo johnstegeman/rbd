@@ -62,7 +62,7 @@ Problems:
 
 **3a. Hash floor (ruling 2026-12-28).** bd's default ids have a 3-character hash (`bd-lci`), while rbd mints at least 4 (ADR 0005, `MIN_HASH_LEN`). The two are separated: ids rbd mints keep the floor of 4, and the shape check that validates an existing id (`label_shape_reason`, used by `validate_store` rule 6, `doctor` and this preflight) accepts a hash of 3 or more. A converted store therefore passes `doctor`, and a hash under 3 is a `bad_id` problem. The change applies to Issue and Wisp validation alike and to nothing that mints ids.
 
-Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem. When preflight blocks a real conversion the report's `created` counts are all zero; a blocked `--dry-run` keeps the counts it would have made.
+Everything else (dropped dependency types, dropped fields, skipped templates and so on) is a counted note in the report, not a problem. When preflight blocks a real conversion the report's `created` counts are all zero, `gates.by_await_type` is empty and `templates` is zero; a blocked `--dry-run` keeps the counts it would have made.
 
 ## 4. Issues
 

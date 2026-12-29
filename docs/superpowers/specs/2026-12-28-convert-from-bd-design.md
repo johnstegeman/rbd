@@ -207,8 +207,8 @@ one line per problem class with the first five ids and `(+n more)`, then the las
 `converted; run rbd sync to publish` on a conversion, `converted (<N> records dropped); run rbd
 sync to publish` when `--skip-invalid` dropped N records, `dry run; nothing written` on a dry
 run, and `nothing written; N preflight problems` when preflight blocked the conversion. When
-preflight blocks a real conversion the report's `created` counts are all zero; a blocked
-`--dry-run` keeps the counts it would have made.
+preflight blocks a real conversion the report's `created` counts are all zero, `gates.by_await_type`
+is empty and `templates` is zero; a blocked `--dry-run` keeps the counts it would have made.
 
 ### Exit codes and output
 

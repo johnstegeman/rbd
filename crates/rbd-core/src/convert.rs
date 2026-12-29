@@ -1508,6 +1508,18 @@ pub struct ConversionReport {
     pub conflicts: Vec<MemoryConflict>,
 }
 
+impl ConversionReport {
+    /// Zero the counts of what a blocked real conversion would have created:
+    /// the `created` block, the created gates by await type and the template
+    /// count. A blocked dry run keeps them, since it reports what it would
+    /// have made.
+    pub fn zero_blocked_counts(&mut self) {
+        self.created = CreatedReport::default();
+        self.gates.by_await_type.clear();
+        self.templates = 0;
+    }
+}
+
 /// Everything one planning pass decided, plus the report of contract section
 /// 8 and whether preflight blocks the conversion.
 #[derive(Debug, Clone, PartialEq)]
@@ -2744,11 +2756,11 @@ fn convert_once(
     let plan = planned(records, &state, request, kind, "convert");
     if plan.blocked {
         // Preflight blocks the conversion: nothing is written, and the report
-        // carries no created counts. A blocked dry run keeps the counts it
-        // would have made.
+        // carries none of the counts it would have created. A blocked dry run
+        // keeps them.
         let _ = conn.rollback();
         let mut report = plan.report;
-        report.created = CreatedReport::default();
+        report.zero_blocked_counts();
         return Ok(ConversionOutcome {
             report,
             blocked: true,
