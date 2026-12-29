@@ -27,3 +27,4 @@ Owner answers on input, ids, gates, templates and re-runs; bd's `cmd/bd/export.g
 - A `deferred` + `template` issue is a stopgap. If rbd gains templates, a later pass promotes issues carrying the `template` label.
 - gh:pr, gh:run, timer and mail gates become human gates, so a person must resolve them; bd's automatic checks are not carried over.
 - Edits made in bd after a conversion are not picked up by a re-run (no merge, by design). Converting again into a fresh store is the supported way to refresh.
+- A conversion's wall time is dominated by relate's checkpoint, which writes one note per note at about 9.5 ms per note on APFS (ADR 0001). The scale probe therefore budgets 10 s for the rbd-controlled phase (a dry run over the same export) and 60 s for the whole conversion.
