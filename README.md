@@ -40,7 +40,7 @@ Releases are published from `v*` tags; the latest is `v0.2.0`.
 ### Create a store
 
 Run these from your project directory. The examples set `RBD_ACTOR=ada` so every change records the
-same actor; `--actor ada` works too.
+same actor; `--actor ada` works too. `claim` refuses an unknown actor while other writes accept one.
 
 ```sh
 export RBD_ACTOR=ada
@@ -137,7 +137,7 @@ overrides it); a command that cannot take the lock in time exits 5.
 
 ## MCP setup
 
-`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 7,101 characters of JSON (the budget is 12,000).
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 8,171 characters of JSON (the budget is 12,000).
 
 ```json
 {
@@ -153,7 +153,7 @@ overrides it); a command that cannot take the lock in time exits 5.
 }
 ```
 
-`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown`); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown` while other writes accept it); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
 
 Manual check:
 
@@ -188,7 +188,7 @@ A human gate holds its issue until someone passes it; `gate list` hides passed g
 
 ### Wisps
 
-A wisp is a scratch issue that stays on this machine: it is never in `ready`, `blocked`, `list`, `stats` or `export` (unless `--include-wisps`), and it is never pushed by `sync`.
+A wisp is a scratch issue that stays on this machine: it is never in `ready`, `blocked`, `list`, `stats` or `export` unless asked (`--include-wisps` on `list`, `ready` and `export`; `blocked` and `stats` have no such flag), and it is never pushed by `sync`. A wisp merged into a `list` or `ready` listing keeps its place in the normal sort order and is marked `wisp: true` with `parent` null and `blocked_by` `[]`.
 
 ```sh
 WISP=$(rbd wisp create "Scratch idea" -t task)
@@ -238,7 +238,7 @@ rbd sync                                              # fetch, merge, validate, 
 rbd sync --dry-run                                    # report what a sync would do, writing nothing
 ```
 
-`claim` exits 4 when another actor holds the issue and 6 when the issue is not open and ready. `sync` publishes the store to the data branch (`rbd-data`) of the project remote; it exits 7 when the remote is unreachable, 4 when a push is rejected twice, and 6 when a merge leaves a path that needs a person. On a store created with `--local` there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
+`claim` exits 4 when another actor holds the issue and 6 when the issue is not open and ready; it also refuses an unknown actor while other writes accept one. `sync` publishes the store to the data branch (`rbd-data`) of the project remote; it exits 7 when the remote is unreachable, 4 when a push is rejected twice, and 6 when a merge leaves a path that needs a person. On a store created with `--local` there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
 
 ### Converting from bd
 
@@ -282,7 +282,7 @@ mapping and the report.
 
 ### JSON output, global flags and exit codes
 
-Every command accepts `--json`; success prints `{"ok":true,"data":...}` and failure prints `{"ok":false,"error":{"code","message","retryable","details"?}}`. The global flags are `--json`, `--dir <path>` (same as `RBD_DIR`) and `--actor <name>` (default `RBD_ACTOR`, then the git user name, else `unknown`).
+Every command accepts `--json`; success prints `{"ok":true,"data":...}` and failure prints `{"ok":false,"error":{"code","message","retryable","details"?}}`. The global flags are `--json`, `--dir <path>` (same as `RBD_DIR`) and `--actor <name>` (default `RBD_ACTOR`, then the git user name, else `unknown`). `claim` refuses an unknown actor while other writes accept one.
 
 | Code | Meaning |
 |---|---|

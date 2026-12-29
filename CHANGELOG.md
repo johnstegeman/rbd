@@ -6,6 +6,21 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `rbd list` and `rbd ready` take repeatable `--label` (every value required; a comma
+  inside a value is AND shorthand) and `--label-any` (at least one; a comma inside a value
+  splits it), and `--include-wisps` (hidden alias `--include-ephemeral`) merges local-only
+  wisp rows into the same listing and sort order, marked `wisp: true`, with every filter
+  applied to them. An empty label is exit 2; no match is an empty list, exit 0. The MCP
+  `list` and `ready` tools take the same `label`, `label_any` and `include_wisps`
+  parameters (ADR 0015).
+- `list`, `ready` and `blocked` digests carry `labels` (sorted, `[]` when none) and
+  `updated_at`; the rows in `create --json`, `claim --json`, `wisp list` and `prime --json`
+  carry them too (ADR 0015).
+- `rbd where --help` states that `claim` refuses an unknown actor while other writes accept
+  one; `where` output is unchanged.
+
 ### Changed
 
 - `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
