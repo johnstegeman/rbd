@@ -258,7 +258,7 @@ Suggested order: `--dry-run` first and read the report, then the real run, then 
 What each bd record becomes:
 
 - Issues become rbd issues, with ids, labels and timestamps kept.
-- Dependencies become rbd edges with the bd directions inverted; bd-only types become `RELATED` with the bd type kept.
+- Dependencies become rbd edges, inverted into rbd's edge directions; bd-only types become `RELATED` with the bd type kept.
 - Gates: every gate becomes a human gate per gated issue, resolved with `rbd gate resolve`; the bd condition is kept in the gate's reason.
 - Ephemeral issues become wisps with new ids, local only.
 - Templates become `deferred` issues labelled `template` (closed templates stay closed).
