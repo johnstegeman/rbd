@@ -132,7 +132,7 @@ Every relationship type is declared in the vault's committed `ontology.yaml` (AD
 - `ancestor`: some ancestor through `PARENT_OF` (any depth) that is not `closed` and has one of the three reasons above.
 - `deferred_ancestor`: some ancestor through `PARENT_OF` (any depth) with status `deferred`.
 
-Wisps are never candidates and never block; `RELATED` and `DISCOVERED_FROM` never affect readiness; `in_progress` and `blocked` issues are in neither set. `ready` is the open issues without a reason (queries in `readiness.md` section 3). `ready --include-wisps` lists open wisps alongside the ready issues (ADR 0015).
+Wisps are never candidates and never block; `RELATED` and `DISCOVERED_FROM` never affect readiness; `in_progress` and `blocked` issues are in neither set. `ready` is the open issues without a reason (queries in `readiness.md` section 3). `ready --include-wisps` lists open wisps alongside the ready issues (ADR 0015). The earlier single query here matched `WAITS_FOR` in the `BLOCKS` direction, let a failed gate release an issue, and had no rule for closed or deferred ancestors; it is replaced.
 
 **Cycles.** `BLOCKS`, `WAITS_FOR` and `PARENT_OF` together must be acyclic (`readiness.md` section 5): `dep add` refuses an edge that closes a loop, and sync validation reports loops that arrive through a merge.
 
