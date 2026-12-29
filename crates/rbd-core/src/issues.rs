@@ -25,8 +25,14 @@ pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "closed", "def
 /// `blocked` is computed from edges rather than set.
 pub const UPDATABLE_STATUSES: &[&str] = &["open", "in_progress", "deferred"];
 
-/// Every issue type.
-pub const TYPES: &[&str] = &["task", "bug", "feature", "epic", "chore"];
+/// Every issue type, in the documented order (ADR 0016). The CLI's `--type`
+/// filter, `update`, `wisp create` and the MCP schemas all read this one list.
+/// `convert-from-bd` keeps its own frozen five (`BD_KEPT_TYPES` in
+/// `crates/rbd-core/src/convert/mapping.rs`) so its output does not change
+/// when this list grows.
+pub const TYPES: &[&str] = &[
+    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+];
 
 /// The default type for `create`.
 pub const DEFAULT_TYPE: &str = "task";

@@ -1375,3 +1375,33 @@ async fn server_write_waits_for_a_short_lock() {
     );
     client.cancel().await.expect("cancel");
 }
+
+/// The four issue-type arguments carry the eight types of `rbd_core::TYPES`
+/// as a JSON Schema `enum` on the `type` property, taken from that one list.
+#[tokio::test]
+async fn type_enum_lists_the_eight_types() {
+    let f = Fixture::new("mcp-type-enum").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let list = client
+        .list_tools(Some(include_hidden_params()))
+        .await
+        .expect("tools/list with include_hidden");
+    let eight: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
+    for name in ["create", "update", "list", "wisp_create"] {
+        let tool = list
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("no tool named {name}"));
+        let schema = serde_json::to_value(tool).expect("tool serializes");
+        let type_schema = &schema["inputSchema"]["properties"]["type"];
+        assert_eq!(
+            type_schema["enum"],
+            Value::Array(eight.clone()),
+            "{name}: inputSchema.properties.type.enum is {type_schema}"
+        );
+        assert_eq!(type_schema["type"], "string", "{name}: {type_schema}");
+    }
+    client.cancel().await.expect("cancel");
+}

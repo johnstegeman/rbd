@@ -59,6 +59,7 @@ pub struct GateResolveArgs {
 pub struct WispCreateArgs {
     pub title: String,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub priority: Option<i64>,
     pub description: Option<String>,

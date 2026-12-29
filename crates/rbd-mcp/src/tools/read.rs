@@ -35,6 +35,7 @@ pub struct BlockedArgs {
 pub struct ListArgs {
     pub status: Option<String>,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub assignee: Option<String>,
     pub label: Option<OneOrMany>,

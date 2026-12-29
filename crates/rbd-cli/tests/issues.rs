@@ -313,7 +313,7 @@ fn not_found_is_exit_3_and_bad_id_is_exit_6() {
     assert_eq!(value["error"]["code"], "not_found");
 
     let (code, value) =
-        project.fail_json(&["--actor", "tester", "create", "Bad type", "-t", "story"]);
+        project.fail_json(&["--actor", "tester", "create", "Bad type", "-t", "nonsense"]);
     assert_eq!(code, 2, "{value}");
     assert_eq!(value["error"]["code"], "usage");
 
@@ -843,4 +843,97 @@ fn create_reads_the_title_and_body_flags_from_stdin() {
         .to_string();
     let shown = project.ok_json(&["show", &body_id]);
     assert_eq!(shown["data"]["description"], "Body from stdin\n");
+}
+
+#[test]
+fn new_types_are_accepted_end_to_end() {
+    let project = Project::new("new-types");
+
+    // `create -t` takes a new type and the digest carries it.
+    let created = project.ok_json(&[
+        "--actor",
+        "tester",
+        "create",
+        "A decision",
+        "-t",
+        "decision",
+    ]);
+    assert_eq!(created["data"]["type"], "decision", "{created}");
+    let decision_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    // `update --type` retypes it to `story`.
+    let updated = project.ok_json(&[
+        "--actor",
+        "tester",
+        "update",
+        &decision_id,
+        "--type",
+        "story",
+    ]);
+    assert_eq!(updated["data"]["type"], "story", "{updated}");
+
+    // `list --type` filters on a new type.
+    let spike = project.ok_json(&["--actor", "tester", "create", "A spike", "-t", "spike"]);
+    let spike_id = spike["data"]["id"].as_str().expect("id").to_string();
+    let listed = project.ok_json(&["list", "--type", "spike"]);
+    let ids: Vec<&str> = listed["data"]
+        .as_array()
+        .expect("array of digests")
+        .iter()
+        .map(|digest| digest["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![spike_id.as_str()], "{listed}");
+
+    // `stats by_type` counts them.
+    let stats = project.ok_json(&["stats"]);
+    assert_eq!(stats["data"]["by_type"]["story"], 1, "{stats}");
+    assert_eq!(stats["data"]["by_type"]["spike"], 1, "{stats}");
+
+    // `export` carries the type as `issue_type`.
+    let out = project.raw(&["export"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text
+        .lines()
+        .find(|line| line.contains(&decision_id))
+        .unwrap_or_else(|| panic!("no export line for {decision_id}:\n{text}"));
+    let exported: Value = serde_json::from_str(line).expect("one JSON line");
+    assert_eq!(exported["issue_type"], "story", "{exported}");
+
+    // `wisp create -t` takes a new type too.
+    let wisp = project.ok_json(&[
+        "--actor",
+        "tester",
+        "wisp",
+        "create",
+        "A wisp decision",
+        "-t",
+        "decision",
+    ]);
+    assert_eq!(wisp["data"]["type"], "decision", "{wisp}");
+
+    // `molecule` is still not a type: exit 2 on every path.
+    for args in [
+        vec!["--actor", "tester", "create", "Nope", "-t", "molecule"],
+        vec![
+            "--actor",
+            "tester",
+            "update",
+            &decision_id,
+            "--type",
+            "molecule",
+        ],
+        vec!["list", "--type", "molecule"],
+        vec![
+            "--actor", "tester", "wisp", "create", "Nope", "-t", "molecule",
+        ],
+    ] {
+        let (code, value) = project.fail_json(&args);
+        assert_eq!(code, 2, "rbd {args:?}: {value}");
+        assert_eq!(value["error"]["code"], "usage", "rbd {args:?}: {value}");
+    }
 }

@@ -16,6 +16,7 @@ use crate::{args, ServerState};
 pub struct CreateArgs {
     pub title: String,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub priority: Option<i64>,
     pub description: Option<String>,
@@ -39,6 +40,7 @@ pub struct UpdateArgs {
     pub status: Option<String>,
     pub priority: Option<i64>,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub assignee: Option<String>,
     pub add_label: Option<Vec<String>>,

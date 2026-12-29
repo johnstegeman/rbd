@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::issues::{normalise_labels_collecting, DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES};
+use crate::issues::{normalise_labels_collecting, DEFAULT_PRIORITY, DEFAULT_TYPE};
 use crate::time::{format_rfc3339_millis, parse_rfc3339_any_millis};
 
 use super::reader::BdIssue;
@@ -26,6 +26,12 @@ pub enum Class {
 const INFRA_TYPES: &[&str] = &[
     "message", "molecule", "agent", "role", "rig", "convoy", "event",
 ];
+
+/// The bd `issue_type` values `map_type` keeps as rbd types: the original
+/// five, frozen so `convert-from-bd`'s output does not change when rbd's own
+/// list ([`crate::issues::TYPES`]) grows (ADR 0016). A bd `decision`, `spike`
+/// or `story` still becomes `task` plus a `bd-type:<value>` label.
+const BD_KEPT_TYPES: &[&str] = &["task", "bug", "feature", "epic", "chore"];
 
 /// Classify a bd issue line in the contract's order: gate, then infra, then
 /// wisp, then issue.
@@ -123,7 +129,7 @@ pub fn map_status(bd_status: Option<&str>, has_assignee: bool) -> StatusMapping 
 pub fn map_type(issue_type: Option<&str>) -> (String, Option<String>) {
     match issue_type {
         None | Some("") => (DEFAULT_TYPE.to_string(), None),
-        Some(kind) if TYPES.contains(&kind) => (kind.to_string(), None),
+        Some(kind) if BD_KEPT_TYPES.contains(&kind) => (kind.to_string(), None),
         Some(other) => (DEFAULT_TYPE.to_string(), Some(format!("bd-type:{other}"))),
     }
 }
@@ -422,6 +428,22 @@ mod tests {
         assert_eq!(
             map_type(Some("spike")),
             ("task".to_string(), Some("bd-type:spike".to_string()))
+        );
+    }
+
+    #[test]
+    fn bd_decision_still_maps_to_task_plus_label() {
+        assert_eq!(
+            map_type(Some("decision")),
+            ("task".to_string(), Some("bd-type:decision".to_string()))
+        );
+    }
+
+    #[test]
+    fn bd_story_still_maps_to_task_plus_label() {
+        assert_eq!(
+            map_type(Some("story")),
+            ("task".to_string(), Some("bd-type:story".to_string()))
         );
     }
 

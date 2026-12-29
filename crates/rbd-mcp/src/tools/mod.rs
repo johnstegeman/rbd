@@ -397,6 +397,17 @@ pub fn schema_of<T: rmcp::schemars::JsonSchema>() -> Arc<Map<String, Value>> {
     )
 }
 
+/// The schema of an issue-type argument: a string restricted to
+/// [`rbd_core::TYPES`]. Attached with `#[schemars(schema_with = ...)]` to the
+/// four `type` fields (`create`, `update`, `list`, `wisp_create`) so the
+/// eight types are stated once and the MCP schemas cannot drift from the CLI.
+pub fn issue_type_schema(_gen: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+    rmcp::schemars::json_schema!({
+        "type": "string",
+        "enum": rbd_core::TYPES,
+    })
+}
+
 /// Serialize a core result to the JSON value the protocol carries; a
 /// serialization failure (impossible for `rbd-core`'s own types) is a tool error.
 pub(crate) fn serialize<T: serde::Serialize>(value: &T) -> Result<Value> {

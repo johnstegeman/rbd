@@ -75,7 +75,7 @@ enum Command {
     Create {
         /// The issue title.
         title: String,
-        /// The issue type: task, bug, feature, epic or chore.
+        /// The issue type: task, bug, feature, epic, chore, decision, spike or story.
         #[arg(short = 't', long = "type", value_name = "TYPE")]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
@@ -420,7 +420,7 @@ enum WispCommand {
     Create {
         /// The wisp title.
         title: String,
-        /// The wisp type: task, bug, feature, epic or chore.
+        /// The wisp type: task, bug, feature, epic, chore, decision, spike or story.
         #[arg(short = 't', long = "type", value_name = "TYPE")]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
