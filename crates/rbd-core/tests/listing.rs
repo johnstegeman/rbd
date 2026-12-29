@@ -337,9 +337,10 @@ fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
     );
     assert_eq!(serde_json::to_string(&rows[0]).expect("json"), expected);
     // The issue row carries no `wisp` field at all.
-    assert!(!serde_json::to_string(&rows[1])
+    assert!(serde_json::to_value(&rows[1])
         .expect("json")
-        .contains("\"wisp\""));
+        .get("wisp")
+        .is_none());
 
     // Every filter field applies to wisp rows too, combining by AND.
     // labels: ["x"] -> the open wisp only
@@ -359,6 +360,15 @@ fn wisp_rows_merge_into_the_listing_behind_include_wisps() {
             ..include.clone()
         }),
         vec![open_wisp.clone()]
+    );
+    // label_any: ["zz"] -> nothing: the label_any filter applies to wisp rows
+    // too (no seeded row carries zz)
+    assert_eq!(
+        ids(&ListFilter {
+            label_any: vec!["zz".to_string()],
+            ..include.clone()
+        }),
+        Vec::<String>::new()
     );
     // type_: "bug" -> nothing: every row is a task, wisp rows included
     assert_eq!(

@@ -235,6 +235,20 @@ fn where_help_carries_the_claim_actor_sentence() {
         "where --help text: {help_out}"
     );
 
+    // The sentence stays out of the top-level help: only `where --help`
+    // carries it.
+    let top = project.raw(&["--help"]);
+    assert!(
+        top.status.success(),
+        "rbd --help failed: {}",
+        String::from_utf8_lossy(&top.stderr)
+    );
+    let top_out = String::from_utf8_lossy(&top.stdout);
+    assert!(
+        !top_out.contains("Claim refuses"),
+        "rbd --help text: {top_out}"
+    );
+
     let plain = project.raw(&["where"]);
     assert!(
         plain.status.success(),

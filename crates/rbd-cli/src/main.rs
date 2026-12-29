@@ -340,7 +340,7 @@ struct LabelFilterArgs {
     /// comma inside one value splits it).
     #[arg(long = "label-any", value_name = "LABEL")]
     label_any: Vec<String>,
-    /// Merge local-only wisp rows into the listing; `ready` adds open wisps only.
+    /// Merge local-only wisp rows into the listing (`ready` adds open wisps only).
     #[arg(long = "include-wisps", alias = "include-ephemeral")]
     include_wisps: bool,
 }
