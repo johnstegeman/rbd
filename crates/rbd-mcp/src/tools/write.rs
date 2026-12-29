@@ -3,6 +3,8 @@
 //! lock (the read-only `dep list` and `comment list` actions take the shared
 //! lock) and returns the CLI's `--json` `data`.
 
+use std::collections::BTreeMap;
+
 use rbd_core::{Error, IssueUpdate, NewIssue, Result};
 use rmcp::schemars;
 use schemars::JsonSchema;
@@ -27,6 +29,7 @@ pub struct CreateArgs {
     pub parent: Option<String>,
     pub label: Option<Vec<String>>,
     pub external_ref: Option<String>,
+    pub set_metadata: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -47,6 +50,8 @@ pub struct UpdateArgs {
     pub add_label: Option<Vec<String>>,
     pub remove_label: Option<Vec<String>>,
     pub external_ref: Option<String>,
+    pub set_metadata: Option<BTreeMap<String, String>>,
+    pub remove_metadata: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -96,7 +101,7 @@ pub fn create(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         parent: args.parent,
         labels: args.label.unwrap_or_default(),
         external_ref: args.external_ref,
-        set_metadata: Vec::new(),
+        set_metadata: args.set_metadata.unwrap_or_default().into_iter().collect(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
@@ -121,14 +126,49 @@ pub fn update(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         add_labels: args.add_label.unwrap_or_default(),
         remove_labels: args.remove_label.unwrap_or_default(),
         external_ref: args.external_ref,
-        set_metadata: Vec::new(),
-        remove_metadata: Vec::new(),
+        set_metadata: args.set_metadata.unwrap_or_default().into_iter().collect(),
+        remove_metadata: args.remove_metadata.unwrap_or_default(),
     };
     let now = rbd_core::now_rfc3339_millis();
-    let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::update_issue(conn, &update, &now)
-    })?;
-    serialize(&digest)
+    let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
+    rbd_core::with_store_write(&state.workspace.data, |conn| {
+        // A gate id takes metadata flags only and returns the gate row.
+        if rbd_core::structural_shape_reason("Gate", &update.id).is_none() {
+            if !is_metadata_only(&update) {
+                return Err(Error::Usage(format!(
+                    "gate {} takes metadata only",
+                    update.id
+                )));
+            }
+            let gate = rbd_core::update_gate_metadata(
+                conn,
+                &update.id,
+                &update.set_metadata,
+                &update.remove_metadata,
+                &now,
+            )?;
+            return serialize(&gate);
+        }
+        // Wisps have no metadata.
+        if metadata_given
+            && rbd_core::resolve_wisp_id(conn, &update.id, &state.workspace.prefix).is_ok()
+        {
+            return Err(Error::Usage("wisps have no metadata".to_string()));
+        }
+        serialize(&rbd_core::update_issue(conn, &update, &now)?)
+    })
+}
+
+/// True when an update carries metadata flags and no other field: the only
+/// change a gate id accepts (ADR 0016).
+fn is_metadata_only(update: &IssueUpdate) -> bool {
+    let metadata_only = IssueUpdate {
+        id: update.id.clone(),
+        set_metadata: update.set_metadata.clone(),
+        remove_metadata: update.remove_metadata.clone(),
+        ..IssueUpdate::default()
+    };
+    *update == metadata_only
 }
 
 pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {

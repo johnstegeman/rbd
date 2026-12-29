@@ -112,6 +112,6 @@ pub use time::{
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
 pub use wisps::{
-    close_wisp, create_wisp, delete_wisp, list_wisps, parse_wisp_age, promote_wisp, show_wisp,
-    wisp_gc, GcOutcome, PromoteOutcome, Wisp, DEFAULT_WISP_GC_AGE,
+    close_wisp, create_wisp, delete_wisp, list_wisps, parse_wisp_age, promote_wisp,
+    resolve_wisp_id, show_wisp, wisp_gc, GcOutcome, PromoteOutcome, Wisp, DEFAULT_WISP_GC_AGE,
 };

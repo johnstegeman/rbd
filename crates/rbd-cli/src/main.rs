@@ -14,13 +14,13 @@ use rbd_core::{
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
-    ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
-    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
-    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    resolve_gate, resolve_store, resolve_wisp_id, run_merge_driver, show_issue, show_wisp, stats,
+    structural_shape_reason, sync_dry_run, sync_store, update_gate_metadata, update_issue, wisp_gc,
+    with_store_read, with_store_write, Comment, ConflictRecord, ConversionReport, ConvertInput,
+    ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
+    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
+    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
+    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -102,6 +102,10 @@ enum Command {
         /// An external reference (an issue tracker URL or key).
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
+        /// Set a metadata entry as K=V (repeatable; splits at the first `=`);
+        /// an empty `K=` value is allowed.
+        #[arg(long = "set-metadata", value_name = "K=V")]
+        set_metadata: Vec<String>,
     },
     /// Show one issue in full.
     Show {
@@ -166,6 +170,13 @@ enum Command {
         remove_labels: Vec<String>,
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
+        /// Set a metadata entry as K=V (repeatable; splits at the first `=`);
+        /// a gate id accepts metadata flags only.
+        #[arg(long = "set-metadata", value_name = "K=V")]
+        set_metadata: Vec<String>,
+        /// Remove a metadata key (repeatable).
+        #[arg(long = "remove-metadata", value_name = "K")]
+        remove_metadata: Vec<String>,
     },
     /// Close one or more issues (a closed issue is a no-op success); blocked or
     /// gate-held issues are refused unless --force is given.
@@ -522,6 +533,7 @@ fn run() -> Result<u8, Error> {
             parent,
             labels,
             external_ref,
+            set_metadata,
         }) => cmd_create(
             &cli,
             NewIssue {
@@ -535,7 +547,7 @@ fn run() -> Result<u8, Error> {
                 parent: parent.clone(),
                 labels: labels.clone(),
                 external_ref: external_ref.clone(),
-                set_metadata: Vec::new(),
+                set_metadata: parse_metadata_flags(set_metadata)?,
             },
         ),
         Some(Command::Show { id, comments }) => cmd_show(&cli, id, *comments),
@@ -575,6 +587,8 @@ fn run() -> Result<u8, Error> {
             add_labels,
             remove_labels,
             external_ref,
+            set_metadata,
+            remove_metadata,
         }) => cmd_update(
             &cli,
             IssueUpdate {
@@ -591,8 +605,8 @@ fn run() -> Result<u8, Error> {
                 add_labels: add_labels.clone(),
                 remove_labels: remove_labels.clone(),
                 external_ref: external_ref.clone(),
-                set_metadata: Vec::new(),
-                remove_metadata: Vec::new(),
+                set_metadata: parse_metadata_flags(set_metadata)?,
+                remove_metadata: remove_metadata.clone(),
             },
         ),
         Some(Command::Close { ids, reason, force }) => cmd_close(&cli, ids, reason.clone(), *force),
@@ -947,15 +961,85 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     Ok(0)
 }
 
-/// `rbd update`: one transaction.
+/// One `--set-metadata K=V` flag: split at the first `=` so the value may
+/// contain `=`; no `=` is a usage error (exit 2). The value may be empty.
+fn parse_metadata_flag(raw: &str) -> Result<(String, String), Error> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(Error::Usage("--set-metadata needs K=V".to_string()));
+    };
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Parse every `--set-metadata K=V` flag of one call.
+fn parse_metadata_flags(raw: &[String]) -> Result<Vec<(String, String)>, Error> {
+    raw.iter()
+        .map(|flag| parse_metadata_flag(flag.as_str()))
+        .collect()
+}
+
+/// True when an update carries metadata flags and no other field: the only
+/// change a gate id accepts (ADR 0016).
+fn metadata_only_update(update: &IssueUpdate) -> bool {
+    let metadata_only = IssueUpdate {
+        id: update.id.clone(),
+        set_metadata: update.set_metadata.clone(),
+        remove_metadata: update.remove_metadata.clone(),
+        ..IssueUpdate::default()
+    };
+    *update == metadata_only
+}
+
+/// What `rbd update` changed: an issue digest, or a gate row when the id is a
+/// gate and only metadata flags were given.
+enum Updated {
+    Issue(Digest),
+    Gate(Gate),
+}
+
+/// `rbd update`: one transaction. A gate id accepts metadata flags only and
+/// returns the gate row; a wisp id refuses metadata flags; any other id is an
+/// issue and returns its digest.
 fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| update_issue(conn, &update, &now))?;
-    if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
-        println!("updated {}", digest.id);
+    let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
+    let updated = with_store_write(&where_out.data, |conn| {
+        if structural_shape_reason("Gate", &update.id).is_none() {
+            if !metadata_only_update(&update) {
+                return Err(Error::Usage(format!(
+                    "gate {} takes metadata only",
+                    update.id
+                )));
+            }
+            let gate = update_gate_metadata(
+                conn,
+                &update.id,
+                &update.set_metadata,
+                &update.remove_metadata,
+                &now,
+            )?;
+            return Ok(Updated::Gate(gate));
+        }
+        if metadata_given && resolve_wisp_id(conn, &update.id, &where_out.prefix).is_ok() {
+            return Err(Error::Usage("wisps have no metadata".to_string()));
+        }
+        Ok(Updated::Issue(update_issue(conn, &update, &now)?))
+    })?;
+    match &updated {
+        Updated::Issue(digest) => {
+            if cli.json {
+                println!("{}", Envelope::success(digest).to_json());
+            } else {
+                println!("updated {}", digest.id);
+            }
+        }
+        Updated::Gate(gate) => {
+            if cli.json {
+                println!("{}", Envelope::success(gate).to_json());
+            } else {
+                println!("updated {}", gate.id);
+            }
+        }
     }
     Ok(0)
 }

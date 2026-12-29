@@ -71,7 +71,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "create",
-        summary: "Create an issue from the given fields and return its digest.",
+        summary: "Create an issue from the given fields and return its digest; set_metadata is a flat object of metadata keys to string values.",
         hidden: false,
         read_only: false,
         destructive: false,
@@ -81,7 +81,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "update",
-        summary: "Update one issue's fields, status or labels and return its updated digest.",
+        summary: "Update one issue's fields, status, labels or metadata (set_metadata, remove_metadata) and return its digest; a gate id takes metadata only and returns the gate row.",
         hidden: false,
         read_only: false,
         destructive: false,

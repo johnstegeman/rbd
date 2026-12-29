@@ -957,6 +957,137 @@ async fn update_and_dep_round_trip() {
 }
 
 #[tokio::test]
+async fn create_takes_set_metadata_object() {
+    let f = Fixture::new("mcp-create-metadata").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let created = data(
+        &call(
+            &client,
+            "create",
+            json!({"title": "Costly", "set_metadata": {"cost.total": "0.12"}}),
+        )
+        .await,
+    );
+    let id = created["id"].as_str().expect("id").to_string();
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"], json!({"cost.total": "0.12"}), "{shown}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_takes_set_and_remove_metadata() {
+    let f = Fixture::new("mcp-update-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Costly", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": id, "set_metadata": {"cost.total": "0.12", "other": "1"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["metadata"],
+        json!({"cost.total": "0.12", "other": "1"}),
+        "{shown}"
+    );
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({
+                "id": id,
+                "set_metadata": {"cost.total": "0.13"},
+                "remove_metadata": ["other"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["metadata"],
+        json!({"cost.total": "0.13"}),
+        "set and remove in one call: {shown}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_on_a_gate_id_returns_the_gate_row() {
+    let f = Fixture::new("mcp-update-gate-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Gated", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    let gate = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "reason": "Owner review"}),
+        )
+        .await,
+    );
+    let gate_id = gate["id"].as_str().expect("gate id").to_string();
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": gate_id, "set_metadata": {"review.verdict": "done"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(gate_id), "{updated}");
+    assert_eq!(updated["state"], json!("pending"), "{updated}");
+    assert_eq!(
+        updated["metadata"],
+        json!({"review.verdict": "done"}),
+        "{updated}"
+    );
+
+    // Any other field on a gate id is a usage error.
+    let refused = call(&client, "update", json!({"id": gate_id, "title": "x"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("gate {gate_id} takes metadata only")),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_on_a_wisp_id_refuses_metadata() {
+    let f = Fixture::new("mcp-update-wisp-metadata").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let wisp = data(&call(&client, "wisp_create", json!({"title": "Scratch"})).await);
+    let wisp_id = wisp["id"].as_str().expect("wisp id").to_string();
+
+    let refused = call(
+        &client,
+        "update",
+        json!({"id": wisp_id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert_eq!(body["message"], json!("wisps have no metadata"), "{body}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn gate_wisp_and_memory_tools_work_over_mcp() {
     let f = Fixture::new("mcp-hidden-tools").expect("fixture");
     let cwd = store(&f);

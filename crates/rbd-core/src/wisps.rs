@@ -432,7 +432,7 @@ pub fn wisp_gc(
 /// an unambiguous match resolving (several matches are exit 6 naming the
 /// candidates; no match is exit 3). A bare hash is not a valid wisp reference
 /// (exit 6).
-pub(crate) fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Result<String> {
+pub fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Result<String> {
     let ids = wisp_names(conn)?;
     resolve_wisp_id_in(&ids, input, prefix)
 }
