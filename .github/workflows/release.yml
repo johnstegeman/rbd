@@ -8,40 +8,58 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-    runs-on: ${{ matrix.os }}
+  # One job per runner OS, so a release needs three runners instead of five:
+  # macOS arm64 capacity on GitHub-hosted runners is scarce, and two queued
+  # macOS jobs contend for the same pool.
+  macos:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
-      - if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - run: cargo fetch --locked
-      - run: rustup target add ${{ matrix.target }}
-      - run: mise run dist -- --target ${{ matrix.target }}
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: mise run dist -- --target aarch64-apple-darwin
+      - run: mise run dist -- --target x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbd-macos
+          path: dist/rbd-*
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - run: cargo fetch --locked
+      - run: rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+      - run: mise run dist -- --target x86_64-unknown-linux-gnu
+      - run: mise run dist -- --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       - uses: actions/upload-artifact@v4
         with:
-          name: rbd-${{ matrix.target }}
+          name: rbd-linux
+          path: dist/rbd-*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - run: cargo fetch --locked
+      - run: rustup target add x86_64-pc-windows-msvc
+      - run: mise run dist -- --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbd-windows
           path: dist/rbd-*
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [macos, linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

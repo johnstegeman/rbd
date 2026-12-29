@@ -7,8 +7,8 @@ rbd keeps the core of what [beads](https://github.com/steveyegge/beads) offers f
 ## Status
 
 v0.1 is implemented: the command set below, the MCP server (`rbd mcp`), release archives with
-`SHA256SUMS` and the install scripts. CI runs `lint` and `test` on macOS, Ubuntu and Windows (all
-required) plus the test suite in Docker on Ubuntu, and passed on all three platforms. See
+`SHA256SUMS` and the install scripts. CI runs on pushes to `main` and on pull requests: `lint` on
+Ubuntu and Windows and `test` on macOS, Ubuntu and Windows. See
 [Limits](#limits) for what is still unrun or unreleased.
 
 ## Getting started

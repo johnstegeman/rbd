@@ -5,7 +5,6 @@ All notable changes to rbd are recorded in this file. The format is based on
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-
 ## [0.2.0] - 2026-12-29
 
 ### Added
@@ -16,6 +15,15 @@ All notable changes to rbd are recorded in this file. The format is based on
   export instead, `--dry-run` writes nothing, `--skip-invalid` drops the records that cannot
   convert, and `--report` writes the JSON report to a new file. There is still no general `import`.
   See `docs/design/convert-from-bd.md` and ADR 0014.
+
+### Changed
+
+- CI runs once per change: pushes to `main` and pull requests only, with superseded runs cancelled.
+  `lint` drops the macOS leg (fmt and clippy are platform-independent; the macOS test job still
+  compiles and tests the crate), and the duplicate `test-linux` job is gone because `test` on
+  Ubuntu covers the same suite. The release workflow builds its five targets in one job per OS
+  instead of one job per target, so it queues for three runners (one macOS arm64, one Ubuntu, one
+  Windows) instead of five.
 
 ## [0.1.0] - 2026-12-28
 
