@@ -21,4 +21,5 @@ bd's `--include-ephemeral` (cmd/bd/list.go, ready.go) merges the wisp plane into
 
 - The digest is a documented JSON contract, so the row grows in one place and a snapshot test pins list, ready and blocked.
 - MCP tool schemas grow: with `label`, `label_any` and `include_wisps` added to `list` and `ready`, the initial `tools/list` measures 8,171 characters (7,101 before), within the 12,000-character budget of ADR 0012 (`crates/rbd-cli/tests/mcp_protocol.rs` asserts the budget and prints the count).
+- `export` has carried `--include-wisps` since v0.1 (ADR 0013; `docs/design/remaining-commands.md` section 8), so the Decision's `export` clause records the status quo and this change adds no flag to `export`.
 - `rbd stale` (ADR 0019) reuses this row.
