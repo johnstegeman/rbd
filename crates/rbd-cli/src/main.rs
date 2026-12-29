@@ -53,7 +53,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show which store rbd resolves from this directory.
+    /// Show which store rbd resolves from this directory. Claim refuses an unknown actor while other writes accept one.
     Where,
     /// Create a store for this directory; a rerun writes nothing.
     Init {
@@ -119,9 +119,17 @@ enum Command {
         /// Only issues assigned to this name.
         #[arg(long, value_name = "NAME")]
         assignee: Option<String>,
-        /// Only issues carrying this label.
-        #[arg(long, value_name = "LABEL")]
-        label: Option<String>,
+        /// Only issues carrying every one of these labels (repeatable; a comma
+        /// inside one value is AND shorthand).
+        #[arg(long = "label", value_name = "LABEL")]
+        label: Vec<String>,
+        /// Only issues carrying at least one of these labels (repeatable; a
+        /// comma inside one value splits it).
+        #[arg(long = "label-any", value_name = "LABEL")]
+        label_any: Vec<String>,
+        /// Merge local-only wisp rows into the listing.
+        #[arg(long = "include-wisps", alias = "include-ephemeral")]
+        include_wisps: bool,
         /// Only issues with this priority.
         #[arg(long, value_name = "N")]
         priority: Option<i64>,
@@ -213,6 +221,17 @@ enum Command {
     },
     /// List the open issues that are ready to pick up.
     Ready {
+        /// Only issues carrying every one of these labels (repeatable; a comma
+        /// inside one value is AND shorthand).
+        #[arg(long = "label", value_name = "LABEL")]
+        label: Vec<String>,
+        /// Only issues carrying at least one of these labels (repeatable; a
+        /// comma inside one value splits it).
+        #[arg(long = "label-any", value_name = "LABEL")]
+        label_any: Vec<String>,
+        /// Merge open local-only wisp rows into the listing.
+        #[arg(long = "include-wisps", alias = "include-ephemeral")]
+        include_wisps: bool,
         /// Stop after this many issues.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
@@ -517,6 +536,8 @@ fn run() -> Result<u8, Error> {
             type_,
             assignee,
             label,
+            label_any,
+            include_wisps,
             priority,
             all,
             limit,
@@ -526,11 +547,11 @@ fn run() -> Result<u8, Error> {
                 status: status.clone(),
                 type_: type_.clone(),
                 assignee: assignee.clone(),
-                labels: label.iter().cloned().collect(),
-                label_any: Vec::new(),
+                labels: label.clone(),
+                label_any: label_any.clone(),
                 priority: *priority,
                 all: *all,
-                include_wisps: false,
+                include_wisps: *include_wisps,
                 limit: *limit,
             },
         ),
@@ -624,7 +645,21 @@ fn run() -> Result<u8, Error> {
                 force,
             } => cmd_wisp_gc(&cli, age, *abandoned, *force),
         },
-        Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
+        Some(Command::Ready {
+            label,
+            label_any,
+            include_wisps,
+            limit,
+        }) => cmd_ready(
+            &cli,
+            ListFilter {
+                labels: label.clone(),
+                label_any: label_any.clone(),
+                include_wisps: *include_wisps,
+                limit: *limit,
+                ..ListFilter::default()
+            },
+        ),
         Some(Command::Blocked) => cmd_blocked(&cli),
         Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
         Some(Command::Recall { key }) => cmd_recall(&cli, key),
@@ -1028,17 +1063,9 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.
-fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<u8, Error> {
+fn cmd_ready(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let digests = with_store_read(&where_out.data, |conn| {
-        ready_issues(
-            conn,
-            &ListFilter {
-                limit,
-                ..ListFilter::default()
-            },
-        )
-    })?;
+    let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, &filter))?;
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
