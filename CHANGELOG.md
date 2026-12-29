@@ -8,6 +8,16 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Added
 
+- The issue write path (ADR 0016): `rbd close` refuses an issue held by an open `BLOCKS`
+  blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and
+  `refused`), and `--force` skips the check and leaves the gates pending; `close` and
+  `reopen` take several ids in one transaction. Issue types widen to `task`, `bug`, `feature`,
+  `epic`, `chore`, `decision`, `spike` and `story` (an unknown type is exit 2). Issues and
+  gates carry a flat string metadata map through `--set-metadata k=v` and `--remove-metadata k`
+  on `create`/`update`, stored as `meta.<key>` properties and returned as `metadata` in
+  `show` and `export`; `doctor` gains a non-fixable `metadata` check warning over 256 keys.
+  The MCP `close` and `reopen` tools take `ids[]`, `close` takes `force` and `confirm`, and
+  `create` takes `set_metadata` and `update` takes `set_metadata` and `remove_metadata`.
 - `rbd list` and `rbd ready` take repeatable `--label` (every value required; a comma
   inside a value is AND shorthand) and `--label-any` (at least one; a comma inside a value
   splits it), and `--include-wisps` (hidden alias `--include-ephemeral`) merges local-only
@@ -24,6 +34,10 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Changed
 
+- `rbd close --json` data changes from a bare digest to
+  `{"closed": [...], "refused": [...], "warnings": [...]}` (and `rbd reopen --json` to
+  `{"reopened": [...], "refused": [...]}`); a refused batch exits 4 with `details`. The
+  initial MCP `tools/list` is 8,940 characters (8,171 before).
 - `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
   so test binaries run in parallel; the full suite takes about 2m20s locally instead of 4m.
 - The dev/test Cargo profile carries line-table debug info only, cutting compile, link and

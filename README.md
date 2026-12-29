@@ -66,7 +66,8 @@ rbd sync
 
 `rbd create` prints the new id (it exits 6 for an empty title and 2 for an unknown type or a
 priority outside 0-4), `rbd ready` lists the open issues that nothing blocks and no gate holds,
-`rbd claim` takes the issue for the current actor, `rbd close` closes it with a reason, and
+`rbd claim` takes the issue for the current actor, `rbd close` closes it with a reason (refusing
+an issue held by an open blocker or a pending gate unless `--force` is given), and
 `rbd sync` commits, merges and pushes the store (see [Sync model](#sync-model)). On a local-only
 store there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
 
@@ -137,7 +138,7 @@ overrides it); a command that cannot take the lock in time exits 5.
 
 ## MCP setup
 
-`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 8,171 characters of JSON (the budget is 12,000).
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 8,940 characters of JSON (the budget is 12,000).
 
 ```json
 {
@@ -163,6 +164,20 @@ Manual check:
 4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
 
 ## Command reference
+
+### Issues, types and metadata
+
+```sh
+ISSUE=$(rbd create "Ship the quickstart" -t story --set-metadata review.verdict=pending)
+rbd update "$ISSUE" --set-metadata cost.agents.a.tokens=1200 --remove-metadata review.verdict
+rbd show "$ISSUE" --json                             # carries "metadata": {...} after "labels"
+rbd close "$ISSUE" --reason "done"                    # refused when blocked or gate-held
+rbd close "$ISSUE" --force                            # close anyway when blocked or gate-held
+```
+
+Issue types are `task`, `bug`, `feature`, `epic`, `chore`, `decision`, `spike` and `story` (default `task`); an unknown type is exit 2. `rbd close` refuses an issue held by an open `BLOCKS` blocker or a pending gate: exit 4 with `error.code` `blocked` and `details` naming `closed` and `refused` (`blockers`, `gates`); `--force` skips the check and leaves the gates alone. Open children get an entry in `warnings`; `WAITS_FOR` and ancestors do not refuse. `close` and `reopen` take several ids in one transaction and one checkpoint; their `--json` data is `{"closed": [digest...], "refused": [], "warnings": [{"id", "children"}]}` and `{"reopened": [digest...], "refused": []}`.
+
+Metadata is a flat string map on issues and gates, stored as one `meta.<key>` property per key. `--set-metadata k=v` is repeatable on `create` and `update` and splits at the first `=`; `--remove-metadata k` is repeatable on `update`. Keys match `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$` and are at most 128 bytes; values are UTF-8 strings at most 1,024 bytes; a node holds at most 256 keys (bad keys or values and the limit are exit 6; a value without `=` is exit 2). `show` and `export` carry `metadata` (`{}` when empty), after `labels` on issue and wisp lines. `update <gate-id>` with metadata flags writes a gate's metadata and accepts no other field on a gate id; wisps have no metadata (exit 2). A metadata call that changes nothing writes nothing.
 
 ### Comments
 
@@ -233,12 +248,13 @@ rbd stats                                             # issues, ready, gates, co
 rbd claim "$ISSUE"                                    # claim an open, ready issue
 rbd release "$ISSUE"                                  # clear the claim; add --force for another actor
 rbd close "$ISSUE" --reason "quickstart written"
+rbd close "$ISSUE" --force                            # close anyway when blocked or gate-held
 rbd reopen "$ISSUE"                                   # clear closed_at, close_reason and the claim
 rbd sync                                              # fetch, merge, validate, push
 rbd sync --dry-run                                    # report what a sync would do, writing nothing
 ```
 
-`claim` exits 4 when another actor holds the issue and 6 when the issue is not open and ready; it also refuses an unknown actor while other writes accept one. `sync` publishes the store to the data branch (`rbd-data`) of the project remote; it exits 7 when the remote is unreachable, 4 when a push is rejected twice, and 6 when a merge leaves a path that needs a person. On a store created with `--local` there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
+`claim` exits 4 when another actor holds the issue and 6 when the issue is not open and ready; it also refuses an unknown actor while other writes accept one. `close` refuses an issue with an open `BLOCKS` blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and `refused`); `--force` skips the guard and leaves gates pending; `close` and `reopen` take several ids in one transaction, and their `--json` data is `{"closed": [digest...], "refused": [], "warnings": [...]}` and `{"reopened": [digest...], "refused": []}`. `sync` publishes the store to the data branch (`rbd-data`) of the project remote; it exits 7 when the remote is unreachable, 4 when a push is rejected twice, and 6 when a merge leaves a path that needs a person. On a store created with `--local` there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
 
 ### Converting from bd
 
@@ -290,9 +306,9 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 | 1 | unexpected failure |
 | 2 | usage error |
 | 3 | not found (issue, gate, wisp, memory key, store) |
-| 4 | conflict (already claimed, status transition not allowed) |
+| 4 | conflict (already claimed, status transition not allowed, close refused by the guard) |
 | 5 | busy (could not take the store lock within the wait) |
-| 6 | validation failed (bad id, invalid input, merge conflict needing a person; also `doctor` with an error check) |
+| 6 | validation failed (bad id, invalid input, bad metadata key or value or the 256-key limit, merge conflict needing a person; also `doctor` with an error check) |
 | 7 | remote unavailable (retryable) |
 
 ## Doctor
@@ -304,7 +320,7 @@ rbd doctor conflicts                                  # entries of conflicts.jso
 rbd doctor --clear-conflicts --yes                    # truncate conflicts.jsonl
 ```
 
-`doctor` prints one line per check and a summary; its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`.
+`doctor` prints one line per check and a summary; its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`. The checks include a non-fixable `metadata` warning when a node is over 256 metadata keys.
 
 ## Export
 
