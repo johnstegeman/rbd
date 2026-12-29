@@ -30,3 +30,8 @@ rbd-mcp = { path = "crates/rbd-mcp" }
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Line tables keep test backtraces useful while cutting compile, link and
+# cached target/ size; full DWARF is the default for the dev/test profile.
+[profile.dev]
+debug = "line-tables-only"

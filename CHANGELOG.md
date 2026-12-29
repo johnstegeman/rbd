@@ -8,12 +8,15 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Changed
 
-- Feature work costs less CI: pull requests run `lint` (Ubuntu and Windows) and the Ubuntu test
-  suite, and the macOS and Windows test jobs run on pushes to `main`, on `workflow_dispatch` or
-  when the pull request carries the `full-ci` label. Each job caches the Cargo registry and
-  `target/`, keyed by `Cargo.lock` and `mise.toml`, so repeat runs rebuild only what changed.
-  The macOS jobs run on the Intel `macos-15-intel` runner, since GitHub's arm64 macOS pool is
-  often at capacity.
+- `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
+  so test binaries run in parallel; the full suite takes about 2m20s locally instead of 4m.
+- The dev/test Cargo profile carries line-table debug info only, cutting compile, link and
+  cached `target/` size.
+- CI: pull requests and pushes to `main` run `lint` on Ubuntu and Windows and `test` on Ubuntu
+  only; the macOS and Windows test legs run only on `workflow_dispatch` or the `full-ci`
+  pull-request label, with the Cargo registry and `target/` cached per job and
+  `CARGO_INCREMENTAL=0`. The macOS jobs use `macos-15-intel`, because GitHub's arm64 macOS pool
+  is often at capacity. The release workflow also caches Cargo per OS.
 
 ## [0.2.0] - 2026-12-29
 

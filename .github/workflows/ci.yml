@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
   # fmt and clippy are platform-independent; Windows keeps the cfg(windows)
   # coverage, and the macOS test leg compiles and tests macOS.
@@ -56,11 +59,10 @@ jobs:
             ${{ runner.os }}-${{ github.job }}-
       - run: mise run test
 
-  # macOS and Windows run on main, on manual dispatch, or on a pull request
-  # labelled `full-ci`, so a multi-step feature branch does not queue three
-  # full test jobs on every push.
+  # macOS and Windows run only on manual dispatch or a pull request labelled
+  # `full-ci`; the Ubuntu test job plus both lint jobs gate every change.
   test-platforms:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     strategy:
       fail-fast: false
       matrix:

@@ -3,6 +3,8 @@ min_version = "2026.10.4"
 [tools]
 # The toolchain relate 1.99 MSRV needs, pinned exactly; mise.lock carries the checksums.
 rust = "1.100.1"
+# Test runner: runs test binaries in parallel (cargo test runs them one by one).
+"cargo:cargo-nextest" = "0.9.154"
 
 [tasks.spike]
 description = "Run Spike 0: create a markdown store, reopen it, run the ready query, check the notes and the cross-process lock."
@@ -17,8 +19,8 @@ description = "End-to-end smoke: init, create, ready, claim, close, sync to a lo
 run = "sh scripts/smoke.sh"
 
 [tasks.test]
-description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace). `cargo test --workspace` itself needs no credentials and no network. `--no-fail-fast` reports every failing test binary in one run."
-run = "cargo fetch --locked && cargo test --workspace --no-fail-fast"
+description = "Fetch all targets' crates (this may use the network once unless cached), then run the product test suite (workspace) under cargo-nextest, which runs test binaries in parallel. `nextest` itself needs no credentials and no network. `--no-fail-fast` reports every failing test binary in one run."
+run = "cargo fetch --locked && cargo nextest run --workspace --no-fail-fast"
 
 [tasks.test-linux]
 description = "Run the test suite on Linux in Docker with the Rust version mise pins (the CI Linux leg, locally; needs Docker and the network for crates)."
