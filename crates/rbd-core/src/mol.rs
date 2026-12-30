@@ -18,11 +18,11 @@ use crate::error::{Error, Result};
 use crate::formula::{
     find_formula, read_formula_file, resolve, Formula, ResolvedFormula, ResolvedStep,
 };
-use crate::gates::{add_gate, update_gate_metadata};
+use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
 use crate::ids::{child_id, generate_id, random_nonce};
 use crate::issues::{
-    create_note, list_of_strings, normalise_labels, opt_str, params, run, text, NewIssue, NewNote,
-    DEFAULT_PRIORITY, MOLECULE_TYPE,
+    create_note, list_of_strings, normalise_labels, opt_str, params, read_digest, resolve_issue_id,
+    run, text, Digest, IdMode, NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
 
@@ -74,6 +74,41 @@ pub struct PourOutcome {
     pub root: Option<String>,
     pub formula: String,
     pub steps: Vec<PouredStep>,
+}
+
+/// The newest gate on a molecule step: its id and state (`pending` or
+/// `passed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateRef {
+    pub id: String,
+    pub state: String,
+}
+
+/// Closed steps over all steps, the pair `mol show` and `molecule_exists`
+/// carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// One step of `mol show`: its digest row, the formula step keys it needs
+/// (ordered by the blockers' dotted numbers) and its newest gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShowStep {
+    #[serde(flatten)]
+    pub row: Digest,
+    pub needs: Vec<String>,
+    pub gate: Option<GateRef>,
+}
+
+/// The JSON `data` of `mol show`: the root's digest row, the steps in dotted
+/// order (closed steps included) and their progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MoleculeShow {
+    pub root: Digest,
+    pub steps: Vec<ShowStep>,
+    pub progress: Progress,
 }
 
 /// A step of the molecule planned in memory: the resolved formula step, the
@@ -235,6 +270,183 @@ pub fn mol_pour(
     })
 }
 
+/// Resolve `target` (a molecule root or any step of one) to its root id.
+///
+/// A missing id is `Error::NotFound` (exit 3); an id that is not a molecule
+/// or a step of one is `Error::Validation` (exit 6) naming it. Shared by
+/// `mol show`, `mol current` and `ready --mol`.
+pub fn resolve_molecule_root(conn: &mut Connection, target: &str) -> Result<String> {
+    let id = resolve_issue_id(conn, target, IdMode::Read)?;
+    let rows = run(
+        conn,
+        "MATCH (i:Issue {name: $id}) RETURN i.type",
+        params(&[("id", text(&id))]),
+    )?;
+    let type_ = rows
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(opt_str)
+        .unwrap_or_default();
+    if type_ == MOLECULE_TYPE {
+        return Ok(id);
+    }
+    // A step's parent is the molecule root (the lowest parent id, as the
+    // digest reports it when a merge leaves two `PARENT_OF` edges).
+    let rows = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(i:Issue {name: $id}) \
+         RETURN p.name, p.type ORDER BY p.name",
+        params(&[("id", text(&id))]),
+    )?;
+    if let Some(row) = rows.rows.first() {
+        if row.get(1).and_then(opt_str).as_deref() == Some(MOLECULE_TYPE) {
+            if let Some(parent) = row.first().and_then(opt_str) {
+                return Ok(parent);
+            }
+        }
+    }
+    Err(Error::Validation(format!(
+        "issue {id} is not a molecule or a step of one"
+    )))
+}
+
+/// `mol show`: resolve the target to its molecule root, then read the root and
+/// its `PARENT_OF` children in dotted order (closed steps included), each with
+/// the formula keys of the steps that block it and its newest gate.
+pub fn mol_show(conn: &mut Connection, target: &str) -> Result<MoleculeShow> {
+    let root_id = resolve_molecule_root(conn, target)?;
+    let root = read_digest(conn, &root_id)?;
+    let step_ids = ordered_step_ids(conn, &root_id)?;
+    let mut digests: BTreeMap<String, Digest> = BTreeMap::new();
+    for id in &step_ids {
+        digests.insert(id.clone(), read_digest(conn, id)?);
+    }
+    let blockers = step_blockers(conn, &root_id, &step_ids)?;
+    let gates = all_gates(conn)?;
+    let mut steps: Vec<ShowStep> = Vec::with_capacity(step_ids.len());
+    for id in &step_ids {
+        let row = digests
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::Unexpected(format!("step {id} was not read")))?;
+        let needs: Vec<String> = blockers
+            .get(id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|blocker| step_label_key(digests.get(blocker)).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gate = newest_gate(
+            gates
+                .iter()
+                .filter(|gate| gate.issue.as_str() == id.as_str()),
+        );
+        steps.push(ShowStep { row, needs, gate });
+    }
+    let done = steps
+        .iter()
+        .filter(|step| step.row.status == "closed")
+        .count();
+    let total = steps.len();
+    Ok(MoleculeShow {
+        root,
+        steps,
+        progress: Progress { done, total },
+    })
+}
+
+/// The molecule's steps: its direct `PARENT_OF` children in dotted order
+/// (`<root>.2` before `<root>.10`; the suffix is parsed, never string-sorted).
+fn ordered_step_ids(conn: &mut Connection, root: &str) -> Result<Vec<String>> {
+    let rows = run(
+        conn,
+        "MATCH (r:Issue {name: $root})-[:PARENT_OF]->(s:Issue) RETURN DISTINCT s.name",
+        params(&[("root", text(root))]),
+    )?;
+    let mut ids: Vec<String> = rows
+        .rows
+        .iter()
+        .filter_map(|row| row.first().and_then(opt_str))
+        .collect();
+    ids.sort_by(|a, b| {
+        dotted_order(root, a)
+            .cmp(&dotted_order(root, b))
+            .then_with(|| a.cmp(b))
+    });
+    Ok(ids)
+}
+
+/// Each step's blockers among the molecule's own steps, restricted to
+/// `(b:Issue)-[:BLOCKS]->(s:Issue)`, ordered by the blocker's dotted number.
+fn step_blockers(
+    conn: &mut Connection,
+    root: &str,
+    step_ids: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let rows = run(
+        conn,
+        "MATCH (b:Issue)-[:BLOCKS]->(s:Issue) WHERE b.name IN $ids AND s.name IN $ids \
+         RETURN s.name, b.name",
+        params(&[(
+            "ids",
+            Value::List(Arc::new(step_ids.iter().map(|id| text(id)).collect())),
+        )]),
+    )?;
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &rows.rows {
+        if let (Some(blocked), Some(blocker)) =
+            (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
+        {
+            map.entry(blocked).or_default().push(blocker);
+        }
+    }
+    for list in map.values_mut() {
+        list.sort_by(|a, b| {
+            dotted_order(root, a)
+                .cmp(&dotted_order(root, b))
+                .then_with(|| a.cmp(b))
+        });
+        list.dedup();
+    }
+    Ok(map)
+}
+
+/// The formula step key a step's `step:<key>` label carries.
+fn step_label_key(digest: Option<&Digest>) -> Option<&str> {
+    digest?
+        .labels
+        .iter()
+        .find_map(|label| label.strip_prefix(STEP_LABEL_PREFIX))
+}
+
+/// A step's number in the molecule: the `<n>` of `<root>.<n>`, or `u64::MAX`
+/// when the id is not a dotted child of `root`.
+fn dotted_order(root: &str, id: &str) -> u64 {
+    id.strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// The step's newest gate: pending preferred over passed, then `created_at`
+/// descending, then id ascending; `None` when the step has none.
+fn newest_gate<'a>(gates: impl Iterator<Item = &'a Gate>) -> Option<GateRef> {
+    gates
+        .min_by(|a, b| {
+            let rank = |gate: &Gate| if gate.state == "passed" { 1u8 } else { 0u8 };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|gate| GateRef {
+            id: gate.id.clone(),
+            state: gate.state.clone(),
+        })
+}
+
 /// The formula to pour: the named file when `--file` was given, otherwise the
 /// first hit by name on the formula search path.
 fn read_formula(store: &Path, req: &PourRequest) -> Result<Formula> {
@@ -267,15 +479,7 @@ struct ExistingMolecule {
     root: String,
     title: String,
     status: String,
-    progress: MoleculeProgress,
-}
-
-/// Closed steps over all steps, the pair `mol show` and `molecule_exists`
-/// carry.
-#[derive(Debug, Serialize)]
-struct MoleculeProgress {
-    done: usize,
-    total: usize,
+    progress: Progress,
 }
 
 /// The `--unique-label` guard (ADR 0018, clarifications 1 and 2): refuse with
@@ -315,7 +519,7 @@ fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
             root,
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
             status: row.get(2).and_then(opt_str).unwrap_or_default(),
-            progress: MoleculeProgress { done, total },
+            progress: Progress { done, total },
         });
     }
     if existing.is_empty() {

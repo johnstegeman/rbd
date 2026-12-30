@@ -12,16 +12,16 @@ use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_pour,
+    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_pour, mol_show,
     now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue,
     remember, reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver,
     show_issue, show_wisp, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
     with_store_read, with_store_write, CloseWarning, Comment, ConflictRecord, ConversionReport,
     ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef,
     Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate,
-    ListFilter, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
-    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    ListFilter, MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace,
+    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
+    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -556,6 +556,11 @@ enum MolCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show a molecule: its steps in dotted order and their progress.
+    Show {
+        /// The molecule root id or any step of it.
+        id: String,
+    },
 }
 
 fn run() -> Result<u8, Error> {
@@ -741,6 +746,7 @@ fn run() -> Result<u8, Error> {
                 unique_label.clone(),
                 *dry_run,
             ),
+            MolCommand::Show { id } => cmd_mol_show(&cli, id),
         },
         Some(Command::Ready {
             label_filter,
@@ -1331,6 +1337,33 @@ fn print_pour(outcome: &PourOutcome) {
         Some(root) => println!("{root}"),
         None => println!("(dry run)"),
     }
+}
+
+/// `rbd mol show`: the molecule under the shared lock. A step id resolves to
+/// its root through `mol_show`; the JSON form is the `{root, steps, progress}`
+/// object and the text form is one line per step then `progress done/total`.
+fn cmd_mol_show(cli: &Cli, id: &str) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let show = with_store_read(&where_out.data, |conn| mol_show(conn, id))?;
+    if cli.json {
+        println!("{}", Envelope::success(&show).to_json());
+    } else {
+        print_molecule(&show);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol show`: `<id> [<status>] <title>` per step, with a
+/// ` [gate: <state>]` marker on a gated step, then `progress <done>/<total>`.
+fn print_molecule(show: &MoleculeShow) {
+    for step in &show.steps {
+        let mut line = format!("{} [{}] {}", step.row.id, step.row.status, step.row.title);
+        if let Some(gate) = &step.gate {
+            line.push_str(&format!(" [gate: {}]", gate.state));
+        }
+        println!("{line}");
+    }
+    println!("progress {}/{}", show.progress.done, show.progress.total);
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.
