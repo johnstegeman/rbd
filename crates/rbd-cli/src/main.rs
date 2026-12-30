@@ -12,16 +12,16 @@ use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_formulas, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis,
-    parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
-    reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
-    show_wisp, stats, sync_dry_run, sync_store, update_routed, wisp_gc, with_store_read,
-    with_store_write, CloseWarning, Comment, ConflictRecord, ConversionReport, ConvertInput,
-    ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
-    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
-    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
-    UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
-    DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_pour,
+    now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue,
+    remember, reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver,
+    show_issue, show_wisp, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
+    with_store_read, with_store_write, CloseWarning, Comment, ConflictRecord, ConversionReport,
+    ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef,
+    Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate,
+    ListFilter, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
+    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -242,6 +242,11 @@ enum Command {
     Formula {
         #[command(subcommand)]
         command: FormulaCommand,
+    },
+    /// Molecules: pour a formula into a molecule.
+    Mol {
+        #[command(subcommand)]
+        command: MolCommand,
     },
     /// List the open issues that are ready to pick up.
     Ready {
@@ -528,6 +533,31 @@ enum FormulaCommand {
     List,
 }
 
+#[derive(Subcommand)]
+enum MolCommand {
+    /// Pour a formula into a molecule: a root issue plus one child per step.
+    Pour {
+        /// The formula name (the file base, without `.formula.toml`).
+        name: String,
+        /// Read this formula file instead of searching the formula path.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// A formula variable as K=V (repeatable; splits at the first `=`).
+        #[arg(long = "var", value_name = "K=V")]
+        var: Vec<String>,
+        /// Add a label to the root and every step (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        label: Vec<String>,
+        /// Refuse when an unfinished molecule already carries this label, and
+        /// put the label on the new molecule too.
+        #[arg(long = "unique-label", value_name = "LABEL")]
+        unique_label: Option<String>,
+        /// Run every check, the guard included, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 fn run() -> Result<u8, Error> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -693,6 +723,24 @@ fn run() -> Result<u8, Error> {
         },
         Some(Command::Formula { command }) => match command {
             FormulaCommand::List => cmd_formula_list(&cli),
+        },
+        Some(Command::Mol { command }) => match command {
+            MolCommand::Pour {
+                name,
+                file,
+                var,
+                label,
+                unique_label,
+                dry_run,
+            } => cmd_mol_pour(
+                &cli,
+                name,
+                file.clone(),
+                var,
+                label,
+                unique_label.clone(),
+                *dry_run,
+            ),
         },
         Some(Command::Ready {
             label_filter,
@@ -987,20 +1035,25 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     Ok(0)
 }
 
-/// One `--set-metadata K=V` flag: split at the first `=` so the value may
-/// contain `=`; no `=` is a usage error (exit 2). The value may be empty.
-fn parse_metadata_flag(raw: &str) -> Result<(String, String), Error> {
+/// One `K=V` flag: split at the first `=` so the value may contain `=`; no
+/// `=` is a usage error (exit 2, naming `flag`). The value may be empty.
+fn parse_kv_flag(flag: &str, raw: &str) -> Result<(String, String), Error> {
     let Some((key, value)) = raw.split_once('=') else {
-        return Err(Error::Usage("--set-metadata needs K=V".to_string()));
+        return Err(Error::Usage(format!("{flag} needs K=V")));
     };
     Ok((key.to_string(), value.to_string()))
 }
 
+/// Parse every `K=V` flag of one call.
+fn parse_kv_flags(flag: &str, raw: &[String]) -> Result<Vec<(String, String)>, Error> {
+    raw.iter()
+        .map(|value| parse_kv_flag(flag, value.as_str()))
+        .collect()
+}
+
 /// Parse every `--set-metadata K=V` flag of one call.
 fn parse_metadata_flags(raw: &[String]) -> Result<Vec<(String, String)>, Error> {
-    raw.iter()
-        .map(|flag| parse_metadata_flag(flag.as_str()))
-        .collect()
+    parse_kv_flags("--set-metadata", raw)
 }
 
 /// `rbd update`: one transaction, routed by id shape in `rbd-core`
@@ -1208,6 +1261,76 @@ fn cmd_formula_list(cli: &Cli) -> Result<u8, Error> {
         }
     }
     Ok(0)
+}
+
+/// `rbd mol pour`: pour a formula into a molecule and its step children. A
+/// real pour runs under the exclusive lock, so the `--unique-label` guard
+/// reads the store in the same transaction as the writes; a `--dry-run` runs
+/// every check under the shared lock and writes nothing. The text form prints
+/// one line per step and ends with the root id (or `(dry run)`).
+fn cmd_mol_pour(
+    cli: &Cli,
+    name: &str,
+    file: Option<PathBuf>,
+    var: &[String],
+    label: &[String],
+    unique_label: Option<String>,
+    dry_run: bool,
+) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let request = PourRequest {
+        name: name.to_string(),
+        file,
+        vars: parse_kv_flags("--var", var)?,
+        labels: label.to_vec(),
+        unique_label,
+        dry_run,
+    };
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let outcome = if dry_run {
+        with_store_read(&where_out.data, |conn| {
+            mol_pour(
+                conn,
+                &where_out.store,
+                &request,
+                &where_out.prefix,
+                &actor,
+                &now,
+            )
+        })?
+    } else {
+        with_store_write(&where_out.data, |conn| {
+            mol_pour(
+                conn,
+                &where_out.store,
+                &request,
+                &where_out.prefix,
+                &actor,
+                &now,
+            )
+        })?
+    };
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        print_pour(&outcome);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol pour`: `<key> <id> <title>` per step, the id
+/// `(dry-run)` when nothing was written, and the root id last (or
+/// `(dry run)`).
+fn print_pour(outcome: &PourOutcome) {
+    for step in &outcome.steps {
+        let id = step.id.as_deref().unwrap_or("(dry-run)");
+        println!("{} {} {}", step.key, id, step.title);
+    }
+    match &outcome.root {
+        Some(root) => println!("{root}"),
+        None => println!("(dry run)"),
+    }
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.
