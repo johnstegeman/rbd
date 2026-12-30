@@ -101,8 +101,9 @@ pub use memories::{
 };
 pub use merge::{canonical_text, merge_notes, Note, Prop};
 pub use mol::{
-    mol_current, mol_pour, mol_show, resolve_molecule_root, step_key, CurrentFrame, GateRef,
-    IssueRow, MoleculeShow, PourOutcome, PourRequest, PouredStep, Progress, ShowStep, StepEntry,
+    mol_current, mol_pour, mol_ready, mol_show, resolve_molecule_root, step_key, CurrentFrame,
+    GateRef, IssueRow, MoleculeShow, PourOutcome, PourRequest, PouredStep, Progress, ReadyMolecule,
+    ShowStep, StepEntry,
 };
 pub use prime::{
     prime, PrimeCounts, PrimeMemories, PrimeMemory, PrimeOmitted, PrimeOptions, PrimeOutput,

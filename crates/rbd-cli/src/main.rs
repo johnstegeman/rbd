@@ -13,16 +13,16 @@ use rbd_core::{
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current, mol_pour,
-    mol_show, now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues, recall,
-    release_issue, remember, reopen_issues, resolve_actor, resolve_gate, resolve_store,
+    mol_ready, mol_show, now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues,
+    recall, release_issue, remember, reopen_issues, resolve_actor, resolve_gate, resolve_store,
     run_merge_driver, show_issue, show_wisp, stats, step_key, sync_dry_run, sync_store,
     update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
     ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest,
     DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
     GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, ListFilter, MoleculeShow, NewIssue,
-    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
-    SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
-    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ReadyMolecule,
+    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
+    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -256,6 +256,9 @@ enum Command {
         /// Stop after this many issues.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        /// List only the ready steps of this molecule (a root or any step of it).
+        #[arg(long = "mol", value_name = "ID")]
+        mol: Option<String>,
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
@@ -759,6 +762,7 @@ fn run() -> Result<u8, Error> {
         Some(Command::Ready {
             label_filter,
             limit,
+            mol,
         }) => cmd_ready(
             &cli,
             ListFilter {
@@ -768,6 +772,7 @@ fn run() -> Result<u8, Error> {
                 limit: *limit,
                 ..ListFilter::default()
             },
+            mol.as_deref(),
         ),
         Some(Command::Blocked) => cmd_blocked(&cli),
         Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
@@ -1425,9 +1430,24 @@ fn print_frames(frames: &[CurrentFrame]) {
     }
 }
 
-/// `rbd ready`: open digests with no reason, in `list` order.
-fn cmd_ready(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
+/// `rbd ready`: open digests with no reason, in `list` order. With `--mol` the
+/// same rules restricted to the steps of that molecule, as `{molecule_id,
+/// molecule_title, total_steps, ready_steps, steps}` and a one-line header in
+/// the text form.
+fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
+    if let Some(target) = mol {
+        let ready = with_store_read(&where_out.data, |conn| mol_ready(conn, target, &filter))?;
+        if cli.json {
+            println!("{}", Envelope::success(&ready).to_json());
+        } else {
+            print_mol_ready_line(&ready);
+            for digest in &ready.steps {
+                print_digest_line(digest);
+            }
+        }
+        return Ok(0);
+    }
     let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, &filter))?;
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
@@ -1437,6 +1457,15 @@ fn cmd_ready(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
         }
     }
     Ok(0)
+}
+
+/// The `ready --mol` text header: the molecule, then its `ready/total` counts,
+/// above the one digest line per ready step.
+fn print_mol_ready_line(ready: &ReadyMolecule) {
+    println!(
+        "molecule: {} — {} · {}/{} ready",
+        ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
+    );
 }
 
 /// `rbd blocked`: open digests with their reasons, in `list` order.

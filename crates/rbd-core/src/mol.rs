@@ -22,10 +22,10 @@ use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
 use crate::ids::{child_id, generate_id, random_nonce};
 use crate::issues::{
     create_note, list_of_strings, normalise_labels, opt_str, params, read_digest, resolve_issue_id,
-    run, text, Digest, IdMode, NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
+    run, text, Digest, IdMode, ListFilter, NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
-use crate::readiness::{reasons_map, Reason};
+use crate::readiness::{ready_issues, reasons_map, Reason};
 
 /// The metadata key every note of a molecule carries: the formula's name.
 const FORMULA_KEY: &str = "mol.formula";
@@ -366,6 +366,61 @@ pub fn mol_show(conn: &mut Connection, target: &str) -> Result<MoleculeShow> {
         root,
         steps,
         progress: Progress { done, total },
+    })
+}
+
+/// The JSON `data` of `ready --mol`: the molecule, its step count over every
+/// step (closed included), how many of its steps are ready before `--limit`
+/// truncates the rows, and those ready rows as digest rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyMolecule {
+    pub molecule_id: String,
+    pub molecule_title: String,
+    pub total_steps: usize,
+    pub ready_steps: usize,
+    pub steps: Vec<Digest>,
+}
+
+/// `ready --mol`: the ordinary ready rules ([`ready_issues`]) restricted to
+/// the steps of the named molecule. `target` is the root or any step of it (a
+/// step resolves to its root, as `mol show` does); a missing id is
+/// `Error::NotFound` (exit 3), an id that is not a molecule or a step of one
+/// is `Error::Validation` (exit 6).
+///
+/// Only the molecule's own steps can be listed: the root is never a row, a
+/// closed step is dropped by the open-only ready listing, a step behind an
+/// unmet `needs` or a pending gate is a blocked row, and `filter` still
+/// applies. `filter.limit` truncates `steps` only; `ready_steps` is counted
+/// before it.
+pub fn mol_ready(
+    conn: &mut Connection,
+    target: &str,
+    filter: &ListFilter,
+) -> Result<ReadyMolecule> {
+    let root = resolve_molecule_root(conn, target)?;
+    let title = read_digest(conn, &root)?.title;
+    let total_steps = ordered_step_ids(conn, &root)?.len();
+    let ready = ready_issues(
+        conn,
+        &ListFilter {
+            limit: None,
+            ..filter.clone()
+        },
+    )?;
+    let mut steps: Vec<Digest> = ready
+        .into_iter()
+        .filter(|digest| digest.parent.as_deref() == Some(root.as_str()))
+        .collect();
+    let ready_steps = steps.len();
+    if let Some(limit) = filter.limit {
+        steps.truncate(limit);
+    }
+    Ok(ReadyMolecule {
+        molecule_id: root,
+        molecule_title: title,
+        total_steps,
+        ready_steps,
+        steps,
     })
 }
 
