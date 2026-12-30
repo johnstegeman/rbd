@@ -18,6 +18,7 @@ mod git;
 pub mod ids;
 pub mod init;
 pub mod issues;
+pub mod lint;
 pub mod lock;
 pub mod memories;
 pub mod merge;
@@ -26,6 +27,7 @@ pub mod mol;
 pub mod prime;
 pub mod readiness;
 pub mod resolve;
+pub mod stale;
 pub mod stats;
 pub mod store;
 pub mod sync;
@@ -36,7 +38,8 @@ pub mod wisps;
 pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use comments::{add_comment, list_comments, Comment, MAX_COMMENT_BYTES};
 pub use config::{
-    default_prefix, is_store, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH, SCHEMA_VERSION,
+    default_prefix, is_store, lint_sections, validate_prefix, Config, CONFIG_FILE, DEFAULT_BRANCH,
+    LINT_SECTIONS, LINT_SECTIONS_PREFIX, SCHEMA_VERSION,
 };
 pub use conflicts::{
     append_conflict, conflicts_path, read_conflicts, ConflictRecord, CONFLICTS_FILE,
@@ -92,6 +95,9 @@ pub use issues::{
     UpdateOutcome, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, MOLECULE_TYPE, STATUSES, TYPES,
     UPDATABLE_STATUSES,
 };
+pub use lint::{
+    lint_issues, LintFilter, LintReport, LintResult, LintRules, DEFAULT_LINT_SECTION, LINTED_TYPES,
+};
 pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
     DEFAULT_WAIT_MS, LOCK_FILE, WAIT_ENV,
@@ -115,13 +121,18 @@ pub use resolve::{
     canonicalize, path_eq, resolve_store, resolve_with, GitCliProbe, GitInfo, GitProbe, Kind,
     ResolveRequest, Resolved, ResolvedBy, WhereOutput,
 };
+pub use stale::{
+    stale_issues, StaleFilter, StaleReport, StaleRow, DEFAULT_STALE_STATUSES, STALE_DEFAULT_DAYS,
+    STALE_DEFAULT_LIMIT, STALE_STATUSES,
+};
 pub use stats::{stats, IssueCounts, Stats, WispCounts};
 pub use store::{open_store, with_store_read, with_store_write, OpenMode, Store, BODY_PROPERTIES};
 pub use sync::{
     settle_ontology, sync_dry_run, sync_store, DryRunOutcome, SyncOptions, SyncOutcome,
 };
 pub use time::{
-    format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_any_millis, parse_rfc3339_millis,
+    format_rfc3339_millis, now_rfc3339_millis, now_unix_millis, parse_rfc3339_any_millis,
+    parse_rfc3339_millis,
 };
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;

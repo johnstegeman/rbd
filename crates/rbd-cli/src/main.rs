@@ -11,18 +11,19 @@ use clap::{Parser, Subcommand};
 use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
-    doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current, mol_pour,
-    mol_ready, mol_show, now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues,
-    recall, release_issue, remember, reopen_issues, resolve_actor, resolve_gate, resolve_store,
-    run_merge_driver, show_issue, show_wisp, stats, sync_dry_run, sync_store, update_routed,
-    wisp_gc, with_store_read, with_store_write, CloseWarning, Comment, ConflictRecord,
-    ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
-    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
-    InitOptions, InitOutcome, IssueRow, IssueUpdate, ListFilter, MoleculeShow, NewIssue,
-    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
-    SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
-    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, lint_issues,
+    list_comments, list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current,
+    mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis, parse_wisp_age, prime,
+    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
+    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stale_issues, stats,
+    sync_dry_run, sync_store, update_routed, wisp_gc, with_store_read, with_store_write,
+    CloseWarning, Comment, Config, ConflictRecord, ConversionReport, ConvertInput, ConvertRequest,
+    CurrentFrame, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
+    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter,
+    LintRules, ListFilter, MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions,
+    PrimeWorkspace, PromoteOutcome, ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions,
+    SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
+    DEFAULT_WISP_GC_AGE, GATE_TYPES, STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
 
 #[derive(Parser)]
@@ -262,6 +263,31 @@ enum Command {
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
+    /// List issues not updated within N days (stale in-progress and open work).
+    Stale {
+        /// The cutoff in days: an issue whose updated_at is at least this old is stale.
+        #[arg(long, short = 'd', value_name = "N", default_value_t = STALE_DEFAULT_DAYS)]
+        days: i64,
+        /// Only this status: open, in_progress, blocked or deferred (default is the first three).
+        #[arg(long, short = 's', value_name = "STATUS")]
+        status: Option<String>,
+        /// Stop after this many issues.
+        #[arg(long, short = 'n', value_name = "N", default_value_t = STALE_DEFAULT_LIMIT)]
+        limit: i64,
+        #[command(flatten)]
+        label_filter: LabelArgs,
+    },
+    /// Report issues missing required sections (acceptance criteria on a task by default).
+    Lint {
+        /// Lint exactly these issue ids (an unknown id is an error).
+        ids: Vec<String>,
+        /// Only issues with this status (default open; `all` lints every status).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Only issues of this type.
+        #[arg(long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+    },
     /// Store a durable project fact; the text form prints its key.
     Remember {
         /// The text; `-` reads it from stdin.
@@ -368,10 +394,11 @@ enum Command {
     },
 }
 
-/// The list-and-ready flags they share: the label filters, wisps and the
-/// molecule-step exclusion.
+/// The label filters of `list`, `ready` and `stale` (ADR 0015 grammar): a
+/// repeatable `--label` (every one required, a comma inside a value is AND
+/// shorthand) and a repeatable `--label-any` (at least one required).
 #[derive(clap::Args)]
-struct LabelFilterArgs {
+struct LabelArgs {
     /// Only issues carrying every one of these labels (repeatable; a comma
     /// inside one value is AND shorthand).
     #[arg(long = "label", value_name = "LABEL")]
@@ -380,6 +407,14 @@ struct LabelFilterArgs {
     /// comma inside one value splits it).
     #[arg(long = "label-any", value_name = "LABEL")]
     label_any: Vec<String>,
+}
+
+/// The list-and-ready flags they share: the label filters, wisps and the
+/// molecule-step exclusion.
+#[derive(clap::Args)]
+struct LabelFilterArgs {
+    #[command(flatten)]
+    labels: LabelArgs,
     /// Merge local-only wisp rows into the listing.
     #[arg(long = "include-wisps", alias = "include-ephemeral")]
     include_wisps: bool,
@@ -637,8 +672,8 @@ fn run() -> Result<u8, Error> {
                 status: status.clone(),
                 type_: type_.clone(),
                 assignee: assignee.clone(),
-                labels: label_filter.label.clone(),
-                label_any: label_filter.label_any.clone(),
+                labels: label_filter.labels.label.clone(),
+                label_any: label_filter.labels.label_any.clone(),
                 priority: *priority,
                 all: *all,
                 include_wisps: label_filter.include_wisps,
@@ -771,8 +806,8 @@ fn run() -> Result<u8, Error> {
         }) => cmd_ready(
             &cli,
             ListFilter {
-                labels: label_filter.label.clone(),
-                label_any: label_filter.label_any.clone(),
+                labels: label_filter.labels.label.clone(),
+                label_any: label_filter.labels.label_any.clone(),
                 include_wisps: label_filter.include_wisps,
                 exclude_molecule_steps: label_filter.exclude_molecule_steps,
                 limit: *limit,
@@ -781,6 +816,29 @@ fn run() -> Result<u8, Error> {
             mol.as_deref(),
         ),
         Some(Command::Blocked) => cmd_blocked(&cli),
+        Some(Command::Stale {
+            days,
+            status,
+            limit,
+            label_filter,
+        }) => cmd_stale(
+            &cli,
+            StaleFilter {
+                days: *days,
+                status: status.clone(),
+                limit: *limit,
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
+            },
+        ),
+        Some(Command::Lint { ids, status, type_ }) => cmd_lint(
+            &cli,
+            LintFilter {
+                ids: ids.clone(),
+                status: status.clone(),
+                type_: type_.clone(),
+            },
+        ),
         Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
         Some(Command::Recall { key }) => cmd_recall(&cli, key),
         Some(Command::Memories { query }) => cmd_memories(&cli, query.as_deref()),
@@ -1055,6 +1113,53 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     } else {
         for digest in &digests {
             print_digest_line(digest);
+        }
+    }
+    Ok(0)
+}
+/// `rbd stale`: digest rows plus `days_stale`.
+fn cmd_stale(cli: &Cli, filter: StaleFilter) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let now = now_unix_millis();
+    let report = with_store_read(&where_out.data, |conn| stale_issues(conn, &filter, now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&report).to_json());
+    } else {
+        for row in &report.issues {
+            println!("{}", stale_line(row));
+        }
+    }
+    Ok(0)
+}
+
+/// One `stale` text line: the digest line with the age in parentheses.
+fn stale_line(row: &StaleRow) -> String {
+    let age = match row.days_stale {
+        Some(days) => format!("{days}d stale"),
+        None => "unknown age".to_string(),
+    };
+    format!("{} ({age})", digest_line(&row.digest))
+}
+
+/// `rbd lint`: findings for missing required sections. Findings are data, so
+/// the exit code is 0 either way.
+fn cmd_lint(cli: &Cli, filter: LintFilter) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    // The `lint_sections_<type>` keys are read here and nowhere else: a bad
+    // key is exit 6 from `lint` only (ADR 0019).
+    let config = Config::load(&where_out.store)?;
+    let rules = LintRules::from_config(&config)?;
+    let report = with_store_read(&where_out.data, |conn| lint_issues(conn, &rules, &filter))?;
+    if cli.json {
+        println!("{}", Envelope::success(&report).to_json());
+    } else if report.results.is_empty() {
+        println!("no lint warnings ({} issues checked)", report.checked);
+    } else {
+        for result in &report.results {
+            println!("{} [{}]: {}", result.id, result.type_, result.title);
+            for section in &result.missing {
+                println!("  missing: {section}");
+            }
         }
     }
     Ok(0)

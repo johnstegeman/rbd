@@ -860,7 +860,7 @@ fn edge_ref(row: &[Value]) -> EdgeRef {
 /// Split every label filter value on `,`, keeping each piece verbatim; a
 /// piece that is empty or whitespace-only is a usage error. `--label` is AND
 /// and `--label-any` is OR, and a comma inside a value means the same in both.
-fn label_values(values: &[String]) -> Result<Vec<String>> {
+pub(crate) fn label_values(values: &[String]) -> Result<Vec<String>> {
     let mut pieces = Vec::new();
     for value in values {
         for piece in value.split(',') {
@@ -876,7 +876,7 @@ fn label_values(values: &[String]) -> Result<Vec<String>> {
 /// Every one of the AND labels is present and, when the OR list is
 /// non-empty, so is at least one of those. Exact, case-sensitive, and never
 /// trimmed.
-fn labels_match(labels: &[String], all_of: &[String], any_of: &[String]) -> bool {
+pub(crate) fn labels_match(labels: &[String], all_of: &[String], any_of: &[String]) -> bool {
     let present = |wanted: &String| labels.iter().any(|value| value == wanted);
     all_of.iter().all(present) && (any_of.is_empty() || any_of.iter().any(present))
 }
@@ -915,6 +915,30 @@ fn digest_matches(
     labels_match(&digest.labels, all_of, any_of)
 }
 
+/// The listing query shared by `list_issues` and `stale_issues`: the columns
+/// [`digest_from_list_row`] reads, in order — id, title, status, priority,
+/// type, assignee, created_at, labels, updated_at.
+pub(crate) const LIST_QUERY: &str = "MATCH (i:Issue) RETURN i.name, i.title, i.status, \
+     i.priority, i.type, i.assignee, i.created_at, i.labels, i.updated_at";
+
+/// Build one digest from a row of [`LIST_QUERY`], leaving `parent` and
+/// `blocked_by` empty for the caller to fill.
+pub(crate) fn digest_from_list_row(row: &[Value]) -> Digest {
+    Digest {
+        id: row.first().and_then(opt_str).unwrap_or_default(),
+        title: row.get(1).and_then(opt_str).unwrap_or_default(),
+        status: row.get(2).and_then(opt_str).unwrap_or_default(),
+        priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+        type_: row.get(4).and_then(opt_str).unwrap_or_default(),
+        assignee: row.get(5).and_then(opt_str),
+        parent: None,
+        blocked_by: Vec::new(),
+        labels: sorted_labels(row, 7),
+        updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
+        wisp: false,
+    }
+}
+
 /// List issue digests with the filters, in a deterministic order: priority,
 /// then `created_at`, then id. Closed issues are excluded unless the filter
 /// names a status or sets `all`. With `include_wisps`, wisp rows merge into the
@@ -950,30 +974,14 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
         BTreeSet::new()
     };
 
-    let rows = run(
-        conn,
-        "MATCH (i:Issue) RETURN i.name, i.title, i.status, i.priority, i.type, \
-         i.assignee, i.created_at, i.labels, i.updated_at",
-        BTreeMap::new(),
-    )?;
+    let rows = run(conn, LIST_QUERY, BTreeMap::new())?;
 
     let mut picked: Vec<(i64, String, Digest)> = Vec::new();
     for row in &rows.rows {
-        let labels = sorted_labels(row, 7);
+        // The listing query's column order: 6 is `created_at`, inside the
+        // digest at index 7.
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
-        let digest = Digest {
-            id: row.first().and_then(opt_str).unwrap_or_default(),
-            title: row.get(1).and_then(opt_str).unwrap_or_default(),
-            status: row.get(2).and_then(opt_str).unwrap_or_default(),
-            priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
-            type_: row.get(4).and_then(opt_str).unwrap_or_default(),
-            assignee: row.get(5).and_then(opt_str),
-            parent: None,
-            blocked_by: Vec::new(),
-            labels,
-            updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
-            wisp: false,
-        };
+        let digest = digest_from_list_row(row);
         if filter.exclude_molecule_steps && molecule_steps.contains(&digest.id) {
             continue;
         }
@@ -1029,7 +1037,7 @@ fn molecule_step_ids(conn: &mut Connection) -> Result<BTreeSet<String>> {
 }
 
 /// Every `PARENT_OF` edge as child id → parent id.
-fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
+pub(crate) fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
     let rows = run(
         conn,
         "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) RETURN c.name, p.name",

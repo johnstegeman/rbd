@@ -361,7 +361,7 @@ const VISIBLE: [&str; 14] = [
     "discover_tools",
     "get_tool_info",
 ];
-const HIDDEN: [&str; 23] = [
+const HIDDEN: [&str; 25] = [
     "reopen",
     "release",
     "gate_add",
@@ -385,8 +385,10 @@ const HIDDEN: [&str; 23] = [
     "mol_show",
     "mol_current",
     "formula_list",
+    "stale",
+    "lint",
 ];
-const READ_ONLY_TOOLS: [&str; 17] = [
+const READ_ONLY_TOOLS: [&str; 19] = [
     "ready",
     "blocked",
     "list",
@@ -404,6 +406,8 @@ const READ_ONLY_TOOLS: [&str; 17] = [
     "mol_show",
     "mol_current",
     "formula_list",
+    "stale",
+    "lint",
 ];
 const DESTRUCTIVE_TOOLS: [&str; 4] = ["forget", "wisp_delete", "wisp_gc", "doctor"];
 
@@ -476,7 +480,7 @@ async fn include_hidden_lists_all_thirty_seven() {
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
     let all: Vec<&str> = VISIBLE.iter().chain(HIDDEN.iter()).copied().collect();
     assert_eq!(names, all);
-    assert_eq!(names.len(), 37);
+    assert_eq!(names.len(), 39);
     assert_annotations(&list.tools);
     client.cancel().await.expect("cancel");
 }

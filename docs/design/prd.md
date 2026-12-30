@@ -94,7 +94,7 @@ Core flows: find what is ready, claim it, work, close it with a reason; discover
 | Molecules | mol pour from a formula (with the opt-in `--unique-label L` guard of ADR 0018, which refuses with `molecule_exists` (exit 4) when an unfinished molecule already carries `L` and also labels the new molecule with `L`; without the flag there is no guard), mol show (its `{root, steps, progress}` differs from bd's subgraph), mol current, ready scoped to a molecule, formula list. Formulas come from `--file` or the search path `RBD_FORMULA_PATH`, `<store>/formulas/`, `~/.rbd/formulas/`; a name no directory holds is `not_found` (exit 3). Templates are excluded from ready. | Must |
 | Wisps | Ephemeral tier excluded from sync. promote converts a wisp to a durable issue. Wisp delete and garbage collection. | Must |
 | Memories | remember, recall, memories, forget. Synced. Injected in the prime block. | Must |
-| Hygiene | stale (by updated\\_at cutoff) and lint (required template sections such as Acceptance Criteria). | Should |
+| Hygiene | stale (by updated\_at cutoff: `--days`, `--status`, `--limit`, label filters; digest rows plus `days_stale`) and lint (required template sections per type, `acceptance` on tasks by default, additive `lint_sections_<type>` config; bd-shaped `{total, issues, checked, results}`). ADR 0019. | Should |
 | Agent surface | prime with a lean mode, and a json flag on every read command with stable shapes and exit codes. | Must |
 | Sync | sync (commit, fetch, merge, reload, push), push, pull, status. See Storage and sync. | Must |
 | Doctor | doctor checks store integrity: dangling links, duplicate ids, schema version, unresolved sync conflicts. | Should |

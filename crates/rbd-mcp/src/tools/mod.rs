@@ -399,6 +399,26 @@ pub const TOOLS: &[ToolSpec] = &[
         schema: schema_of::<hidden::FormulaListArgs>,
         run: hidden::formula_list,
     },
+    ToolSpec {
+        name: "stale",
+        summary: "List issues not updated within N days (default 30) as digest rows plus days_stale; status is open, in_progress, blocked or deferred.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::StaleArgs>,
+        run: hidden::stale,
+    },
+    ToolSpec {
+        name: "lint",
+        summary: "Report issues missing required sections (acceptance criteria on a task by default) as {total, issues, checked, results}.",
+        hidden: true,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        schema: schema_of::<hidden::LintArgs>,
+        run: hidden::lint,
+    },
 ];
 
 /// The tool registered under `name`, hidden or not.

@@ -2,7 +2,8 @@
 //! `get_tool_info`, still registered and callable by name: `reopen`,
 //! `release`, the `gate_*` and `wisp_*` families, memories, `sync`, `doctor`,
 //! `export` and the molecule tools (`mol_pour`, `mol_show`, `mol_current`,
-//! `formula_list`). Each handler parses its arguments, calls `rbd-core` (under
+//! `formula_list`) and the read-only hygiene tools (`stale`, `lint`). Each
+//! handler parses its arguments, calls `rbd-core` (under
 //! the shared or exclusive lock, or directly for the store-taking operations
 //! that lock internally) and returns the CLI's `--json` `data`.
 
@@ -569,7 +570,64 @@ pub fn formula_list(state: &ServerState, value: Value) -> Result<Value> {
     let hits = rbd_core::list_formulas(&state.workspace.store)?;
     serialize(&hits)
 }
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StaleArgs {
+    pub days: Option<i64>,
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+    pub label: Option<crate::args::OneOrMany>,
+    pub label_any: Option<crate::args::OneOrMany>,
+}
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LintArgs {
+    pub ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
+    pub r#type: Option<String>,
+}
+
+pub fn stale(state: &ServerState, value: Value) -> Result<Value> {
+    let args: StaleArgs = args::parse(value.as_object())?;
+    let filter = rbd_core::StaleFilter {
+        days: args.days.unwrap_or(rbd_core::STALE_DEFAULT_DAYS),
+        status: args.status,
+        limit: args.limit.unwrap_or(rbd_core::STALE_DEFAULT_LIMIT),
+        labels: args
+            .label
+            .map(crate::args::OneOrMany::values)
+            .unwrap_or_default(),
+        label_any: args
+            .label_any
+            .map(crate::args::OneOrMany::values)
+            .unwrap_or_default(),
+    };
+    let now = rbd_core::now_unix_millis();
+    let report = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::stale_issues(conn, &filter, now)
+    })?;
+    serialize(&report)
+}
+
+pub fn lint(state: &ServerState, value: Value) -> Result<Value> {
+    let args: LintArgs = args::parse(value.as_object())?;
+    // The lint rules (and their `lint_sections_<type>` config keys) are read
+    // by `lint` only, so a bad key is exit 6 here and nowhere else (ADR 0019).
+    let config = rbd_core::Config::load(&state.workspace.store)?;
+    let rules = rbd_core::LintRules::from_config(&config)?;
+    let filter = rbd_core::LintFilter {
+        ids: args.ids.unwrap_or_default(),
+        status: args.status,
+        type_: args.r#type,
+    };
+    let report = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::lint_issues(conn, &rules, &filter)
+    })?;
+    serialize(&report)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

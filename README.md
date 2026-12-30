@@ -269,6 +269,27 @@ rbd forget build-toolchain
 
 `remember` exits 6 for empty text, text over 2,048 bytes or an invalid `--key`; a single word that already looks like a key is exit 2 (`give an explicit --key to store a single word`). `recall` and `forget` exit 3 for a missing key.
 
+### Hygiene: stale and lint
+
+```sh
+rbd stale                                             # issues not updated in 30 days (limit 50)
+rbd stale --days 7 --status in_progress --limit 50    # abandoned in-progress work
+rbd stale --label "pi-rex" --label-any "bug,p0"       # the list label grammar on stale rows
+rbd lint                                              # open issues missing acceptance criteria
+rbd lint --status all --type task                     # closed issues too, tasks only
+rbd lint "$ISSUE" --json                              # exactly these issues, in the order given
+```
+
+`stale` lists issues whose stored `updated_at` is at least N days old (the boundary is inclusive): by default `open`, `in_progress` and `blocked`; `deferred` only with `--status deferred`; closed issues, wisps and gates never. `--status` accepts only those four values (`closed` is exit 2, as is `--days` or `--limit` below 1). Rows are the `list` digest row plus `days_stale` (whole days, floored; null when `updated_at` is missing or unparseable, which sorts first); order is oldest first with the id as tie-break. `--json` data is `{days, status, limit, total, issues}` where `status` is the value given or null on the default set and `total` counts matches before `--limit`. Always exit 0, read-only.
+
+`lint` reports issues missing a required section; findings are data, so it exits 0 either way. Without ids it lints open issues in `list` order (`--status all` for every status, or one status, plus `--type`); with ids it lints exactly those (an unknown id is exit 3 for the whole call, a wisp id exit 6, and `--status`/`--type` do not filter them). Wisps and gates are never linted. The built-in rule requires a non-empty `acceptance` section (after trimming) on `task`, `bug`, `feature`, `epic`, `story`, `spike` and `decision`; `chore` and `molecule` have none. `config.yaml` adds sections per type with flat keys, additive to the built-ins:
+
+```yaml
+lint_sections_task: design, notes
+lint_sections_chore: acceptance
+```
+
+The value is a comma list of `description`, `design`, `acceptance` and `notes`. Only `lint` reads these keys (on the CLI and in the MCP server): an unknown type or section name is exit 6 naming the key from `lint` only, and every other command ignores the keys. `--json` data uses bd's field names: `{total, issues, checked, results: [{id, title, type, missing, warnings}]}` — `warnings` is the length of `missing`, `results` holds only issues with findings, `total` is their sum, `issues` the count with findings and `checked` the number linted. Text prints `<id> [<type>]: <title>` then a `  missing: <section>` line per finding, or `no lint warnings (<n> issues checked)` on a clean run.
 ### Session context and counts
 
 ```sh
