@@ -107,16 +107,19 @@ JSON object is treated as absent **(builder call)**.
 
 One map `bd id -> converted rbd id` is built while planning, in dependency order (a parent before
 its children), and every later step reads it: notes, `PARENT_OF` and other edges, comment `ON`
-targets, gate `GATES` targets and the gate id derivation. A record's converted id is decided by the
-rules below, first match wins:
+targets, gate `GATES` targets and the ids derived from them (a comment's `comment_id` and a gate's
+`gate_id` both hash the mapped issue id — identical to today for a kept id). A record's converted
+id is decided by the rules below, first match wins:
 
 1. **Kept.** When `ids::label_shape_reason("Issue", bd_id, store_prefix)` is `None` (the one shared
    splitter, including the prefix check and the validation hash floor of 3), the converted id is
-   the bd id. No label is added. This now covers an Issue-classified id that formerly produced a
-   `bad_id` preflight problem.
-2. **Step or descendant of a converted molecule root.** The converted id is a child id of its
-   mapped parent `P` (see that section below). When the result differs from the bd id it is a
-   minted id and gets the label `bd-id:<old id>`.
+   the bd id. No label is added. This is tried first for every Issue-classified record — molecule
+   roots and their descendants included — and it now covers an Issue-classified id that formerly
+   produced a `bad_id` preflight problem.
+2. **Descendant of a converted molecule root whose bd id is not kept.** The converted id is a child
+   id of its mapped parent `P` (see that section below). It always differs from the bd id (a
+   descendant of a minted parent shares the parent's unusable prefix), so it is a minted id and
+   gets the label `bd-id:<old id>`.
 3. **Minted.** Otherwise the converted id is `<prefix>-<hash>`: the last `L` characters of the
    base-36 SHA-256 digest of (`"convert-from-bd"`, the bd id) — the same `domain_digest_suffix` call
    `wisp_id` uses, with no `-w-` tag. `L` starts at `ids::hash_length(record_count)` where
@@ -173,20 +176,26 @@ rule (in pi-rex: minted, `molecule_root`).
 **Descendants.** A converted Issue whose `PARENT_OF` ancestry reaches a converted molecule root is
 in that molecule's tree. Only the direct children of the root are its **steps** (what `mol show`,
 `mol current` and `--exclude-molecule-steps` read); deeper descendants are ordinary child issues of
-their parent. Descendants are mapped top-down, after their kept parent's id is decided, by the
-keep-or-mint rule's rule 2:
+their parent. Descendants are mapped top-down, after their parent's converted id is decided. A
+descendant whose bd id is kept by rule 1 keeps it (a kept root with kept dotted children, and a
+valid plain child id, stay as bd wrote them); otherwise rule 2 applies:
 
 - The usable suffix of a bd child id is the numeric dotted part after its bd parent's id
   (`<bd-parent>.<n>` with `n` a plain positive integer). It is kept when it is numeric and unique
   among the children of that parent being converted (siblings in the export), and the new id is
   `<P>.<n>`.
 - A child with no usable suffix (a plain id, a non-numeric suffix, a repeated suffix) takes
-  `<P>.<k>`, the lowest positive integer not taken by any sibling's kept or assigned number,
-  processing such children in `created_at` then id order. Existing numbers are never renumbered to
-  close gaps.
-- When the resulting id equals the bd id (a kept root with kept dotted children) it is not a minted
-  id and no `bd-id:` label is added; otherwise the record is minted (`molecule_step` for a direct
-  child, `molecule_descendant` deeper) and carries `bd-id:<old id>`.
+  `<P>.<k>`: `k` starts at the lowest positive integer not taken by any sibling's kept or assigned
+  number, in `created_at` then id order, and increments deterministically while the candidate is
+  taken in `state.issue_ids` or by another planned id (exhausting `MAX_ID_LEN` is a `bad_id`
+  problem). Existing numbers are never renumbered to close gaps.
+- A remapped descendant is minted (`molecule_step` for a direct child, `molecule_descendant`
+  deeper) and carries `bd-id:<old id>`.
+- The parent that decides `P` is the one the edge rules keep when bd has several `parent-child`
+  edges (the dotted id prefix when it names one of the edges, otherwise the earliest `created_at`,
+  ties smaller `depends_on_id`).
+- A descendant whose ancestry reaches no converted molecule root is an ordinary issue and follows
+  rule 1/rule 3.
 - The parent that decides `P` is the one the edge rules keep when bd has several `parent-child`
   edges (the dotted id prefix when it names one of the edges, otherwise the earliest `created_at`,
   ties smaller `depends_on_id`).
@@ -194,8 +203,9 @@ keep-or-mint rule's rule 2:
   rule 1/rule 3.
 
 A gate inside a molecule (a bd gate record that is a child of the root) is a gate, not a step: it
-becomes a Gate note on its gated issue per the gates section. Its own labels and comments are
-dropped and counted as section 6 of the conversion doc already says.
+becomes a Gate note on its gated issue per the gates section, with a derived `gate-<8>` id — never
+kept and never counted in `minted` — and it is not one of the molecule's steps. Its own labels and
+comments are dropped and counted as section 6 of the conversion doc already says.
 
 **`mol.formula`** is set (as metadata key `mol.formula`) only when the bd record carries
 `source_formula` (see Metadata). Nothing invents a formula name; the root title stays bd's title.
@@ -228,6 +238,12 @@ in `reason` and is counted under `gates.degraded`:
 - bd `await_id` missing or empty;
 - any `gates::validate_fields` refusal (timer without timeout, gh: without await_id, await_id over
   256 bytes or with control characters, and so on).
+
+`gates.degraded` counts **created** gates whose type degraded: a gate that is an orphan creates
+nothing and is counted only under `skipped.orphan_gates`, and a gate an earlier run converted was
+counted then and is `existing_skipped.gates` now. A gate record's dropped metadata keys are counted
+once per gate record considered, whether or not a Gate note is created, as its labels and comments
+are today.
 
 **Timeout conversion** (addendum C). Accept both forms, because a real bd export may carry either:
 an integer number of nanoseconds (Go's `time.Duration` with no custom marshaller) or a Go duration
@@ -264,13 +280,16 @@ property naming `metadata::from_properties` reads.
 
 **`source_formula`**: a converted Issue carrying a non-empty bd `source_formula` gets
 `mol.formula` set to it (validated as a metadata value). It wins over a bd metadata key of the same
-name: it replaces it. If it fails validation, or the map already holds 256 keys, it is dropped and
-counted under `dropped.metadata_keys` as `mol.formula` **(builder call)**.
+name: it replaces that value. It is dropped and counted under `dropped.metadata_keys` as
+`mol.formula` when the value fails validation (a metadata entry it would have replaced stays), or
+when `mol.formula` is not already a key and the map already holds 256 keys **(builder call)**.
 
 `metadata` and `source_formula` leave `DROPPED_FIELDS`. A **wisp** carries no metadata in rbd
 (`wisps have no metadata`), so a wisp record's metadata is dropped and its keys counted under
 `dropped.metadata_keys` **(builder call)**. A gate record's metadata goes to its created gates
-(above), counted once per gate record when keys are dropped.
+(above), counted once per gate record when keys are dropped. A wisp's, an orphan gate's and a
+skipped-infra or preflight-problem record's metadata is never converted; its keys are counted
+under `dropped.metadata_keys` once per record, so nothing is lost **(builder call)**.
 
 ### Issue types
 
@@ -287,7 +306,9 @@ keep-or-mint rule. `bad_id` now covers: a minted Issue id (rule 2 or 3) that can
 within `MAX_ID_LEN`, a wisp whose minted id is taken at every length, a memory key that is invalid
 and whose text has no word to derive a key from. The rest (duplicate id, priority, timestamps,
 memory length) is unchanged. `source.prefixes` is still the sorted set of prefixes seen on
-Issue-classified records. A blocked conversion zeroes `created` (including `molecules` and
+Issue-classified records, so a pi-rex report lists `["pi-rex", "pi-rex-mol"]` — `pi-rex-mol` is a
+bd molecule prefix whose ids are minted, not a fault (there is no longer a prefix to fix). A
+blocked conversion zeroes `created` (including `molecules` and
 `molecule_steps`), `minted`, `gates.by_await_type`, `gates.by_rbd_type`, `gates.degraded` and
 `templates`; dropped and notes counts stay, as today.
 
@@ -362,18 +383,19 @@ Recon figures from the copy taken on 2026-12-30 (the frozen export for the run i
 | issues by `issue_type` | task 287, gate 52, molecule 14, chore 12, bug 11, epic 3, feature 3 |
 | open issues | 6 (the gaps doc's 381 / 5 was an earlier snapshot) |
 | gates | 52, all `await_type=human`, no `timeout`, no `await_id`, no metadata; every gate attached to exactly 1 issue; 0 orphans |
-| gate ids | 10 standalone (`pi-rex-…`, kept), 42 inside molecules (minted) |
+| gate ids | 10 standalone (`pi-rex-…`, kept); 42 gate records inside molecules are Gate notes with derived `gate-<8>` ids (neither kept nor minted) |
 | molecule roots | 14, all closed, `mol_type` empty, no templates, title `superpowers-workflow`, `ws:` label |
-| molecule trees | 210 direct children (15 per root; 42 of them gate steps) and 120 deeper dotted descendants (`…​.1`–`.10`) — 315 records inside molecules |
-| expected minted | 344 = 14 `molecule_root` + 210 `molecule_step` + 120 `molecule_descendant` |
+| molecule trees | 210 direct `PARENT_OF` children (15 per root; 42 of them gate records) and 120 deeper dotted descendants (`…​.1`–`.10`) — 315 records inside molecules, of which 168 direct children and 120 deeper ones are Issue notes |
+| expected minted | 302 = 14 `molecule_root` + 168 `molecule_step` + 120 `molecule_descendant` |
 | metadata | 45 records, all `review.verdict=done` (string) |
 | absent | templates, protos, wisps, `source_formula`, `mol_type`, infra types, decision/spike/story/milestone |
 | dependency types | parent-child 330, blocks 390, discovered-from 14, related 4 |
 | open molecule roots after conversion | 0 (all 14 roots closed) |
 
 The report of the dry run and of the real run must reconcile with the export: every issue record is
-either created (kept or minted), skipped as existing, or a problem; `created.issues` =
-382 − skipped − problems, and `gates` counts add up to 52 (created + existing-skipped + orphan).
+either created (kept, minted or converted as a gate), skipped as existing, or a problem;
+`created.issues` = 382 − skipped − problems, and `gates` counts add up to 52 (created +
+existing-skipped + orphan).
 
 ## Test plan
 
