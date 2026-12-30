@@ -21,6 +21,10 @@ pub enum Error {
     /// pending gate): exit 4, code `blocked`, with the refusal `details`
     /// (ADR 0016).
     Blocked(String),
+    /// The `--unique-label` pour guard refused (an unfinished molecule carries
+    /// the label): exit 4, code `molecule_exists`, with the refusal `details`
+    /// (ADR 0018).
+    MoleculeExists(String),
     /// The store lock could not be taken: exit 5.
     Busy(String),
     /// Validation failed (bad id, dangling edge, cycle, merge conflict
@@ -67,7 +71,7 @@ impl Error {
             Error::Unexpected(_) => 1,
             Error::Usage(_) => 2,
             Error::NotFound(_) => 3,
-            Error::Conflict(_) | Error::Blocked(_) => 4,
+            Error::Conflict(_) | Error::Blocked(_) | Error::MoleculeExists(_) => 4,
             Error::Busy(_) => 5,
             Error::Validation(_) => 6,
             Error::RemoteUnavailable(_) => 7,
@@ -83,6 +87,7 @@ impl Error {
             Error::NotFound(_) => "not_found",
             Error::Conflict(_) => "conflict",
             Error::Blocked(_) => "blocked",
+            Error::MoleculeExists(_) => "molecule_exists",
             Error::Busy(_) => "busy",
             Error::Validation(_) => "validation",
             Error::RemoteUnavailable(_) => "remote_unavailable",
@@ -107,6 +112,7 @@ impl Error {
             | Error::NotFound(m)
             | Error::Conflict(m)
             | Error::Blocked(m)
+            | Error::MoleculeExists(m)
             | Error::Busy(m)
             | Error::Validation(m)
             | Error::RemoteUnavailable(m) => m,
@@ -145,6 +151,7 @@ mod tests {
         assert_eq!(Error::NotFound(String::new()).exit_code(), 3);
         assert_eq!(Error::Conflict(String::new()).exit_code(), 4);
         assert_eq!(Error::Blocked(String::new()).exit_code(), 4);
+        assert_eq!(Error::MoleculeExists(String::new()).exit_code(), 4);
         assert_eq!(Error::Busy(String::new()).exit_code(), 5);
         assert_eq!(Error::Validation(String::new()).exit_code(), 6);
         assert_eq!(Error::RemoteUnavailable(String::new()).exit_code(), 7);
@@ -160,6 +167,7 @@ mod tests {
             Error::NotFound(String::new()),
             Error::Conflict(String::new()),
             Error::Blocked(String::new()),
+            Error::MoleculeExists(String::new()),
             Error::Validation(String::new()),
         ] {
             assert!(!err.retryable(), "{err:?} must not be retryable");
@@ -174,6 +182,7 @@ mod tests {
             Error::NotFound(String::new()),
             Error::Conflict(String::new()),
             Error::Blocked(String::new()),
+            Error::MoleculeExists(String::new()),
             Error::Busy(String::new()),
             Error::Validation(String::new()),
             Error::RemoteUnavailable(String::new()),
@@ -187,6 +196,7 @@ mod tests {
                 "not_found",
                 "conflict",
                 "blocked",
+                "molecule_exists",
                 "busy",
                 "validation",
                 "remote_unavailable"

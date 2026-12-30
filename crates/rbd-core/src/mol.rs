@@ -21,8 +21,8 @@ use crate::formula::{
 use crate::gates::{add_gate, update_gate_metadata};
 use crate::ids::{child_id, generate_id, random_nonce};
 use crate::issues::{
-    create_note, normalise_labels, opt_str, params, run, text, NewIssue, NewNote, DEFAULT_PRIORITY,
-    MOLECULE_TYPE,
+    create_note, list_of_strings, normalise_labels, opt_str, params, run, text, NewIssue, NewNote,
+    DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
 
@@ -40,7 +40,8 @@ const GATE_STEP_KEY: &str = "step";
 const STEP_LABEL_PREFIX: &str = "step:";
 
 /// How to pour: the formula to read, its variables, the labels for the whole
-/// molecule and whether to stop before writing.
+/// molecule, the optional `--unique-label` guard and whether to stop before
+/// writing.
 #[derive(Debug, Clone, Default)]
 pub struct PourRequest {
     pub name: String,
@@ -48,6 +49,10 @@ pub struct PourRequest {
     pub file: Option<PathBuf>,
     pub vars: Vec<(String, String)>,
     pub labels: Vec<String>,
+    /// `Some L` refuses when an unfinished molecule already carries `L`
+    /// (exit 4 `molecule_exists`), and also labels the new molecule with `L`
+    /// (ADR 0018).
+    pub unique_label: Option<String>,
     pub dry_run: bool,
 }
 
@@ -97,8 +102,17 @@ pub fn mol_pour(
 ) -> Result<PourOutcome> {
     let formula = read_formula(store, req)?;
     let resolved = resolve(&formula, &req.vars)?;
-    check_labels(&req.labels)?;
-    let root_labels = normalise_labels(req.labels.iter())?;
+    // `--unique-label L` also labels the new molecule with `L` (ruling 2), so
+    // it joins the normalised label list applied to the root and every step.
+    let mut pour_labels = req.labels.clone();
+    if let Some(unique) = &req.unique_label {
+        pour_labels.push(unique.clone());
+    }
+    check_labels(&pour_labels)?;
+    let root_labels = normalise_labels(pour_labels.iter())?;
+    if let Some(unique) = &req.unique_label {
+        check_unique_label(conn, unique)?;
+    }
     let metadata = molecule_metadata(&resolved)?;
     let existing = existing_issue_ids(conn)?;
     let root = generate_id(
@@ -120,7 +134,7 @@ pub fn mol_pour(
         taken.push(id.clone());
         let mut labels: Vec<String> = vec![format!("{STEP_LABEL_PREFIX}{}", step.key)];
         labels.extend(step.labels.iter().cloned());
-        labels.extend(req.labels.iter().cloned());
+        labels.extend(root_labels.iter().cloned());
         planned.push(PlannedStep {
             step,
             id,
@@ -244,6 +258,82 @@ fn check_labels(labels: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One existing molecule the `--unique-label` guard refused: its root id and
+/// title, its status and its `{done, total}` step progress.
+#[derive(Debug, Serialize)]
+struct ExistingMolecule {
+    root: String,
+    title: String,
+    status: String,
+    progress: MoleculeProgress,
+}
+
+/// Closed steps over all steps, the pair `mol show` and `molecule_exists`
+/// carry.
+#[derive(Debug, Serialize)]
+struct MoleculeProgress {
+    done: usize,
+    total: usize,
+}
+
+/// The `--unique-label` guard (ADR 0018, clarifications 1 and 2): refuse with
+/// exit 4 `molecule_exists` when an unfinished molecule (a root of type
+/// `molecule` whose status is not `closed`) carries `label` on its root.
+/// Every match is listed, sorted by root id, with its `{done, total}` progress
+/// counting closed children over all children. It reads the caller's
+/// transaction, so a real pour checks it under the same lock as its writes.
+fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
+    let rows = run(
+        conn,
+        "MATCH (r:Issue) WHERE r.type = 'molecule' AND r.status <> 'closed' \
+         RETURN r.name, r.title, r.status, r.labels ORDER BY r.name",
+        BTreeMap::new(),
+    )?;
+    let mut existing: Vec<ExistingMolecule> = Vec::new();
+    for row in &rows.rows {
+        let labels = row.get(3).map(list_of_strings).unwrap_or_default();
+        if !labels.iter().any(|value| value == label) {
+            continue;
+        }
+        let Some(root) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        let children = run(
+            conn,
+            "MATCH (r:Issue {name: $id})-[:PARENT_OF]->(c:Issue) RETURN c.status",
+            params(&[("id", text(&root))]),
+        )?;
+        let total = children.rows.len();
+        let done = children
+            .rows
+            .iter()
+            .filter(|row| row.first().and_then(opt_str).as_deref() == Some("closed"))
+            .count();
+        existing.push(ExistingMolecule {
+            root,
+            title: row.get(1).and_then(opt_str).unwrap_or_default(),
+            status: row.get(2).and_then(opt_str).unwrap_or_default(),
+            progress: MoleculeProgress { done, total },
+        });
+    }
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = existing
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} ({}, {}/{} done)",
+                entry.root, entry.status, entry.progress.done, entry.progress.total
+            )
+        })
+        .collect();
+    Err(
+        Error::MoleculeExists(format!("molecule exists: {}", named.join(", ")))
+            .with_details(serde_json::json!({ "existing": existing })),
+    )
 }
 
 /// The metadata every note of the molecule carries: `mol.formula` and, when

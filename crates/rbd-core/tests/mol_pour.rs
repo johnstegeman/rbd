@@ -78,6 +78,7 @@ fn request(name: &str, file: &Path, vars: &[(&str, &str)]) -> PourRequest {
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect(),
         labels: Vec::new(),
+        unique_label: None,
         dry_run: false,
     }
 }
