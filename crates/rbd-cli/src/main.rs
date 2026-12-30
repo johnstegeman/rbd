@@ -12,16 +12,17 @@ use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_pour, mol_show,
-    now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue,
-    remember, reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver,
-    show_issue, show_wisp, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
-    with_store_read, with_store_write, CloseWarning, Comment, ConflictRecord, ConversionReport,
-    ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef,
-    Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate,
-    ListFilter, MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace,
-    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
-    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current, mol_pour,
+    mol_show, now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues, recall,
+    release_issue, remember, reopen_issues, resolve_actor, resolve_gate, resolve_store,
+    run_merge_driver, show_issue, show_wisp, stats, step_key, sync_dry_run, sync_store,
+    update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
+    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest,
+    DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
+    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, ListFilter, MoleculeShow, NewIssue,
+    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
+    SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
+    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -561,6 +562,12 @@ enum MolCommand {
         /// The molecule root id or any step of it.
         id: String,
     },
+    /// Show the current step of a molecule: the frame the progress widget reads.
+    Current {
+        /// The molecule root id or any step of it; omit for the store's one
+        /// unfinished molecule.
+        root: Option<String>,
+    },
 }
 
 fn run() -> Result<u8, Error> {
@@ -747,6 +754,7 @@ fn run() -> Result<u8, Error> {
                 *dry_run,
             ),
             MolCommand::Show { id } => cmd_mol_show(&cli, id),
+            MolCommand::Current { root } => cmd_mol_current(&cli, root.as_deref()),
         },
         Some(Command::Ready {
             label_filter,
@@ -1364,6 +1372,57 @@ fn print_molecule(show: &MoleculeShow) {
         println!("{line}");
     }
     println!("progress {}/{}", show.progress.done, show.progress.total);
+}
+
+/// `rbd mol current`: the one frame of a molecule under the shared lock. With
+/// no root the store's single unfinished molecule is used; a step id resolves
+/// to its root. The JSON form is the one-element frame array, the text form the
+/// molecule line, the current and next step keys, the progress and one line per
+/// step.
+fn cmd_mol_current(cli: &Cli, root: Option<&str>) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let frames = with_store_read(&where_out.data, |conn| mol_current(conn, root))?;
+    if cli.json {
+        println!("{}", Envelope::success(&frames).to_json());
+    } else {
+        print_frames(&frames);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol current`: `molecule <id> <title>`, `current: <key|->`,
+/// `next: <key|->`, `progress <done>/<total>`, then `<id> [<status>] <title>`
+/// per step, `* ` marking the current step and ` [gate: <state>]` a gated one.
+fn print_frames(frames: &[CurrentFrame]) {
+    for frame in frames {
+        println!("molecule {} {}", frame.molecule_id, frame.molecule_title);
+        let key = |row: &Option<IssueRow>| match row {
+            Some(row) => step_key(row).unwrap_or(&row.digest.id).to_string(),
+            None => "-".to_string(),
+        };
+        println!("current: {}", key(&frame.current_step));
+        println!("next: {}", key(&frame.next_step));
+        println!("progress {}/{}", frame.completed, frame.total);
+        let current = frame
+            .current_step
+            .as_ref()
+            .map(|row| row.digest.id.as_str());
+        for step in &frame.steps {
+            let marker = if Some(step.issue.digest.id.as_str()) == current {
+                "*"
+            } else {
+                " "
+            };
+            let mut line = format!(
+                "{marker} {} [{}] {}",
+                step.issue.digest.id, step.status, step.issue.digest.title
+            );
+            if let Some(gate) = &step.gate {
+                line.push_str(&format!(" [gate: {}]", gate.state));
+            }
+            println!("{line}");
+        }
+    }
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.

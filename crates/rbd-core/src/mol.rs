@@ -25,6 +25,7 @@ use crate::issues::{
     run, text, Digest, IdMode, NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
+use crate::readiness::{reasons_map, Reason};
 
 /// The metadata key every note of a molecule carries: the formula's name.
 const FORMULA_KEY: &str = "mol.formula";
@@ -90,6 +91,17 @@ pub struct GateRef {
 pub struct Progress {
     pub done: usize,
     pub total: usize,
+}
+
+/// One molecule as the `--unique-label` guard and `mol current`'s "more than
+/// one unfinished" error describe it: the root id and title, its status and
+/// its `{done, total}` step progress.
+#[derive(Debug, Serialize)]
+struct MoleculeSummary {
+    root: String,
+    title: String,
+    status: String,
+    progress: Progress,
 }
 
 /// One step of `mol show`: its digest row, the formula step keys it needs
@@ -357,6 +369,265 @@ pub fn mol_show(conn: &mut Connection, target: &str) -> Result<MoleculeShow> {
     })
 }
 
+/// One issue in a `mol current` frame: the ADR 0015 digest row plus
+/// `created_at` (the widget sorts on it), with no `issue_type` alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueRow {
+    #[serde(flatten)]
+    pub digest: Digest,
+    pub created_at: String,
+}
+
+/// One step of a `mol current` frame: its issue row, its status (`done`,
+/// `current`, `ready`, `blocked` or `pending`), whether it is the `in_progress`
+/// step, and its newest gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepEntry {
+    pub issue: IssueRow,
+    pub status: String,
+    pub is_current: bool,
+    pub gate: Option<GateRef>,
+}
+
+/// One `mol current` frame in bd's `MoleculeProgress` shape: the molecule, its
+/// current and next step (both null when finished), every step in dotted order
+/// (closed ones included) and the progress counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CurrentFrame {
+    pub molecule_id: String,
+    pub molecule_title: String,
+    pub current_step: Option<IssueRow>,
+    pub next_step: Option<IssueRow>,
+    pub steps: Vec<StepEntry>,
+    pub completed: usize,
+    pub total: usize,
+}
+
+/// `mol current`: the one-element frame of a molecule. `target` is the root or
+/// any step of it; with `None` the store's single unfinished molecule (a root
+/// not closed, clarification 1) is used — none is `Error::NotFound` (exit 3),
+/// two or more is `Error::Validation` (exit 6) with
+/// `details: {"candidates": [{root, title, status, progress}]}`.
+pub fn mol_current(conn: &mut Connection, target: Option<&str>) -> Result<Vec<CurrentFrame>> {
+    let root = match target {
+        Some(id) => resolve_molecule_root(conn, id)?,
+        None => unfinished_root(conn)?,
+    };
+    Ok(vec![current_frame(conn, &root)?])
+}
+
+/// The formula step key a `mol current` row carries in its `step:<key>` label,
+/// `None` when the row has none (a hand-made step). The CLI's text form prints
+/// the key and falls back to the id.
+pub fn step_key(row: &IssueRow) -> Option<&str> {
+    step_label_key(Some(&row.digest))
+}
+
+/// The frame of one molecule: its steps in dotted order with their statuses
+/// and gates, and the `current_step` / `next_step` the widget shows.
+fn current_frame(conn: &mut Connection, root: &str) -> Result<CurrentFrame> {
+    let root_row = read_digest(conn, root)?;
+    let step_ids = ordered_step_ids(conn, root)?;
+    let reasons = reasons_map(conn)?;
+    let gates = all_gates(conn)?;
+    let created = created_at_map(conn, &step_ids)?;
+    let mut rows: Vec<IssueRow> = Vec::with_capacity(step_ids.len());
+    for id in &step_ids {
+        rows.push(IssueRow {
+            digest: read_digest(conn, id)?,
+            created_at: created.get(id).cloned().unwrap_or_default(),
+        });
+    }
+    let mut steps: Vec<StepEntry> = Vec::with_capacity(rows.len());
+    for (id, row) in step_ids.iter().zip(rows.iter()) {
+        steps.push(StepEntry {
+            issue: row.clone(),
+            status: step_status(row, &reasons).to_string(),
+            is_current: row.digest.status == "in_progress",
+            gate: newest_gate(gates.iter().filter(|gate| gate.issue == *id)),
+        });
+    }
+    // A closed root is finished whatever its steps say.
+    let (current, next) = if root_row.status == "closed" {
+        (None, None)
+    } else {
+        let current = current_index(&steps, &reasons);
+        let next = current.and_then(|index| next_index(&steps, index, &reasons));
+        (current, next)
+    };
+    let completed = steps.iter().filter(|step| step.status == "done").count();
+    let total = rows.len();
+    Ok(CurrentFrame {
+        molecule_id: root.to_string(),
+        molecule_title: root_row.title,
+        current_step: current.map(|index| rows[index].clone()),
+        next_step: next.map(|index| rows[index].clone()),
+        steps,
+        completed,
+        total,
+    })
+}
+
+/// The store's one unfinished molecule (a root of type `molecule` whose status
+/// is not `closed`), or the exit 3 / exit 6 error `mol current` without a root
+/// gives.
+fn unfinished_root(conn: &mut Connection) -> Result<String> {
+    let rows = run(
+        conn,
+        "MATCH (r:Issue) WHERE r.type = 'molecule' AND r.status <> 'closed' \
+         RETURN r.name, r.title, r.status ORDER BY r.name",
+        BTreeMap::new(),
+    )?;
+    let mut candidates: Vec<MoleculeSummary> = Vec::new();
+    for row in &rows.rows {
+        let Some(root) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        candidates.push(MoleculeSummary {
+            progress: step_progress(conn, &root)?,
+            root,
+            title: row.get(1).and_then(opt_str).unwrap_or_default(),
+            status: row.get(2).and_then(opt_str).unwrap_or_default(),
+        });
+    }
+    match candidates.len() {
+        0 => Err(Error::NotFound(
+            "no unfinished molecule in this store; pass a root id to inspect a finished one"
+                .to_string(),
+        )),
+        1 => Ok(candidates.remove(0).root),
+        _ => {
+            let named: Vec<String> = candidates
+                .iter()
+                .map(|candidate| {
+                    format!(
+                        "{} ({}, {}/{} done)",
+                        candidate.root,
+                        candidate.status,
+                        candidate.progress.done,
+                        candidate.progress.total
+                    )
+                })
+                .collect();
+            Err(Error::Validation(format!(
+                "{} unfinished molecules: {}; name one",
+                candidates.len(),
+                named.join(", ")
+            ))
+            .with_details(serde_json::json!({ "candidates": candidates })))
+        }
+    }
+}
+
+/// A step's frame status: `done` when closed, `current` when `in_progress`,
+/// `blocked` when the readiness query gives it a reason, `ready` when it is
+/// open with none, and `pending` otherwise (a deferred step with no reason).
+fn step_status(row: &IssueRow, reasons: &BTreeMap<String, Vec<Reason>>) -> &'static str {
+    let status = row.digest.status.as_str();
+    if status == "closed" {
+        return "done";
+    }
+    if status == "in_progress" {
+        return "current";
+    }
+    if reasons.contains_key(&row.digest.id) {
+        return "blocked";
+    }
+    if status == "open" {
+        return "ready";
+    }
+    "pending"
+}
+
+/// The frame's `current_step`: the `in_progress` step with the lowest dotted
+/// number, else the lowest-numbered step that is `ready` or whose only reasons
+/// are gates (a step behind a pending gate still counts as current).
+fn current_index(steps: &[StepEntry], reasons: &BTreeMap<String, Vec<Reason>>) -> Option<usize> {
+    steps
+        .iter()
+        .position(|step| step.status == "current")
+        .or_else(|| {
+            steps.iter().position(|step| {
+                step.status == "ready" || gate_only(reasons, &step.issue.digest.id)
+            })
+        })
+}
+
+/// True when the issue has at least one reason and every one is a gate.
+fn gate_only(reasons: &BTreeMap<String, Vec<Reason>>, id: &str) -> bool {
+    reasons
+        .get(id)
+        .map(|list| !list.is_empty() && list.iter().all(|reason| reason.kind == "gate"))
+        .unwrap_or(false)
+}
+
+/// The frame's `next_step`: the lowest-numbered non-closed step that would
+/// become ready once the step at `current` closes, so every reason it has is a
+/// gate or a `BLOCKS` edge from that step (a gate is not a step).
+fn next_index(
+    steps: &[StepEntry],
+    current: usize,
+    reasons: &BTreeMap<String, Vec<Reason>>,
+) -> Option<usize> {
+    let current_id = &steps[current].issue.digest.id;
+    steps
+        .iter()
+        .enumerate()
+        .find(|(index, step)| {
+            *index != current
+                && step.status != "done"
+                && reasons
+                    .get(&step.issue.digest.id)
+                    .map(|list| {
+                        !list.is_empty()
+                            && list.iter().all(|reason| {
+                                reason.kind == "gate"
+                                    || (reason.kind == "blocker" && reason.id == *current_id)
+                            })
+                    })
+                    .unwrap_or(false)
+        })
+        .map(|(index, _)| index)
+}
+
+/// The `created_at` of every named issue, in one query for the whole molecule.
+fn created_at_map(conn: &mut Connection, ids: &[String]) -> Result<BTreeMap<String, String>> {
+    let rows = run(
+        conn,
+        "MATCH (i:Issue) WHERE i.name IN $ids RETURN i.name, i.created_at",
+        params(&[(
+            "ids",
+            Value::List(Arc::new(ids.iter().map(|id| text(id)).collect())),
+        )]),
+    )?;
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for row in &rows.rows {
+        if let (Some(id), Some(created)) =
+            (row.first().and_then(opt_str), row.get(1).and_then(opt_str))
+        {
+            map.insert(id, created);
+        }
+    }
+    Ok(map)
+}
+
+/// A molecule's `{done, total}`: its closed `PARENT_OF` children over all of
+/// them.
+fn step_progress(conn: &mut Connection, root: &str) -> Result<Progress> {
+    let children = run(
+        conn,
+        "MATCH (r:Issue {name: $id})-[:PARENT_OF]->(c:Issue) RETURN c.status",
+        params(&[("id", text(root))]),
+    )?;
+    let total = children.rows.len();
+    let done = children
+        .rows
+        .iter()
+        .filter(|row| row.first().and_then(opt_str).as_deref() == Some("closed"))
+        .count();
+    Ok(Progress { done, total })
+}
+
 /// The molecule's steps: its direct `PARENT_OF` children in dotted order
 /// (`<root>.2` before `<root>.10`; the suffix is parsed, never string-sorted).
 fn ordered_step_ids(conn: &mut Connection, root: &str) -> Result<Vec<String>> {
@@ -472,16 +743,6 @@ fn check_labels(labels: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// One existing molecule the `--unique-label` guard refused: its root id and
-/// title, its status and its `{done, total}` step progress.
-#[derive(Debug, Serialize)]
-struct ExistingMolecule {
-    root: String,
-    title: String,
-    status: String,
-    progress: Progress,
-}
-
 /// The `--unique-label` guard (ADR 0018, clarifications 1 and 2): refuse with
 /// exit 4 `molecule_exists` when an unfinished molecule (a root of type
 /// `molecule` whose status is not `closed`) carries `label` on its root.
@@ -495,7 +756,7 @@ fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
          RETURN r.name, r.title, r.status, r.labels ORDER BY r.name",
         BTreeMap::new(),
     )?;
-    let mut existing: Vec<ExistingMolecule> = Vec::new();
+    let mut existing: Vec<MoleculeSummary> = Vec::new();
     for row in &rows.rows {
         let labels = row.get(3).map(list_of_strings).unwrap_or_default();
         if !labels.iter().any(|value| value == label) {
@@ -504,22 +765,11 @@ fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
         let Some(root) = row.first().and_then(opt_str) else {
             continue;
         };
-        let children = run(
-            conn,
-            "MATCH (r:Issue {name: $id})-[:PARENT_OF]->(c:Issue) RETURN c.status",
-            params(&[("id", text(&root))]),
-        )?;
-        let total = children.rows.len();
-        let done = children
-            .rows
-            .iter()
-            .filter(|row| row.first().and_then(opt_str).as_deref() == Some("closed"))
-            .count();
-        existing.push(ExistingMolecule {
+        existing.push(MoleculeSummary {
+            progress: step_progress(conn, &root)?,
             root,
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
             status: row.get(2).and_then(opt_str).unwrap_or_default(),
-            progress: Progress { done, total },
         });
     }
     if existing.is_empty() {
