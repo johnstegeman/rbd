@@ -1,5 +1,8 @@
 //! Shared paging for `list`, `ready` and `blocked`: `limit` (default 50, max
 //! 200) and an opaque base64 `cursor`, returning `{"items", "next_cursor"}`.
+//! The cursor encodes an offset into the result list only and is not bound to
+//! the filters: a cursor taken from a call without a filter pages the filtered
+//! list at that same offset, so a client repeats its filters on every page.
 
 use rbd_core::{Error, Result};
 use serde_json::{json, Value};

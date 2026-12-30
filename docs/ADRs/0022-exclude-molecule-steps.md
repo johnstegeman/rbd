@@ -22,4 +22,5 @@ pi-rex's picker (rex-config) hid real child beads when it matched on `.` and sho
 
 - Depends on ADR 0018 (the `molecule` type and pour), so it lands after bead rbd-h5g0.
 - MCP schemas grow by one boolean on two tools; the builder re-measures `tools/list` against the 12,000-character budget of ADR 0012.
+- The initial MCP `tools/list` measures 9,425 serialized characters (9,163 before this bead), within the 12,000-character budget of ADR 0012.
 - Tests: a step is excluded; a child of a non-molecule parent is kept; the root is absent from `ready` either way; the limit counts after the exclusion; `ready --mol` with the flag is exit 2.

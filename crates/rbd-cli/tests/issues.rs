@@ -798,6 +798,25 @@ fn perf_list_under_500ms_at_2000_issues() {
         elapsed < std::time::Duration::from_millis(500),
         "list took {elapsed:?}, over the 500 ms budget"
     );
+
+    // The same cold list with the molecule-step exclusion (ADR 0022): the
+    // step-id query runs once per call, so this measures that one extra query.
+    // It has no separate budget; it records the cost the README quotes.
+    let started = std::time::Instant::now();
+    let out = project.raw(&["--json", "list", "--exclude-molecule-steps"]);
+    let flagged = started.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(value["data"].as_array().expect("rows").len(), 2_000);
+    eprintln!("list --exclude-molecule-steps at 2,000 issues took {flagged:?}");
+    assert!(
+        flagged < std::time::Duration::from_millis(500),
+        "list --exclude-molecule-steps took {flagged:?}, over the 500 ms budget"
+    );
 }
 
 /// Review note on rbd-wcly: `read_digest` rebuilds the parent and blocked-by

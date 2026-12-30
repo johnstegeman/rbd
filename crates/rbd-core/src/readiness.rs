@@ -90,9 +90,11 @@ pub struct BlockedIssue {
 /// The open issues with no reason, in `list` order, `filter.limit` applied
 /// after the blocked rows are dropped. The filter's `status` and `all` are
 /// forced to open issues (`blocked_issues` keeps its own open-only listing);
-/// every other field — labels, type, assignee, priority, `include_wisps` —
-/// applies. A wisp never has a reason, so with `include_wisps` an open wisp
-/// stays in and a closed one is dropped by the open status. A molecule root
+/// every other field — labels, type, assignee, priority, `include_wisps`,
+/// `exclude_molecule_steps` — applies; the step exclusion is a listing filter
+/// only, so an excluded step still blocks (ADR 0022). A wisp never has a
+/// reason, so with `include_wisps` an open wisp stays in and a closed one is
+/// dropped by the open status. A molecule root
 /// (type [`MOLECULE_TYPE`]) is a container: it is dropped whatever its
 /// reasons, so it is never ready.
 pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {

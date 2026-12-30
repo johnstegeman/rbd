@@ -368,7 +368,8 @@ enum Command {
     },
 }
 
-/// The label filter flags `list` and `ready` share.
+/// The list-and-ready flags they share: the label filters, wisps and the
+/// molecule-step exclusion.
 #[derive(clap::Args)]
 struct LabelFilterArgs {
     /// Only issues carrying every one of these labels (repeatable; a comma
@@ -382,6 +383,9 @@ struct LabelFilterArgs {
     /// Merge local-only wisp rows into the listing.
     #[arg(long = "include-wisps", alias = "include-ephemeral")]
     include_wisps: bool,
+    /// Drop molecule steps (an issue whose parent is a molecule root).
+    #[arg(long = "exclude-molecule-steps")]
+    exclude_molecule_steps: bool,
 }
 
 #[derive(Subcommand)]
@@ -638,6 +642,7 @@ fn run() -> Result<u8, Error> {
                 priority: *priority,
                 all: *all,
                 include_wisps: label_filter.include_wisps,
+                exclude_molecule_steps: label_filter.exclude_molecule_steps,
                 limit: *limit,
             },
         ),
@@ -769,6 +774,7 @@ fn run() -> Result<u8, Error> {
                 labels: label_filter.label.clone(),
                 label_any: label_filter.label_any.clone(),
                 include_wisps: label_filter.include_wisps,
+                exclude_molecule_steps: label_filter.exclude_molecule_steps,
                 limit: *limit,
                 ..ListFilter::default()
             },

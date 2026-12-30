@@ -24,6 +24,15 @@ All notable changes to rbd are recorded in this file. The format is based on
   dependencies, ...}` subgraph. The MCP server adds hidden tools `mol_pour`, `mol_show`,
   `mol_current` and `formula_list` and a `mol` parameter on `ready`.
 
+- `rbd list` and `rbd ready` take `--exclude-molecule-steps` (ADR 0022), and the MCP
+  `list` and `ready` tools take `exclude_molecule_steps: boolean`: drop molecule steps — an
+  issue with any `PARENT_OF` parent of type `molecule`, one hop — before `--limit`. The
+  root, a child of a step and wisp rows stay; the flag is display-only (an excluded step still
+  blocks, and `blocked_by` still names it), `blocked` and `stats` have no such flag, and
+  `ready --mol` with it is exit 2 (`usage`, a tool error over MCP). The initial MCP
+  `tools/list` measures 9,425 serialized characters (9,163 before this change), within the
+  12,000-character budget of ADR 0012.
+
 - The issue write path (ADR 0016): `rbd close` refuses an issue held by an open `BLOCKS`
   blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and
   `refused`), and `--force` skips the check and leaves the gates pending; `close` and

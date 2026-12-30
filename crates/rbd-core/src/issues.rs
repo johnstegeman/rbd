@@ -250,6 +250,10 @@ pub struct ListFilter {
     /// Merge wisp rows into the listing. A wisp row carries `wisp: true`, no
     /// parent and no blockers, and the whole filter applies to it.
     pub include_wisps: bool,
+    /// Drop molecule steps (ADR 0022): an issue with any `PARENT_OF` parent of
+    /// type `molecule`. Display filter only, so an excluded step still blocks,
+    /// and applied before `limit` so `--limit` counts the rows left.
+    pub exclude_molecule_steps: bool,
     pub limit: Option<usize>,
 }
 
@@ -936,6 +940,15 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     // error even when no row matches.
     let all_of = label_values(&filter.labels)?;
     let any_of = label_values(&filter.label_any)?;
+    // The molecule-step exclusion is structural (ADR 0022): the ids of every
+    // issue with any PARENT_OF parent of type `molecule`, in one query for the
+    // whole call rather than per row. It is display-only: readiness, `blocked`
+    // and `stats` read the graph, not this listing.
+    let molecule_steps: BTreeSet<String> = if filter.exclude_molecule_steps {
+        molecule_step_ids(conn)?
+    } else {
+        BTreeSet::new()
+    };
 
     let rows = run(
         conn,
@@ -961,6 +974,9 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
             updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
             wisp: false,
         };
+        if filter.exclude_molecule_steps && molecule_steps.contains(&digest.id) {
+            continue;
+        }
         if digest_matches(&digest, filter, &all_of, &any_of) {
             picked.push((digest.priority, created_at, digest));
         }
@@ -990,6 +1006,26 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
         digest.blocked_by = blocked_by.get(&digest.id).cloned().unwrap_or_default();
     }
     Ok(digests)
+}
+
+/// The ids of every molecule step: a child with any `PARENT_OF` parent of type
+/// `molecule` (ADR 0022). One hop only, so a child of a step is not a step, and
+/// every parent edge counts, so a child a merge left with two parents is a step
+/// when either parent is a molecule.
+fn molecule_step_ids(conn: &mut Connection) -> Result<BTreeSet<String>> {
+    let rows = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) WHERE p.type = 'molecule' \
+         RETURN DISTINCT c.name",
+        BTreeMap::new(),
+    )?;
+    let mut steps = BTreeSet::new();
+    for row in &rows.rows {
+        if let Some(id) = row.first().and_then(opt_str) {
+            steps.insert(id);
+        }
+    }
+    Ok(steps)
 }
 
 /// Every `PARENT_OF` edge as child id → parent id.

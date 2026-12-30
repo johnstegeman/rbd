@@ -381,3 +381,149 @@ async fn mol_pour_with_a_name_that_leaves_the_search_path_is_a_tool_error() {
     );
     client.cancel().await.expect("cancel");
 }
+
+/// The ids of one `{items, next_cursor}` page.
+fn page_ids(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|row| row["id"].as_str().expect("row id").to_string())
+        .collect()
+}
+
+/// `exclude_molecule_steps` (ADR 0022) drops the poured steps from `list` and
+/// `ready`, keeps the root and an ordinary issue, and with `mol` is a tool
+/// error (`usage`).
+#[tokio::test]
+async fn exclude_molecule_steps_drops_the_steps_and_refuses_mol() {
+    let f = Fixture::new("mcp-exclude-steps").expect("fixture");
+    let cwd = store(&f);
+    let dir = formula_dir(&f);
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
+    let root = pour(&client, json!({})).await;
+    let plain = data(&call(&client, "create", json!({"title": "Plain work"})).await)["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let steps: Vec<String> = (1..=3).map(|n| format!("{root}.{n}")).collect();
+
+    // Without the flag the first step and the plain issue are ready, and the
+    // root is listed alongside its steps.
+    let all_ready = page_ids(&data(&call(&client, "ready", json!({})).await));
+    assert!(all_ready.contains(&steps[0]), "{all_ready:?}");
+    assert!(all_ready.contains(&plain), "{all_ready:?}");
+    let all_list = page_ids(&data(&call(&client, "list", json!({})).await));
+    assert!(all_list.contains(&root), "{all_list:?}");
+    for step in &steps {
+        assert!(all_list.contains(step), "{all_list:?}");
+    }
+
+    // With the flag the steps are gone from both listings; the root and the
+    // plain issue stay.
+    let ready = page_ids(&data(
+        &call(&client, "ready", json!({"exclude_molecule_steps": true})).await,
+    ));
+    assert_eq!(ready, vec![plain.clone()]);
+    let list = page_ids(&data(
+        &call(&client, "list", json!({"exclude_molecule_steps": true})).await,
+    ));
+    assert!(list.contains(&root), "{list:?}");
+    assert!(list.contains(&plain), "{list:?}");
+    for step in &steps {
+        assert!(!list.contains(step), "{list:?}");
+    }
+
+    // `mol` together with the flag is a usage error through MCP too.
+    let bad = call(
+        &client,
+        "ready",
+        json!({"mol": root, "exclude_molecule_steps": true}),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
+    let body = bad.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!("--exclude-molecule-steps cannot be combined with --mol"),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+/// The MCP cursor is an opaque offset, not bound to the filters: a cursor from
+/// a call without `exclude_molecule_steps` pages the filtered list by that
+/// same offset when the flag is on. This pins that behaviour on both sides of
+/// the flag.
+#[tokio::test]
+async fn a_cursor_long_lived_across_the_flag_pages_by_offset() {
+    let f = Fixture::new("mcp-exclude-steps-cursor").expect("fixture");
+    let cwd = store(&f);
+    let dir = formula_dir(&f);
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
+    let _root = pour(&client, json!({})).await;
+    let mut plain: Vec<String> = Vec::new();
+    for n in 0..3 {
+        let title = format!("Work {n}");
+        plain.push(
+            data(&call(&client, "create", json!({"title": title})).await)["id"]
+                .as_str()
+                .expect("id")
+                .to_string(),
+        );
+    }
+
+    // The whole filtered list: the three plain issues, no steps.
+    let filtered = page_ids(&data(
+        &call(
+            &client,
+            "list",
+            json!({"exclude_molecule_steps": true, "limit": 200}),
+        )
+        .await,
+    ));
+    // The three plain issues plus the molecule root; no step.
+    assert_eq!(filtered.len(), 4, "{filtered:?}");
+    for plain in &plain {
+        assert!(filtered.contains(plain), "{filtered:?}");
+    }
+    let first = data(&call(&client, "list", json!({"limit": 2})).await);
+
+    // The first page without the flag yields a cursor after its two rows.
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_string();
+    assert_eq!(page_ids(&first).len(), 2, "{first}");
+
+    // Paging that cursor with the flag on applies the offset to the filtered
+    // list: offset 2 of the four filtered rows leaves the last two.
+    let paged = data(
+        &call(
+            &client,
+            "list",
+            json!({"limit": 2, "cursor": cursor, "exclude_molecule_steps": true}),
+        )
+        .await,
+    );
+    assert_eq!(page_ids(&paged), filtered[2..].to_vec(), "{paged}");
+    assert!(paged["next_cursor"].is_null(), "{paged}");
+
+    // And without the flag the same cursor pages the unfiltered list.
+    let unfiltered = data(&call(&client, "list", json!({"limit": 2, "cursor": cursor})).await);
+    assert_eq!(page_ids(&unfiltered).len(), 2, "{unfiltered}");
+    client.cancel().await.expect("cancel");
+}

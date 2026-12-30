@@ -447,6 +447,13 @@ pub fn mol_ready(
     target: &str,
     filter: &ListFilter,
 ) -> Result<ReadyMolecule> {
+    if filter.exclude_molecule_steps {
+        // ADR 0022: --mol selects steps and the flag excludes them, so the
+        // combination is a usage error (exit 2, tool error `usage` over MCP).
+        return Err(Error::Usage(
+            "--exclude-molecule-steps cannot be combined with --mol".to_string(),
+        ));
+    }
     let root = resolve_molecule_root(conn, target)?;
     let title = read_digest(conn, &root)?.title;
     // The same step list `mol show` reports, so `total_steps` and the rows

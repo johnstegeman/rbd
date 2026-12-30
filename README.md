@@ -237,7 +237,7 @@ A formula is a TOML file (`<name>.formula.toml`) in a strict subset: `formula`, 
 
 `mol pour` makes a root issue of type `molecule` (title the formula name, description the substituted formula description) and one child step per formula step with the dotted ids `<root>.1`, `<root>.2`, ... in formula order and the label `step:<key>`; a `needs` entry becomes a `BLOCKS` edge and a gated step gets a human gate. `--label` goes on the root and every step. `--unique-label L` also labels the new molecule with `L` and refuses with exit 4 (`error.code` `molecule_exists`, `details.existing` naming each `{root, title, status, progress: {done, total}}`) when an unfinished molecule (root not closed) already carries `L`; without the flag there is no guard, and the guard is per store only — two clones pouring the same formula each keep their molecule. `--dry-run` runs every check, the guard included, and writes nothing. `--json` data is `{root, formula, steps: [{key, id, title, gate_id}]}` (`root` and the ids null on a dry run); the text form prints the steps and ends with the root id (`(dry run)` on a dry run).
 
-`mol show --json` returns `{root, steps, progress}`: steps in dotted order (closed included), each a digest row with `needs` (formula step keys) and `gate` (`{id, state}` or null); `progress` is `{done, total}`. This differs from bd's `{root, issues, dependencies, ...}` subgraph. `mol current` returns bd's `MoleculeProgress` frames as a one-element array: `{molecule_id, molecule_title, current_step, next_step, steps, completed, total}`, each step `{issue, status, is_current, gate}`, where the additive `gate` field reports a gate rbd stores as a Gate node and not as a step issue. Without a root, `mol current` uses the store's one unfinished molecule (none is exit 3; two or more is exit 6). `ready --mol <root-or-step>` returns `{molecule_id, molecule_title, total_steps, ready_steps, steps}` restricted to that molecule; `--limit` caps `steps` only. `formula list` prints one line per hit (`name`, `version` or `--`, `source`, `(shadowed)` after the first hit of a name) and never fails on a broken file.
+`mol show --json` returns `{root, steps, progress}`: steps in dotted order (closed included), each a digest row with `needs` (formula step keys) and `gate` (`{id, state}` or null); `progress` is `{done, total}`. This differs from bd's `{root, issues, dependencies, ...}` subgraph. `mol current` returns bd's `MoleculeProgress` frames as a one-element array: `{molecule_id, molecule_title, current_step, next_step, steps, completed, total}`, each step `{issue, status, is_current, gate}`, where the additive `gate` field reports a gate rbd stores as a Gate node and not as a step issue. Without a root, `mol current` uses the store's one unfinished molecule (none is exit 3; two or more is exit 6). `ready --mol <root-or-step>` returns `{molecule_id, molecule_title, total_steps, ready_steps, steps}` restricted to that molecule; `--limit` caps `steps` only. `list` and `ready` take `--exclude-molecule-steps` (ADR 0022) to drop molecule steps — an issue with any `PARENT_OF` parent of type `molecule`, one hop, applied before `--limit`; the root and wisps stay, an excluded step still blocks, `blocked` and `stats` have no such flag, and with `ready --mol` the flag is exit 2. `formula list` prints one line per hit (`name`, `version` or `--`, `source`, `(shadowed)` after the first hit of a name) and never fails on a broken file.
 
 ### Wisps
 
@@ -409,11 +409,13 @@ and `mise run test` skips those tests.
 | Release binary, macOS arm64 | 41,497,072 bytes (about 39.6 MiB) | measured |
 | Host archive `rbd-0.1.0-aarch64-apple-darwin.tar.gz` | 14,137,207 bytes (about 14.1 MB) | measured |
 | `rbd list`, 2,000 issues | 176–180 ms | measured |
+| `rbd list --exclude-molecule-steps`, 2,000 issues | 123–127 ms | measured |
 | `rbd close`, 20 ids at 2,000 issues | 0.8–1.0 s | measured |
 | `rbd mol pour` (12-step formula), 2,000 issues | 476–509 ms | measured |
 | `rbd mol current`, 2,000 issues | 136–154 ms | measured |
 | `rbd mol show`, 2,000 issues | 128–137 ms | measured |
 | `rbd list`, 2,000 issues | under 500 ms | budget |
+| `rbd list --exclude-molecule-steps`, 2,000 issues | under 500 ms | budget |
 | `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
 | `rbd sync`, 2,000 issues | under 10 s | budget |
 | `rbd prime`, 2,000 issues | within 6,000 characters and under 500 ms | budget |
