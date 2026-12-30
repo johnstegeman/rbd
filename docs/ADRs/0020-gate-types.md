@@ -12,7 +12,7 @@ pi-beads' `beads_gate_create` exposes `human|timer|gh:run|gh:pr`, `timeout` and 
 - **Properties.** `timeout`: a duration with units `s`, `m`, `h`, `d`, combinable (`90s`, `1h30m`), stored as typed; required on timer gates and refused (exit 2) on others. `await_id`: free text of 1 to 256 bytes with no control characters; required on `gh:` gates and refused on others. Both are set at creation and not editable. `state` stays pending or passed; `failed`, `repo` and `target` stay reserved. Gates also carry metadata (ADR 0016).
 - **Readiness unchanged.** Any gate whose state is not `passed` holds.
 - **Merge.** The new properties are scalars on the Gate note under the existing gate rules of ADR 0011 (the build confirms this in `docs/design/sync.md`).
-- **Output.** `gate list`, `gate show`, `gate add` and `gate resolve` carry `{id, type, state, reason, timeout, await_id, blocks, created_at, checked_at, metadata}` (null when unset); MCP `gate_add` takes `type`, `timeout`, `await_id`.
+- **Output.** `gate list`, `gate add` and `gate resolve` carry `{id, type, state, reason, timeout, await_id, issue, created_at, checked_at, metadata}` (null when unset); MCP `gate_add` takes `type`, `timeout`, `await_id`.
 
 ## Evidence
 

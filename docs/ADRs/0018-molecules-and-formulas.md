@@ -1,6 +1,6 @@
 # 0018. Molecules and formulas
 
-Status: accepted (design chat, 2026-12-29; bead rbd-h5g0, epic rbd-3df0). Amends ADR 0013 (formulas and molecules were cut from v0.1). ADR 0022 adds `--exclude-molecule-steps` to `list` and `ready`.
+Status: accepted (design chat, 2026-12-29; bead rbd-h5g0, epic rbd-3df0). Amends ADR 0013 (formulas and molecules were cut from v0.1). ADR 0022 adds `--exclude-molecule-steps` to `list` and `ready`. Amended by ADR 0020.
 
 ## Context
 
@@ -8,7 +8,7 @@ The pi-rex superpowers workflow is a formula (`superpowers-workflow.formula.toml
 
 ## Decision
 
-- **Formula files.** bd-compatible TOML, strict subset: `formula`, `description`, `version`, `type`; `[vars.<name>]` with `description`, `required`, `default`; `[[steps]]` with `id`, `title`, `description`, `type`, `priority`, `labels`, `needs`; `[steps.gate]` with `type = "human"`. Any other key, or a non-human gate type, is exit 6 naming the key. `{{var}}` is substituted in titles and descriptions; unknown variables are exit 6.
+- **Formula files.** bd-compatible TOML, strict subset: `formula`, `description`, `version`, `type`; `[vars.<name>]` with `description`, `required`, `default`; `[[steps]]` with `id`, `title`, `description`, `type`, `priority`, `labels`, `needs`; `[steps.gate]` with `type` (`human|timer|gh:run|gh:pr`), `timeout` and `await_id` under ADR 0020's rules. Any other key is exit 6 naming the key. `{{var}}` is substituted in titles and descriptions; unknown variables are exit 6.
 - **Search order.** `mol pour --file <path>`; directories in `RBD_FORMULA_PATH` (`:`, or `;` on Windows); `<store>/formulas/`; `~/.rbd/formulas/`. Files are `<name>.formula.toml`; the first hit by name wins; `rbd formula list` shows every hit with its source and a `shadowed` flag. There is no checkout-local directory: the store sits beside the worktrees.
 - **Model.** A molecule root is an Issue of type `molecule`. Each step is a child Issue with a dotted id (`<root>.1`, `.2` in formula order, so the number is the workflow order) and a `step:<key>` label; `needs` becomes `BLOCKS` edges; a gated step gets a human Gate whose metadata records the step key. Root and steps carry metadata `mol.formula` and `mol.formula_version`. The root is a container: never in `ready`, never claimable, closed explicitly. There is no `is_template` field (converted templates stay `deferred` plus the `template` label; rows carry labels).
 - **Pour.** `rbd mol pour <name> [--file p] --var k=v... --label l... [--unique-label l] [--dry-run] [--json]`, one lock, one transaction, one checkpoint. Required variables, defaults and undeclared variables as above (exit 6). `--label` is applied to the root and every step. `--unique-label l` refuses with exit 4 (`molecule_exists`, details `existing: [{root, title, status, progress}]`) when an unfinished molecule carrying `l` exists; without the flag there is no guard. `--dry-run` writes nothing and returns the same shape with null ids. `--json` returns `{root, formula, steps: [{key, id, title, gate_id}]}`.

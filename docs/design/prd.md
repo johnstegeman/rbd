@@ -57,7 +57,7 @@ rbd is a greenfield tool that keeps the good ideas and drops the rest. It is not
 | Topic | Decision | Basis |
 | Exchange (rbd.md section 5) | Neither A, B nor C as framed. Local database is the source of truth; GitHub is the exchange point, using git on a folder of markdown notes. | Owner: sync to GitHub like beads does, but do not version the issues. Prefer relate's native markdown storage over JSON. |
 | History | No journal, no history or diff commands. updated\\_at is kept on each issue for staleness and conflict resolution. | Owner: not looking to version issues. |
-| Gate types | human, gh:pr, gh:run. Timer gates are out of v0. | Owner answer. |
+| Gate types | human, timer, gh:pr, gh:run; `--type`, `--timeout` and `--await-id` are stored and resolved by callers, never evaluated — no `gate check` and no `gh` dependency (ADR 0020). | Owner answer. |
 | Build location | \\\~/Projects/\\_ai/rbd, created when design is approved. | Owner answer. |
 | Gates as nodes | A gate is its own :Gate node with a GATES edge to the issue it blocks. | Proposed in this document; see Data model. |
 | Readiness | Computed by traversal on every read. No stored is\\_blocked flag. | Proposed; removes the largest bug class in beads' changelog. |
@@ -90,7 +90,7 @@ Core flows: find what is ready, claim it, work, close it with a reason; discover
 | Ready | ready with options for molecule scope, including wisps, and atomic claim. blocked lists issues with live blockers and names them. | Must |
 | Claims | Claim is a conditional write and is safe under concurrent local processes. No double claim. | Must |
 | Threads | comment, comments. | Must |
-| Gates | gate create (type human, gh:pr or gh:run, with the issue it blocks), gate resolve, gate list, gate check (polls GitHub through the gh CLI and resolves when the PR is merged or the run succeeds). Resolution unblocks the gated issue. | Must |
+| Gates | gate add (type human, timer, gh:pr or gh:run, with the issue it blocks and its `--timeout` or `--await-id`), gate resolve, gate list. The type, timeout and await_id are stored and resolved by callers; rbd never evaluates a gate (no `gate check`, no `gh` dependency). Resolution unblocks the gated issue. | Must |
 | Molecules | mol pour from a formula (with the opt-in `--unique-label L` guard of ADR 0018, which refuses with `molecule_exists` (exit 4) when an unfinished molecule already carries `L` and also labels the new molecule with `L`; without the flag there is no guard), mol show (its `{root, steps, progress}` differs from bd's subgraph), mol current, ready scoped to a molecule, formula list. Formulas come from `--file` or the search path `RBD_FORMULA_PATH`, `<store>/formulas/`, `~/.rbd/formulas/`; a name no directory holds is `not_found` (exit 3). Templates are excluded from ready. | Must |
 | Wisps | Ephemeral tier excluded from sync. promote converts a wisp to a durable issue. Wisp delete and garbage collection. | Must |
 | Memories | remember, recall, memories, forget. Synced. Injected in the prime block. | Must |
@@ -109,7 +109,7 @@ Properties are those listed in rbd.md section 4, minus fields that existed only 
   - Wisp node: the same properties under a separate :Wisp label. See Storage and sync for why a second label is preferred to a tier property in the markdown layout.
   - Edges: one relationship type per dependency type, from dependent to dependency or child to parent as in rbd.md, stored on the source note.
   - Comment node with an ON edge to its issue. Memory node. Config node.
-  - Gate node: type (human, gh:pr, gh:run), target (PR number or run id and repository), status, created_at, resolved_at, with a GATES edge to the blocked issue. A separate node keeps gates out of issue listings, ready, mol show and batch create, which beads must filter for explicitly. The cost is that readiness must include unresolved gates, which the ready query handles directly.
+  - Gate node: type (human, timer, gh:pr, gh:run), reason, timeout, await_id, state (pending or passed), created_at, checked_at, created_by, with a GATES edge to the blocked issue; the type, timeout and await_id are stored and resolved by callers, never evaluated (ADR 0020). A separate node keeps gates out of issue listings, ready, mol show and batch create, which beads must filter for explicitly. The cost is that readiness must include unresolved gates, which the ready query handles directly.
 
 Readiness query: an issue is ready when it is open, durable, not a template, has no incoming blocking edge from a non-closed issue, and has no incoming GATES edge from an unresolved gate. This is computed on read. At the expected scale of a few thousand issues no denormalized flag is needed.
 

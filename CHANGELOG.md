@@ -8,6 +8,22 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Added
 
+- Gate types beyond human (ADR 0020): `rbd gate add` takes `--type human|timer|gh:run|gh:pr`
+  (default `human`), `--timeout <duration>` and `--await-id <text>`, stores what is set on
+  the `Gate` note and prints it in `gate list` (`timeout=<dur>` bare, then a JSON-quoted
+  `await_id=`, only when set) and in the `gate add`, `gate list` and `gate resolve` JSON
+  (`timeout` and `await_id` after `reason`, null when unset; `issue`, no `blocks` field and
+  no `gate show`). A human gate refuses both; a timer needs `timeout` (segments of `s`, `m`,
+  `h` or `d`, stored as typed) and refuses `await_id`; `gh:run` and `gh:pr` need `await_id`
+  (1 to 256 bytes, no control characters, stored as typed) and refuse `timeout`; any refusal
+  is exit 2. Formulas allow `type`, `timeout` and `await_id` in `[steps.gate]` as literals,
+  validated by the same rules and exit 6 naming the step; `mol pour` creates the gate with
+  them. Nothing evaluates a gate: readiness, the close guard and time are unchanged and there
+  is no `gate check` or `gh` call. `type`, `timeout` and `await_id` merge as plain Gate
+  scalars; `export` gate lines carry both fields and the MCP `gate_add` tool takes them. The
+  initial MCP `tools/list` still measures 9,425 serialized characters, within the
+  12,000-character budget of ADR 0012.
+
 - `rbd stale [--days/-d n] [--status/-s s] [--limit/-n n] [--label l]... [--label-any l]...`
   and `rbd lint [ids...] [--status s] [--type t]` (ADR 0019): read-only hygiene queries
   under the shared lock, both exiting 0 on findings. `stale` lists issues whose stored
