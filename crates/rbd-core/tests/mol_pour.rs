@@ -610,3 +610,33 @@ timeout = "30m"
     assert_eq!(gate.state, "pending");
     assert_eq!(outcome.steps[0].gate_id.as_deref(), Some(gate.id.as_str()));
 }
+
+#[test]
+fn pour_creates_a_gh_run_gate_with_its_await_id() {
+    let data = fresh("mol-pour-gh-run-gate");
+    let text = r#"
+formula = "demo"
+
+[[steps]]
+id = "watch"
+title = "Watch"
+
+[steps.gate]
+type = "gh:run"
+await_id = "1700000"
+"#;
+    let path = write_formula(&data, "demo", text);
+    let outcome = pour(&data, &request("demo", &path, &[]));
+    let step_id = outcome.steps[0].id.clone().expect("the step has an id");
+    assert_eq!(outcome.steps[0].key, "watch");
+
+    let gates = with_store_read(&data, |conn| list_gates(conn, None, false)).expect("gates");
+    assert_eq!(gates.len(), 1);
+    let gate = &gates[0];
+    assert_eq!(gate.issue, step_id);
+    assert_eq!(gate.type_, "gh:run");
+    assert_eq!(gate.await_id.as_deref(), Some("1700000"));
+    assert_eq!(gate.timeout, None);
+    assert_eq!(gate.state, "pending");
+    assert_eq!(outcome.steps[0].gate_id.as_deref(), Some(gate.id.as_str()));
+}

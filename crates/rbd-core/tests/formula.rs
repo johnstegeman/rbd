@@ -233,7 +233,14 @@ fn formula_gate_types_are_validated_by_the_shared_rules() {
         err.message()
     );
     // An unknown gate type is refused through the same validator.
-    assert_rejected(&gated("type = \"gh:merge\""), "gh:merge");
+    // An unknown gate type is refused through the same validator, which names
+    // both the step and the type.
+    let err = validation_error("demo", &gated("type = \"gh:merge\""));
+    assert!(
+        err.message().contains("gh:merge") && err.message().contains("\"a\""),
+        "message {:?} should name the step id and gh:merge",
+        err.message()
+    );
     // A bad duration names the step.
     let err = validation_error("demo", &gated("type = \"timer\"\ntimeout = \"1h1h\""));
     assert!(

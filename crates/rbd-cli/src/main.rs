@@ -2333,7 +2333,7 @@ fn print_gate(gate: &Gate) {
         line.push_str(&format!(" timeout={timeout}"));
     }
     if let Some(await_id) = &gate.await_id {
-        let quoted = serde_json::to_string(await_id).unwrap_or_else(|_| format!("{await_id:?}"));
+        let quoted = serde_json::to_string(await_id).expect("a JSON string always serialises");
         line.push_str(&format!(" await_id={quoted}"));
     }
     if let Some(reason) = &gate.reason {

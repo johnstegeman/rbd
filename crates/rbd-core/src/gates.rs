@@ -457,7 +457,7 @@ pub fn validate_fields(fields: &GateFields) -> std::result::Result<(), GateField
                 return Err(GateFieldError("a timer gate takes no await_id".to_string()));
             }
         }
-        _ => {
+        "gh:run" | "gh:pr" => {
             if fields.timeout.is_some() {
                 return Err(GateFieldError(format!("a {type_} gate takes no timeout")));
             }
@@ -465,6 +465,7 @@ pub fn validate_fields(fields: &GateFields) -> std::result::Result<(), GateField
                 return Err(GateFieldError(format!("a {type_} gate needs an await_id")));
             }
         }
+        _ => unreachable!("GATE_TYPES checked above"),
     }
     if let Some(timeout) = &fields.timeout {
         parse_duration(timeout)?;

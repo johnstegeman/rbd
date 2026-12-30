@@ -10,7 +10,7 @@ use std::path::Path;
 use common::fresh;
 use rbd_core::{
     add_gate, add_gate_fields, create_issue, list_gates, read_note, validate_fields,
-    with_store_read, with_store_write, GateFields, NewIssue, Prop,
+    with_store_read, with_store_write, Error, GateFields, NewIssue, Prop,
 };
 
 const AT: &str = "2026-12-30T12:00:00.000Z";
@@ -244,5 +244,34 @@ fn typed_gate_round_trips_through_list_gates() {
         run_json.contains(r#""reason":null,"timeout":null,"await_id":"1700000","checked_at":null"#),
         "{run_json}"
     );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn add_gate_fields_maps_a_field_refusal_to_a_usage_error() {
+    let data = fresh("gate-types-usage");
+    // `0m` is refused by the duration grammar (total must be > 0); `gate add`
+    // turns that refusal into `Error::Usage` (exit 2), and the message names
+    // the flagged value.
+    let err = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("held by a bad timer"), "rbd", "tester", AT)?;
+        add_gate_fields(
+            conn,
+            &issue.id,
+            None,
+            &fields("timer", Some("0m"), None),
+            "tester",
+            AT,
+        )
+    })
+    .expect_err("a timer with a zero timeout is refused");
+    match &err {
+        Error::Usage(message) => assert!(
+            message.contains("\"0m\""),
+            "message {message:?} should name the flagged value"
+        ),
+        other => panic!("expected a usage error (exit 2), got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2, "{err:?}");
     let _ = std::fs::remove_dir_all(&data);
 }

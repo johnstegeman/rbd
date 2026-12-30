@@ -267,7 +267,6 @@ fn pending_gates_of_every_type_hold_until_resolved() {
         .as_str()
         .expect("id")
         .to_string();
-    sleep(Duration::from_millis(5));
     let run_gate = add_gate_json(
         &f,
         &cwd,
@@ -277,7 +276,6 @@ fn pending_gates_of_every_type_hold_until_resolved() {
         .as_str()
         .expect("id")
         .to_string();
-    sleep(Duration::from_millis(5));
     let pr_gate = add_gate_json(
         &f,
         &cwd,
@@ -579,7 +577,13 @@ fn gate_add_refuses_each_bad_combination() {
                 "timer".into(),
                 format!("--timeout={value}"),
             ],
-            format!("{value:?}"),
+            if value.is_empty() {
+                // The empty timeout's refusal reads `timeout "" is empty; ...`:
+                // a bare `""` needle would match any quoted empty string.
+                "is empty".to_string()
+            } else {
+                format!("{value:?}")
+            },
         ));
     }
     // The whole refused `await_id` table: empty, whitespace only, a C0
@@ -639,11 +643,12 @@ fn gate_add_refuses_each_bad_combination() {
 fn formula_gate_refusals_are_exit_6_naming_the_step() {
     let (f, cwd) = store("gate-formula-refusals");
     // (the `[steps.gate]` body, a substring the message must name)
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 6] = [
         ("type = \"timer\"", "timeout"),
         ("type = \"human\"\ntimeout = \"30m\"", "timeout"),
         ("type = \"timer\"\ntimeout = \"1h1h\"", "1h1h"),
         ("type = \"gh:run\"", "await_id"),
+        ("type = \"gh:run\"\nawait_id = \"\"", "await_id"),
         (
             "type = \"timer\"\ntimeout = \"30m\"\nawait_id = \"x\"",
             "await_id",
