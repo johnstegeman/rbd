@@ -2,8 +2,9 @@
 //! "Search and `formula list`").
 //!
 //! A formula is a TOML file in bd's formula format, read in a strict subset:
-//! unknown keys at any level, a `type` other than `workflow`, a non-human gate
-//! type, a duplicate step id, an unknown/self/cyclic `needs`, a `molecule` step
+//! unknown keys at any level, a `type` other than `workflow`, a gate the
+//! shared gate rules refuse (`gates::validate_fields`), a duplicate step id, an
+//! unknown/self/cyclic `needs`, a `molecule` step
 //! type, a priority outside 0..=4, an undeclared `{{var}}`, a `step:` label and
 //! a name that does not match the file base are all [`Error::Validation`]
 //! (exit 6) naming the offender.
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::gates::GATE_TYPES;
+use crate::gates::GateFields;
 use crate::issues::{DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES};
 
 /// The suffix a formula file's name carries; the name is the base before it.
@@ -58,10 +59,14 @@ pub struct Step {
     pub gate: Option<GateSpec>,
 }
 
-/// A step's `[steps.gate]` table: exactly one key, `type`.
+/// A step's `[steps.gate]` table: `type` and the optional `timeout` and
+/// `await_id` (`docs/superpowers/specs/2026-12-30-gate-types-design.md`). All
+/// three are literals: `{{var}}` is never substituted in them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateSpec {
     pub type_: String,
+    pub timeout: Option<String>,
+    pub await_id: Option<String>,
 }
 
 /// One step after `resolve`: defaults filled and `{{var}}` substituted.
@@ -139,6 +144,10 @@ struct RawStep {
 struct RawGate {
     #[serde(rename = "type")]
     r#type: String,
+    #[serde(default)]
+    timeout: Option<String>,
+    #[serde(default)]
+    await_id: Option<String>,
 }
 
 /// Refuse an unknown key at any level before serde does, naming the step id for
@@ -197,7 +206,7 @@ fn check_unknown_keys(name: &str, value: &toml::Value) -> Result<()> {
             }
             if let Some(gate) = step.get("gate").and_then(toml::Value::as_table) {
                 for key in gate.keys() {
-                    if key != "type" {
+                    if !matches!(key.as_str(), "type" | "timeout" | "await_id") {
                         return Err(unknown_step_key(name, id, key));
                     }
                 }
@@ -342,12 +351,16 @@ pub fn parse_formula(name: &str, text: &str) -> Result<Formula> {
             }
         }
         if let Some(gate) = &step.gate {
-            if !GATE_TYPES.contains(&gate.r#type.as_str()) {
-                return Err(Error::Validation(format!(
-                    "formula {name}: step {:?}: gate type {:?} is not supported",
-                    step.id, gate.r#type
-                )));
-            }
+            // One shared validator with `gate add`; a refusal here is exit 6
+            // naming the formula and the step id.
+            crate::gates::validate_fields(&GateFields {
+                type_: gate.r#type.clone(),
+                timeout: gate.timeout.clone(),
+                await_id: gate.await_id.clone(),
+            })
+            .map_err(|err| {
+                Error::Validation(format!("formula {name}: step {:?}: {err}", step.id))
+            })?;
         }
         check_interpolations(
             name,
@@ -423,7 +436,11 @@ pub fn parse_formula(name: &str, text: &str) -> Result<Formula> {
                 priority: step.priority,
                 labels: step.labels,
                 needs: step.needs,
-                gate: step.gate.map(|gate| GateSpec { type_: gate.r#type }),
+                gate: step.gate.map(|gate| GateSpec {
+                    type_: gate.r#type,
+                    timeout: gate.timeout,
+                    await_id: gate.await_id,
+                }),
             })
             .collect(),
     })

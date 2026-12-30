@@ -580,3 +580,33 @@ title = "{{topic}}"
     assert_eq!(issue_count(&data), 0);
     assert!(issue_notes(&data).is_empty());
 }
+
+#[test]
+fn pour_creates_a_timer_gate_with_its_timeout() {
+    let data = fresh("mol-pour-timer-gate");
+    let text = r#"
+formula = "demo"
+
+[[steps]]
+id = "wait"
+title = "Wait"
+
+[steps.gate]
+type = "timer"
+timeout = "30m"
+"#;
+    let path = write_formula(&data, "demo", text);
+    let outcome = pour(&data, &request("demo", &path, &[]));
+    let step_id = outcome.steps[0].id.clone().expect("the step has an id");
+    assert_eq!(outcome.steps[0].key, "wait");
+
+    let gates = with_store_read(&data, |conn| list_gates(conn, None, false)).expect("gates");
+    assert_eq!(gates.len(), 1);
+    let gate = &gates[0];
+    assert_eq!(gate.issue, step_id);
+    assert_eq!(gate.type_, "timer");
+    assert_eq!(gate.timeout.as_deref(), Some("30m"));
+    assert_eq!(gate.await_id, None);
+    assert_eq!(gate.state, "pending");
+    assert_eq!(outcome.steps[0].gate_id.as_deref(), Some(gate.id.as_str()));
+}

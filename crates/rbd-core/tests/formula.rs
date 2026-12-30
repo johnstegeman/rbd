@@ -86,7 +86,9 @@ fn parse_accepts_the_superpowers_formula() {
     assert_eq!(
         formula.steps[3].gate,
         Some(GateSpec {
-            type_: "human".to_string()
+            type_: "human".to_string(),
+            timeout: None,
+            await_id: None,
         })
     );
     let topic = formula.vars.get("topic").expect("topic var");
@@ -163,10 +165,118 @@ fn parse_rejects_a_non_workflow_type() {
     assert_rejected(&text, "tutorial");
 }
 
+/// A one-step formula whose step `a` carries the given `[steps.gate]` body.
+/// Both `t` and `run` are declared variables, so a `{{var}}` inside a gate
+/// would substitute if gate keys were not literals.
+fn gated(gate: &str) -> String {
+    format!(
+        r#"
+formula = "demo"
+
+[vars.t]
+default = "30m"
+
+[vars.run]
+default = "1700000"
+
+[[steps]]
+id = "a"
+title = "A"
+
+[steps.gate]
+{gate}
+"#
+    )
+}
+
 #[test]
-fn parse_rejects_a_non_human_gate_type() {
-    let text = demo().replace("type = \"human\"", "type = \"timer\"");
-    assert_rejected(&text, "timer");
+fn formula_gate_types_are_validated_by_the_shared_rules() {
+    // A timer gate needs its timeout; the refusal names the step.
+    let err = validation_error("demo", &gated("type = \"timer\""));
+    assert!(
+        err.message().contains("\"a\""),
+        "message {:?} should name the step id",
+        err.message()
+    );
+    let formula =
+        parse_formula("demo", &gated("type = \"timer\"\ntimeout = \"30m\"")).expect("timer gate");
+    assert_eq!(
+        formula.steps[0].gate,
+        Some(GateSpec {
+            type_: "timer".to_string(),
+            timeout: Some("30m".to_string()),
+            await_id: None,
+        })
+    );
+    // A gh:run gate needs its await_id; the refusal names the step.
+    let err = validation_error("demo", &gated("type = \"gh:run\""));
+    assert!(
+        err.message().contains("\"a\""),
+        "message {:?} should name the step id",
+        err.message()
+    );
+    let formula = parse_formula("demo", &gated("type = \"gh:run\"\nawait_id = \"1700000\""))
+        .expect("gh:run gate");
+    assert_eq!(
+        formula.steps[0].gate,
+        Some(GateSpec {
+            type_: "gh:run".to_string(),
+            timeout: None,
+            await_id: Some("1700000".to_string()),
+        })
+    );
+    // A human gate takes no timeout.
+    let err = validation_error("demo", &gated("type = \"human\"\ntimeout = \"30m\""));
+    assert!(
+        err.message().contains("\"a\""),
+        "message {:?} should name the step id",
+        err.message()
+    );
+    // An unknown gate type is refused through the same validator.
+    assert_rejected(&gated("type = \"gh:merge\""), "gh:merge");
+    // A bad duration names the step.
+    let err = validation_error("demo", &gated("type = \"timer\"\ntimeout = \"1h1h\""));
+    assert!(
+        err.message().contains("\"a\""),
+        "message {:?} should name the step id",
+        err.message()
+    );
+}
+
+#[test]
+fn formula_gate_keys_are_literals() {
+    // `{{t}}` in `timeout` is not substituted: the duration grammar refuses
+    // the braces, naming the step.
+    let err = validation_error("demo", &gated("type = \"timer\"\ntimeout = \"{{t}}\""));
+    assert!(
+        err.message().contains("\"a\""),
+        "message {:?} should name the step id",
+        err.message()
+    );
+    // `{{run}}` in `await_id` is kept as the literal text it is.
+    let formula = parse_formula("demo", &gated("type = \"gh:run\"\nawait_id = \"{{run}}\""))
+        .expect("await_id is a literal");
+    assert_eq!(
+        formula.steps[0].gate,
+        Some(GateSpec {
+            type_: "gh:run".to_string(),
+            timeout: None,
+            await_id: Some("{{run}}".to_string()),
+        })
+    );
+}
+
+#[test]
+fn formula_gate_unknown_key_still_exit_6() {
+    let err = validation_error(
+        "demo",
+        &gated("type = \"gh:run\"\nawait_id = \"1\"\nrepo = \"x\""),
+    );
+    assert!(
+        err.message().contains("repo") && err.message().contains("\"a\""),
+        "message {:?} should name the key and the step id",
+        err.message()
+    );
 }
 
 #[test]

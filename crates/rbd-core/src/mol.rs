@@ -19,7 +19,7 @@ use crate::formula::{
     find_formula, read_formula_file, resolve, validate_formula_name, Formula, ResolvedFormula,
     ResolvedStep,
 };
-use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
+use crate::gates::{add_gate_fields, all_gates, update_gate_metadata, Gate, GateFields};
 use crate::ids::{child_id, generate_id, parse_id, random_nonce};
 use crate::issues::{
     create_edge, create_note, list_of_strings, normalise_labels, opt_str, params, read_digest,
@@ -307,7 +307,18 @@ pub fn mol_pour(
         let Some(gate_spec) = &planned.step.gate else {
             continue;
         };
-        let gate = add_gate(conn, &planned.id, None, &gate_spec.type_, actor, now)?;
+        let gate = add_gate_fields(
+            conn,
+            &planned.id,
+            None,
+            &GateFields {
+                type_: gate_spec.type_.clone(),
+                timeout: gate_spec.timeout.clone(),
+                await_id: gate_spec.await_id.clone(),
+            },
+            actor,
+            now,
+        )?;
         update_gate_metadata(
             conn,
             &gate.id,
