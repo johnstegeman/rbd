@@ -1339,11 +1339,10 @@ fn cmd_mol_pour(
 }
 
 /// The text form of `mol pour`: `<key> <id> <title>` per step, the id
-/// `(dry-run)` when nothing was written, and the root id last (or
-/// `(dry run)`).
+/// `(dry run)` when nothing was written, and the root id last (or `(dry run)`).
 fn print_pour(outcome: &PourOutcome) {
     for step in &outcome.steps {
-        let id = step.id.as_deref().unwrap_or("(dry-run)");
+        let id = step.id.as_deref().unwrap_or("(dry run)");
         println!("{} {} {}", step.key, id, step.title);
     }
     match &outcome.root {

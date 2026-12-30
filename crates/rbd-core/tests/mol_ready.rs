@@ -3,31 +3,16 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::fresh;
+use common::{fresh, store_dir, write_formula, ACTOR, AT};
 use rbd_core::{
     close_issue, create_issue, mol_pour, mol_ready, resolve_gate, with_store_read,
     with_store_write, Error, ListFilter, NewIssue, PourOutcome, PourRequest, ReadyMolecule,
 };
 
-const AT: &str = "2026-12-30T09:00:00.000Z";
 const LATER: &str = "2026-12-30T10:00:00.000Z";
 const EVEN_LATER: &str = "2026-12-30T11:00:00.000Z";
-const ACTOR: &str = "tester";
-
-/// The store directory (`.rbd`) of a test store: `common::fresh` returns its
-/// `data` path, so the store is the parent.
-fn store_dir(data: &Path) -> &Path {
-    data.parent().expect("the data path has a parent")
-}
-
-/// Write `<name>.formula.toml` beside the store and return its path.
-fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
-    let path = store_dir(data).join(format!("{name}.formula.toml"));
-    std::fs::write(&path, text).expect("write the formula file");
-    path
-}
 
 /// A three-step chain with a human gate on the last step: `alpha`, `beta`
 /// (needs `alpha`) and `gamma` (needs `beta`, gated).

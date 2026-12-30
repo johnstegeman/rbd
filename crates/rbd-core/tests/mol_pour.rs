@@ -5,30 +5,17 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::fresh;
+use common::{
+    fresh, issue_count, issue_notes, shown, step_ids, store_dir, write_formula, ACTOR, AT,
+};
 use rbd_core::{
-    list_gates, list_issues, mol_pour, parse_id, show_issue, with_store_read, with_store_write,
-    FullIssue, IdKind, ListFilter, PourOutcome, PourRequest, Result, MOLECULE_TYPE,
+    list_gates, mol_pour, parse_id, with_store_read, with_store_write, IdKind, PourOutcome,
+    PourRequest, Result, MOLECULE_TYPE,
 };
 
-const AT: &str = "2026-12-30T09:00:00.000Z";
-const ACTOR: &str = "tester";
 const FIXTURE: &str = "../../tests/fixtures/formulas/superpowers-workflow.formula.toml";
-
-/// The store directory (`.rbd`) of a test store: `common::fresh` returns its
-/// `data` path, so the store is the parent.
-fn store_dir(data: &Path) -> &Path {
-    data.parent().expect("the data path has a parent")
-}
-
-/// Write `<name>.formula.toml` beside the store and return its path.
-fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
-    let path = store_dir(data).join(format!("{name}.formula.toml"));
-    std::fs::write(&path, text).expect("write the formula file");
-    path
-}
 
 /// A formula named `name` with three steps: `beta` needs `alpha` and is gated,
 /// `gamma` needs `beta`; the steps carry no type or priority, and `alpha`
@@ -93,56 +80,12 @@ fn pour(data: &Path, req: &PourRequest) -> PourOutcome {
     pour_with(data, "rbd", req).expect("pour the formula")
 }
 
-fn shown(data: &Path, ids: &[String]) -> Vec<FullIssue> {
-    with_store_read(data, |conn| {
-        ids.iter()
-            .map(|id| show_issue(conn, id, false))
-            .collect::<Result<Vec<FullIssue>>>()
-    })
-    .expect("show the issues")
-}
-
-/// Every `Issue/<id>.md` note file in the store.
-fn issue_notes(data: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(data.join("Issue")) else {
-        return Vec::new();
-    };
-    let mut notes: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    notes.sort();
-    notes
-}
-
-fn issue_count(data: &Path) -> usize {
-    with_store_read(data, |conn| {
-        list_issues(
-            conn,
-            &ListFilter {
-                all: true,
-                ..ListFilter::default()
-            },
-        )
-    })
-    .expect("list issues")
-    .len()
-}
-
 /// The `mol.formula` and `mol.formula_version` metadata every note carries.
 fn formula_metadata(name: &str, version: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("mol.formula".to_string(), name.to_string()),
         ("mol.formula_version".to_string(), version.to_string()),
     ])
-}
-
-fn step_ids(outcome: &PourOutcome) -> Vec<String> {
-    outcome
-        .steps
-        .iter()
-        .map(|step| step.id.clone().expect("a poured step has an id"))
-        .collect()
 }
 
 #[test]
@@ -519,4 +462,54 @@ fn pour_in_a_pi_rex_store_mints_dotted_ids_that_parse() {
         assert_eq!(shape.hash, root_shape.hash);
         assert_eq!(shape.child, Some(child.as_str()));
     }
+}
+
+#[test]
+fn pour_refuses_a_formula_step_with_a_blank_title() {
+    let data = fresh("mol-pour-blank-title");
+    let text = r#"
+formula = "blank"
+
+[[steps]]
+id = "a"
+title = "   "
+"#;
+    let path = write_formula(&data, "blank", text);
+    let err = pour_with(&data, "rbd", &request("blank", &path, &[]))
+        .expect_err("a blank step title is refused");
+
+    assert_eq!(err.exit_code(), 6, "got {err:?}");
+    assert!(
+        err.message().contains("\"a\"") && err.message().contains("title"),
+        "message {:?} should name the step and the title",
+        err.message()
+    );
+    assert_eq!(issue_count(&data), 0);
+    assert!(issue_notes(&data).is_empty());
+}
+
+#[test]
+fn pour_refuses_a_title_that_resolves_to_an_unset_variable() {
+    let data = fresh("mol-pour-empty-title");
+    let text = r#"
+formula = "empty"
+
+[vars.topic]
+
+[[steps]]
+id = "a"
+title = "{{topic}}"
+"#;
+    let path = write_formula(&data, "empty", text);
+    let err = pour_with(&data, "rbd", &request("empty", &path, &[]))
+        .expect_err("a title that resolves empty is refused");
+
+    assert_eq!(err.exit_code(), 6, "got {err:?}");
+    assert!(
+        err.message().contains("title must not be empty"),
+        "message {:?} should refuse the empty title",
+        err.message()
+    );
+    assert_eq!(issue_count(&data), 0);
+    assert!(issue_notes(&data).is_empty());
 }

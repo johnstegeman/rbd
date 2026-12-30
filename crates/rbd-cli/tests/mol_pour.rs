@@ -7,8 +7,6 @@ use std::path::PathBuf;
 
 use common::{list_all, ok_json, run_as, Fixture};
 
-/// A fresh store at `ws/.rbd`; returns the fixture and `ws`, the working
-/// directory the store resolves from.
 /// A fresh local-only store (prefix `rbd`) at `ws/.rbd`; returns the fixture
 /// and `ws`, the working directory the store resolves from.
 fn store(tag: &str) -> (Fixture, PathBuf) {
@@ -169,9 +167,9 @@ fn dry_run_writes_nothing_and_prints_dry_run_lines() {
     assert_eq!(
         lines,
         vec![
-            "a (dry-run) A",
-            "b (dry-run) B",
-            "c (dry-run) C widgets",
+            "a (dry run) A",
+            "b (dry run) B",
+            "c (dry run) C widgets",
             "(dry run)",
         ]
     );

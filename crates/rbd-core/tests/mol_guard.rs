@@ -6,46 +6,16 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::fresh;
-use rbd_core::{
-    close_issue_unchecked, create_issue, list_issues, mol_pour, show_issue, with_store_read,
-    with_store_write, FullIssue, ListFilter, NewIssue, PourOutcome, PourRequest, Result,
-    MOLECULE_TYPE,
+use common::{
+    demo_formula, fresh, issue_count, issue_notes, shown, step_ids, store_dir, write_formula,
+    ACTOR, AT,
 };
-
-const AT: &str = "2026-12-30T09:00:00.000Z";
-const ACTOR: &str = "tester";
-
-/// The store directory (`.rbd`) of a test store: `common::fresh` returns its
-/// `data` path, so the store is the parent.
-fn store_dir(data: &Path) -> &Path {
-    data.parent().expect("the data path has a parent")
-}
-
-/// Write `<name>.formula.toml` beside the store and return its path.
-fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
-    let path = store_dir(data).join(format!("{name}.formula.toml"));
-    std::fs::write(&path, text).expect("write the formula file");
-    path
-}
-
-/// A two-step formula named `demo`.
-fn demo() -> String {
-    r#"
-formula = "demo"
-
-[[steps]]
-id = "one"
-title = "One"
-
-[[steps]]
-id = "two"
-title = "Two"
-"#
-    .to_string()
-}
+use rbd_core::{
+    close_issue_unchecked, create_issue, mol_pour, with_store_write, NewIssue, PourOutcome,
+    PourRequest, Result, MOLECULE_TYPE,
+};
 
 fn request(name: &str, file: &Path) -> PourRequest {
     PourRequest {
@@ -66,54 +36,10 @@ fn pour(data: &Path, req: &PourRequest) -> PourOutcome {
     pour_with(data, req).expect("pour the formula")
 }
 
-fn shown(data: &Path, ids: &[String]) -> Vec<FullIssue> {
-    with_store_read(data, |conn| {
-        ids.iter()
-            .map(|id| show_issue(conn, id, false))
-            .collect::<Result<Vec<FullIssue>>>()
-    })
-    .expect("show the issues")
-}
-
-/// Every `Issue/<id>.md` note file in the store.
-fn issue_notes(data: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(data.join("Issue")) else {
-        return Vec::new();
-    };
-    let mut notes: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    notes.sort();
-    notes
-}
-
-fn issue_count(data: &Path) -> usize {
-    with_store_read(data, |conn| {
-        list_issues(
-            conn,
-            &ListFilter {
-                all: true,
-                ..ListFilter::default()
-            },
-        )
-    })
-    .expect("list issues")
-    .len()
-}
-
-fn step_ids(outcome: &PourOutcome) -> Vec<String> {
-    outcome
-        .steps
-        .iter()
-        .map(|step| step.id.clone().expect("a poured step has an id"))
-        .collect()
-}
-
 #[test]
 fn the_guard_refuses_a_second_pour() {
     let data = fresh("mol-guard-second");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -147,7 +73,7 @@ fn the_guard_refuses_a_second_pour() {
 #[test]
 fn unique_label_alone_labels_the_new_molecule() {
     let data = fresh("mol-guard-labels");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -174,7 +100,7 @@ fn unique_label_alone_labels_the_new_molecule() {
 #[test]
 fn the_guard_ignores_a_closed_root() {
     let data = fresh("mol-guard-closed-root");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -193,7 +119,7 @@ fn the_guard_ignores_a_closed_root() {
 #[test]
 fn the_guard_counts_a_root_with_all_steps_closed() {
     let data = fresh("mol-guard-steps-closed");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -219,7 +145,7 @@ fn the_guard_counts_a_root_with_all_steps_closed() {
 #[test]
 fn a_different_label_does_not_refuse() {
     let data = fresh("mol-guard-other-label");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let first = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -237,7 +163,7 @@ fn a_different_label_does_not_refuse() {
 #[test]
 fn two_pours_without_the_flag_both_succeed() {
     let data = fresh("mol-guard-no-flag");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = request("demo", &path);
     let first = pour(&data, &req);
     let second = pour(&data, &req);
@@ -248,7 +174,7 @@ fn two_pours_without_the_flag_both_succeed() {
 #[test]
 fn dry_run_runs_the_guard() {
     let data = fresh("mol-guard-dry-run");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let req = PourRequest {
         unique_label: Some("ws:k".to_string()),
         ..request("demo", &path)
@@ -277,7 +203,7 @@ fn dry_run_runs_the_guard() {
 #[test]
 fn the_guard_matches_the_root_label_only() {
     let data = fresh("mol-guard-root-label-only");
-    let path = write_formula(&data, "demo", &demo());
+    let path = write_formula(&data, "demo", &demo_formula());
     let root = with_store_write(&data, |conn| {
         create_issue(
             conn,

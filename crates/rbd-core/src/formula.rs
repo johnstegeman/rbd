@@ -141,10 +141,86 @@ struct RawGate {
     r#type: String,
 }
 
+/// Refuse an unknown key at any level before serde does, naming the step id for
+/// a key inside a `[[steps]]` entry or its `[steps.gate]` table (spec "Formula
+/// files": the message names the key and the step id when it is a step key).
+fn check_unknown_keys(name: &str, value: &toml::Value) -> Result<()> {
+    let Some(table) = value.as_table() else {
+        return Ok(());
+    };
+    for key in table.keys() {
+        if !matches!(
+            key.as_str(),
+            "formula" | "description" | "version" | "type" | "vars" | "steps"
+        ) {
+            return Err(Error::Validation(format!(
+                "formula {name}: unknown key {key:?}"
+            )));
+        }
+    }
+    if let Some(vars) = table.get("vars").and_then(toml::Value::as_table) {
+        for (var, def) in vars {
+            let Some(def) = def.as_table() else {
+                continue;
+            };
+            for key in def.keys() {
+                if !matches!(key.as_str(), "description" | "required" | "default") {
+                    return Err(Error::Validation(format!(
+                        "formula {name}: var {var:?}: unknown key {key:?}"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(steps) = table.get("steps").and_then(toml::Value::as_array) {
+        for step in steps {
+            let Some(step) = step.as_table() else {
+                continue;
+            };
+            let id = step.get("id").and_then(toml::Value::as_str);
+            for key in step.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "id" | "title"
+                        | "description"
+                        | "type"
+                        | "priority"
+                        | "labels"
+                        | "needs"
+                        | "gate"
+                ) {
+                    return Err(unknown_step_key(name, id, key));
+                }
+            }
+            if let Some(gate) = step.get("gate").and_then(toml::Value::as_table) {
+                for key in gate.keys() {
+                    if key != "type" {
+                        return Err(unknown_step_key(name, id, key));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unknown_step_key(name: &str, id: Option<&str>, key: &str) -> Error {
+    match id {
+        Some(id) => Error::Validation(format!("formula {name}: step {id:?}: unknown key {key:?}")),
+        None => Error::Validation(format!("formula {name}: step entry: unknown key {key:?}")),
+    }
+}
+
 /// Parse and validate the text of the formula file found under `name` (the
 /// file base before `.formula.toml`). Every failure is [`Error::Validation`]
 /// naming the offending key, step id or variable.
 pub fn parse_formula(name: &str, text: &str) -> Result<Formula> {
+    // The unknown-key check runs over the parsed table first so a bad key
+    // inside a `[[steps]]` entry or its `[steps.gate]` table names the step id,
+    // which `deny_unknown_fields`'s own error cannot say.
+    let value: toml::Value =
+        toml::from_str(text).map_err(|err| Error::Validation(format!("formula {name}: {err}")))?;
+    check_unknown_keys(name, &value)?;
     let raw: RawFormula =
         toml::from_str(text).map_err(|err| Error::Validation(format!("formula {name}: {err}")))?;
 
@@ -183,6 +259,12 @@ pub fn parse_formula(name: &str, text: &str) -> Result<Formula> {
             return Err(Error::Validation(format!(
                 "formula {name}: step id {:?} is not a valid step id \
                  (lowercase letters, digits, '_' and '-', starting with a letter or digit, at most 64 characters)",
+                step.id
+            )));
+        }
+        if step.title.trim().is_empty() {
+            return Err(Error::Validation(format!(
+                "formula {name}: step {:?}: title must not be empty",
                 step.id
             )));
         }
@@ -324,21 +406,28 @@ fn valid_step_id(id: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+/// Each `{{key}}` in `text`: its byte span (`start`, `end` exclusive, covering
+/// the braces) and the key inside. An unterminated `{{` ends the scan.
+fn interpolations(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let mut rest = text;
+    let mut offset = 0usize;
+    std::iter::from_fn(move || {
+        let start = rest.find("{{")?;
+        let after_start = start + 2;
+        let after = &rest[after_start..];
+        let end = after.find("}}")?;
+        let key = &after[..end];
+        let span_start = offset + start;
+        let span_end = span_start + 2 + end + 2;
+        rest = &after[end + 2..];
+        offset = span_end;
+        Some((span_start, span_end, key))
+    })
+}
+
 /// Variable references in `text`: the inside of each `{{` ... `}}` pair.
 fn variable_refs(text: &str) -> Vec<&str> {
-    let mut refs = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            Some(end) => {
-                refs.push(&after[..end]);
-                rest = &after[end + 2..];
-            }
-            None => break,
-        }
-    }
-    refs
+    interpolations(text).map(|(_, _, key)| key).collect()
 }
 
 fn check_interpolations(
@@ -361,27 +450,16 @@ fn check_interpolations(
 /// values are never re-scanned (Review Focus 1).
 fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        match after.find("}}") {
-            Some(end) => {
-                let key = &after[..end];
-                out.push_str(&rest[..start]);
-                match values.get(key) {
-                    Some(value) => out.push_str(value),
-                    None => {
-                        out.push_str("{{");
-                        out.push_str(key);
-                        out.push_str("}}");
-                    }
-                }
-                rest = &after[end + 2..];
-            }
-            None => break,
+    let mut last = 0usize;
+    for (start, end, key) in interpolations(text) {
+        out.push_str(&text[last..start]);
+        match values.get(key) {
+            Some(value) => out.push_str(value),
+            None => out.push_str(&text[start..end]),
         }
+        last = end;
     }
-    out.push_str(rest);
+    out.push_str(&text[last..]);
     out
 }
 

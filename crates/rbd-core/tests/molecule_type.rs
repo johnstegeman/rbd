@@ -73,7 +73,7 @@ fn blocked_ids(data: &Path) -> Vec<String> {
         .collect()
 }
 
-fn check_ok(data: PathBuf) {
+fn cleanup(data: PathBuf) {
     let _ = std::fs::remove_dir_all(data);
 }
 
@@ -114,7 +114,7 @@ fn create_a_molecule_and_list_it_by_type() {
     assert_eq!(roots, vec![root.clone()], "only the root carries the type");
     assert!(!roots.contains(&plain));
 
-    check_ok(data);
+    cleanup(data);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn a_molecule_root_is_never_ready() {
         "a plain open issue in the same store is ready: {ready:?}"
     );
 
-    check_ok(data);
+    cleanup(data);
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn a_molecule_root_is_never_blocked() {
         "a plain blocked issue is still returned: {blocked:?}"
     );
 
-    check_ok(data);
+    cleanup(data);
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn claim_refuses_a_molecule_root() {
         .expect("a plain open issue is still claimable");
     assert_eq!(claimed.digest.status, "in_progress", "{claimed:?}");
 
-    check_ok(data);
+    cleanup(data);
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn a_step_is_ordinary_work() {
         "a blocked step is not ready"
     );
 
-    check_ok(data);
+    cleanup(data);
 }
 
 #[test]
@@ -256,5 +256,5 @@ fn closing_a_root_with_open_steps_warns_and_closes() {
     assert_eq!(batch.warnings[0].id, root, "{batch:?}");
     assert_eq!(batch.warnings[0].children, vec![step.clone()], "{batch:?}");
 
-    check_ok(data);
+    cleanup(data);
 }

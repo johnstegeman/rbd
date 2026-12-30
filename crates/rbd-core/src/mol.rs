@@ -19,13 +19,14 @@ use crate::formula::{
     find_formula, read_formula_file, resolve, Formula, ResolvedFormula, ResolvedStep,
 };
 use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
-use crate::ids::{child_id, generate_id, random_nonce};
+use crate::ids::{child_id, generate_id, parse_id, random_nonce};
 use crate::issues::{
-    create_note, list_of_strings, normalise_labels, opt_str, params, read_digest, resolve_issue_id,
-    run, text, Digest, IdMode, ListFilter, NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
+    create_note, list_of_strings, normalise_labels, opt_str, params, read_digest, read_digests,
+    resolve_issue_id, run, text, validate_title, Digest, IdMode, ListFilter, NewIssue, NewNote,
+    DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
-use crate::readiness::{ready_issues, reasons_map, Reason};
+use crate::readiness::{non_closed_reasons_map, ready_issues, Reason};
 
 /// The metadata key every note of a molecule carries: the formula's name.
 const FORMULA_KEY: &str = "mol.formula";
@@ -149,6 +150,18 @@ pub fn mol_pour(
 ) -> Result<PourOutcome> {
     let formula = read_formula(store, req)?;
     let resolved = resolve(&formula, &req.vars)?;
+    // Every other write path refuses a blank title (`validate_title`, exit 6);
+    // a formula title that resolves to an empty string (an unset variable) must
+    // not slip through, and nothing is written under the caller's transaction.
+    validate_title(&resolved.name)?;
+    for step in &resolved.steps {
+        validate_title(&step.title).map_err(|_| {
+            Error::Validation(format!(
+                "formula {}: step {:?}: title must not be empty",
+                resolved.name, step.key
+            ))
+        })?;
+    }
     // `--unique-label L` also labels the new molecule with `L` (ruling 2), so
     // it joins the normalised label list applied to the root and every step.
     let mut pour_labels = req.labels.clone();
@@ -176,7 +189,6 @@ pub fn mol_pour(
     let mut taken: Vec<String> = Vec::new();
     let mut planned: Vec<PlannedStep<'_>> = Vec::with_capacity(resolved.steps.len());
     for step in &resolved.steps {
-        check_labels(&step.labels)?;
         let id = child_id(&root, &taken)?;
         taken.push(id.clone());
         let mut labels: Vec<String> = vec![format!("{STEP_LABEL_PREFIX}{}", step.key)];
@@ -330,18 +342,16 @@ pub fn mol_show(conn: &mut Connection, target: &str) -> Result<MoleculeShow> {
     let root_id = resolve_molecule_root(conn, target)?;
     let root = read_digest(conn, &root_id)?;
     let step_ids = ordered_step_ids(conn, &root_id)?;
-    let mut digests: BTreeMap<String, Digest> = BTreeMap::new();
-    for id in &step_ids {
-        digests.insert(id.clone(), read_digest(conn, id)?);
-    }
-    let blockers = step_blockers(conn, &root_id, &step_ids)?;
+    let digests = read_digests(conn, &step_ids)?;
+    let blockers = step_blockers(conn, &step_ids)?;
     let gates = all_gates(conn)?;
     let mut steps: Vec<ShowStep> = Vec::with_capacity(step_ids.len());
     for id in &step_ids {
+        // `step_ids` is exactly the batch `read_digests` just inserted.
         let row = digests
             .get(id)
-            .cloned()
-            .ok_or_else(|| Error::Unexpected(format!("step {id} was not read")))?;
+            .expect("every ordered step id was read")
+            .clone();
         let needs: Vec<String> = blockers
             .get(id)
             .map(|ids| {
@@ -483,13 +493,18 @@ pub fn step_key(row: &IssueRow) -> Option<&str> {
 fn current_frame(conn: &mut Connection, root: &str) -> Result<CurrentFrame> {
     let root_row = read_digest(conn, root)?;
     let step_ids = ordered_step_ids(conn, root)?;
-    let reasons = reasons_map(conn)?;
+    let reasons = non_closed_reasons_map(conn)?;
     let gates = all_gates(conn)?;
     let created = created_at_map(conn, &step_ids)?;
+    let digests = read_digests(conn, &step_ids)?;
     let mut rows: Vec<IssueRow> = Vec::with_capacity(step_ids.len());
     for id in &step_ids {
         rows.push(IssueRow {
-            digest: read_digest(conn, id)?,
+            // `step_ids` is exactly the batch `read_digests` just inserted.
+            digest: digests
+                .get(id)
+                .expect("every ordered step id was read")
+                .clone(),
             created_at: created.get(id).cloned().unwrap_or_default(),
         });
     }
@@ -575,8 +590,9 @@ fn unfinished_root(conn: &mut Connection) -> Result<String> {
 }
 
 /// A step's frame status: `done` when closed, `current` when `in_progress`,
-/// `blocked` when the readiness query gives it a reason, `ready` when it is
-/// open with none, and `pending` otherwise (a deferred step with no reason).
+/// `blocked` when the non-closed readiness query gives it a reason (a blocker or
+/// a pending gate, on an open or deferred step), `ready` when it is open with
+/// none, and `pending` otherwise (a deferred step with no reason).
 fn step_status(row: &IssueRow, reasons: &BTreeMap<String, Vec<Reason>>) -> &'static str {
     let status = row.digest.status.as_str();
     if status == "closed" {
@@ -634,7 +650,8 @@ fn next_index(
                 && reasons
                     .get(&step.issue.digest.id)
                     .map(|list| {
-                        !list.is_empty()
+                        list.iter()
+                            .any(|reason| reason.kind == "blocker" && reason.id == *current_id)
                             && list.iter().all(|reason| {
                                 reason.kind == "gate"
                                     || (reason.kind == "blocker" && reason.id == *current_id)
@@ -696,11 +713,7 @@ fn ordered_step_ids(conn: &mut Connection, root: &str) -> Result<Vec<String>> {
         .iter()
         .filter_map(|row| row.first().and_then(opt_str))
         .collect();
-    ids.sort_by(|a, b| {
-        dotted_order(root, a)
-            .cmp(&dotted_order(root, b))
-            .then_with(|| a.cmp(b))
-    });
+    sort_dotted(&mut ids);
     Ok(ids)
 }
 
@@ -708,7 +721,6 @@ fn ordered_step_ids(conn: &mut Connection, root: &str) -> Result<Vec<String>> {
 /// `(b:Issue)-[:BLOCKS]->(s:Issue)`, ordered by the blocker's dotted number.
 fn step_blockers(
     conn: &mut Connection,
-    root: &str,
     step_ids: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let rows = run(
@@ -729,11 +741,7 @@ fn step_blockers(
         }
     }
     for list in map.values_mut() {
-        list.sort_by(|a, b| {
-            dotted_order(root, a)
-                .cmp(&dotted_order(root, b))
-                .then_with(|| a.cmp(b))
-        });
+        sort_dotted(list);
         list.dedup();
     }
     Ok(map)
@@ -748,12 +756,20 @@ fn step_label_key(digest: Option<&Digest>) -> Option<&str> {
 }
 
 /// A step's number in the molecule: the `<n>` of `<root>.<n>`, or `u64::MAX`
-/// when the id is not a dotted child of `root`.
-fn dotted_order(root: &str, id: &str) -> u64 {
-    id.strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|number| number.parse().ok())
+/// when the id has no plain numeric child suffix. The child suffix comes from
+/// [`parse_id`], the one id splitter.
+fn child_number(id: &str) -> u64 {
+    parse_id(id)
+        .ok()
+        .and_then(|shape| shape.child)
+        .and_then(|rest| rest.strip_prefix('.')?.parse().ok())
         .unwrap_or(u64::MAX)
+}
+
+/// Sort ids in dotted order (`<root>.2` before `<root>.10`; the suffix is
+/// parsed, never string-sorted), with the id as tiebreaker.
+fn sort_dotted(ids: &mut [String]) {
+    ids.sort_by(|a, b| child_number(a).cmp(&child_number(b)).then_with(|| a.cmp(b)));
 }
 
 /// The step's newest gate: pending preferred over passed, then `created_at`

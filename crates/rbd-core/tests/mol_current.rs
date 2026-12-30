@@ -4,30 +4,15 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::fresh;
+use common::{fresh, store_dir, write_formula, ACTOR, AT};
 use rbd_core::{
     claim_issue, close_issue, create_issue, dep_add, mol_current, mol_pour, update_issue,
     with_store_read, with_store_write, Error, IssueUpdate, NewIssue, PourOutcome, PourRequest,
 };
 
-const AT: &str = "2026-12-30T09:00:00.000Z";
 const LATER: &str = "2026-12-30T10:00:00.000Z";
-const ACTOR: &str = "tester";
-
-/// The store directory (`.rbd`) of a test store: `common::fresh` returns its
-/// `data` path, so the store is the parent.
-fn store_dir(data: &Path) -> &Path {
-    data.parent().expect("the data path has a parent")
-}
-
-/// Write `<name>.formula.toml` beside the store and return its path.
-fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
-    let path = store_dir(data).join(format!("{name}.formula.toml"));
-    std::fs::write(&path, text).expect("write the formula file");
-    path
-}
 
 /// Two steps, `one` then `two` (needing `one`): the snapshot fixture.
 fn two_step_formula() -> &'static str {
@@ -67,6 +52,29 @@ type = "human"
 id = "gamma"
 title = "Gamma"
 needs = ["beta"]
+"#
+}
+
+/// Three steps: `a` (no needs), `b` (gated, no needs) and `c` (needs `a`).
+fn gate_beside_chain_formula() -> &'static str {
+    r#"
+formula = "next"
+
+[[steps]]
+id = "a"
+title = "A"
+
+[[steps]]
+id = "b"
+title = "B"
+
+[steps.gate]
+type = "human"
+
+[[steps]]
+id = "c"
+title = "C"
+needs = ["a"]
 "#
 }
 
@@ -530,4 +538,118 @@ fn a_step_id_resolves_to_its_root() {
         with_store_read(&data, |conn| mol_current(conn, Some(&plain))).expect_err("not a molecule");
     assert!(matches!(refused, Error::Validation(_)), "{refused:?}");
     assert_eq!(refused.exit_code(), 6);
+}
+
+#[test]
+fn a_deferred_step_with_a_pending_gate_is_blocked_and_still_current() {
+    let data = fresh("mol-current-deferred-gate");
+    let outcome = pour(&data, "demo", gated_formula());
+    let root = outcome.root.clone().expect("a poured root has an id");
+    let alpha = step_id(&outcome, "alpha");
+    let beta = step_id(&outcome, "beta");
+    let gamma = step_id(&outcome, "gamma");
+    close(&data, &alpha);
+    with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: beta.clone(),
+                status: Some("deferred".to_string()),
+                ..IssueUpdate::default()
+            },
+            LATER,
+        )
+    })
+    .expect("defer the gated step");
+
+    let frames =
+        with_store_read(&data, |conn| mol_current(conn, Some(&root))).expect("mol current");
+    let frame = &frames[0];
+    assert_eq!(
+        frame.steps[1].status, "blocked",
+        "a deferred step with a pending gate is blocked"
+    );
+    assert_eq!(
+        frame
+            .current_step
+            .as_ref()
+            .map(|row| row.digest.id.as_str()),
+        Some(beta.as_str()),
+        "a deferred step whose only reason is a pending gate still counts as current"
+    );
+    assert_eq!(
+        frame.next_step.as_ref().map(|row| row.digest.id.as_str()),
+        Some(gamma.as_str())
+    );
+}
+
+#[test]
+fn a_deferred_step_with_a_non_closed_blocker_is_blocked() {
+    let data = fresh("mol-current-deferred-blocker");
+    let outcome = pour(&data, "snap", two_step_formula());
+    let root = outcome.root.clone().expect("a poured root has an id");
+    let one = step_id(&outcome, "one");
+    let two = step_id(&outcome, "two");
+    with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: two.clone(),
+                status: Some("deferred".to_string()),
+                ..IssueUpdate::default()
+            },
+            LATER,
+        )
+    })
+    .expect("defer the blocked step");
+
+    let frames =
+        with_store_read(&data, |conn| mol_current(conn, Some(&root))).expect("mol current");
+    let frame = &frames[0];
+    assert_eq!(
+        frame.steps[1].status, "blocked",
+        "a deferred step with a non-closed blocker is blocked"
+    );
+    assert_eq!(
+        frame
+            .current_step
+            .as_ref()
+            .map(|row| row.digest.id.as_str()),
+        Some(one.as_str()),
+        "only the open, unblocked step is current"
+    );
+}
+
+#[test]
+fn next_step_requires_a_blocker_on_the_current_step() {
+    let data = fresh("mol-current-next-needs-current");
+    let outcome = pour(&data, "next", gate_beside_chain_formula());
+    let root = outcome.root.clone().expect("a poured root has an id");
+    let a = step_id(&outcome, "a");
+    let b = step_id(&outcome, "b");
+    let c = step_id(&outcome, "c");
+
+    let frames =
+        with_store_read(&data, |conn| mol_current(conn, Some(&root))).expect("mol current");
+    let frame = &frames[0];
+    assert_eq!(
+        frame.steps[1].status, "blocked",
+        "b is behind its pending gate"
+    );
+    assert_eq!(
+        frame
+            .current_step
+            .as_ref()
+            .map(|row| row.digest.id.as_str()),
+        Some(a.as_str())
+    );
+    assert_eq!(
+        frame.next_step.as_ref().map(|row| row.digest.id.as_str()),
+        Some(c.as_str()),
+        "c becomes ready when a closes; b has no unmet need on a"
+    );
+    assert_ne!(
+        frame.next_step.as_ref().map(|row| row.digest.id.as_str()),
+        Some(b.as_str())
+    );
 }

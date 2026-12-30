@@ -121,7 +121,12 @@ fn parse_rejects_an_unknown_var_key() {
 #[test]
 fn parse_rejects_an_unknown_step_key() {
     let text = demo().replace("title = \"Step A\"\n", "title = \"Step A\"\nbogus = 1\n");
-    assert_rejected(&text, "bogus");
+    let err = validation_error("demo", &text);
+    assert!(
+        err.message().contains("bogus") && err.message().contains("\"a\""),
+        "message {:?} should name the key and the step id",
+        err.message()
+    );
 }
 
 #[test]
@@ -130,7 +135,23 @@ fn parse_rejects_an_unknown_gate_key() {
         "[steps.gate]\ntype = \"human\"\n",
         "[steps.gate]\ntype = \"human\"\nbogus = 1\n",
     );
-    assert_rejected(&text, "bogus");
+    let err = validation_error("demo", &text);
+    assert!(
+        err.message().contains("bogus") && err.message().contains("\"b\""),
+        "message {:?} should name the key and the step id",
+        err.message()
+    );
+}
+
+#[test]
+fn parse_rejects_a_blank_step_title() {
+    let text = demo().replace("title = \"Step A\"", "title = \"   \"");
+    let err = validation_error("demo", &text);
+    assert!(
+        err.message().contains("title must not be empty") && err.message().contains("\"a\""),
+        "message {:?} should name the step and the blank title",
+        err.message()
+    );
 }
 
 #[test]

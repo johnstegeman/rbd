@@ -6,10 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rbd_core::{with_store_write, Error, Result, DATA_ONTOLOGY, ONTOLOGY_FILE};
+use rbd_core::{
+    list_issues, show_issue, with_store_read, with_store_write, Error, FullIssue, ListFilter,
+    PourOutcome, Result, DATA_ONTOLOGY, ONTOLOGY_FILE,
+};
 use relate::{Connection, Value};
 
 pub const NOW: &str = "2026-12-22T17:52:01.123Z";
+
+/// The fixed timestamp the molecule tests use for their writes.
+pub const AT: &str = "2026-12-30T09:00:00.000Z";
+
+/// The actor the molecule tests write as.
+pub const ACTOR: &str = "tester";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -29,6 +38,82 @@ pub fn temp_data(tag: &str) -> PathBuf {
     let data = root.join("data");
     std::fs::create_dir_all(&data).expect("create the temp store directory");
     data
+}
+
+/// The store directory (`.rbd`) of a test store: [`fresh`] returns its `data`
+/// path, so the store is the parent.
+pub fn store_dir(data: &Path) -> &Path {
+    data.parent().expect("the data path has a parent")
+}
+
+/// Write `<name>.formula.toml` beside the store and return its path.
+pub fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
+    let path = store_dir(data).join(format!("{name}.formula.toml"));
+    std::fs::write(&path, text).expect("write the formula file");
+    path
+}
+
+/// A two-step demo formula named `demo`: `one`, then `two`.
+pub fn demo_formula() -> String {
+    r#"
+formula = "demo"
+
+[[steps]]
+id = "one"
+title = "One"
+
+[[steps]]
+id = "two"
+title = "Two"
+"#
+    .to_string()
+}
+
+/// Show the named issues in one read transaction.
+pub fn shown(data: &Path, ids: &[String]) -> Vec<FullIssue> {
+    with_store_read(data, |conn| {
+        ids.iter()
+            .map(|id| show_issue(conn, id, false))
+            .collect::<Result<Vec<FullIssue>>>()
+    })
+    .expect("show the issues")
+}
+
+/// Every `Issue/<id>.md` note file in the store.
+pub fn issue_notes(data: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(data.join("Issue")) else {
+        return Vec::new();
+    };
+    let mut notes: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    notes.sort();
+    notes
+}
+
+/// How many issues the store holds, closed and wisps included.
+pub fn issue_count(data: &Path) -> usize {
+    with_store_read(data, |conn| {
+        list_issues(
+            conn,
+            &ListFilter {
+                all: true,
+                ..ListFilter::default()
+            },
+        )
+    })
+    .expect("list issues")
+    .len()
+}
+
+/// The ids of a poured molecule's steps, in formula order.
+pub fn step_ids(outcome: &PourOutcome) -> Vec<String> {
+    outcome
+        .steps
+        .iter()
+        .map(|step| step.id.clone().expect("a poured step has an id"))
+        .collect()
 }
 
 /// One graph for [`build_graph`]: every list names ids, never validated.

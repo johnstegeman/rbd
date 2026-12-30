@@ -3,31 +3,16 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use common::fresh;
+use common::{fresh, store_dir, write_formula, ACTOR, AT};
 use rbd_core::{
     add_gate, close_issue, create_issue, mol_pour, mol_show, resolve_gate, with_store_read,
     with_store_write, Error, GateRef, NewIssue, PourOutcome, PourRequest, Progress,
 };
 
-const AT: &str = "2026-12-30T09:00:00.000Z";
 const LATER: &str = "2026-12-30T10:00:00.000Z";
 const EVEN_LATER: &str = "2026-12-30T11:00:00.000Z";
-const ACTOR: &str = "tester";
-
-/// The store directory (`.rbd`) of a test store: `common::fresh` returns its
-/// `data` path, so the store is the parent.
-fn store_dir(data: &Path) -> &Path {
-    data.parent().expect("the data path has a parent")
-}
-
-/// Write `<name>.formula.toml` beside the store and return its path.
-fn write_formula(data: &Path, name: &str, text: &str) -> PathBuf {
-    let path = store_dir(data).join(format!("{name}.formula.toml"));
-    std::fs::write(&path, text).expect("write the formula file");
-    path
-}
 
 /// Three steps: `alpha`, `beta` (needs `alpha`, gated) and `gamma` (needs
 /// `beta` and `alpha`, listed out of dotted order to pin the `needs` order).
@@ -318,5 +303,30 @@ fn gate_is_the_newest_with_pending_preferred_over_passed() {
             id: passed,
             state: "passed".to_string(),
         })
+    );
+}
+
+#[test]
+fn the_tenth_step_follows_the_ninth() {
+    let data = fresh("mol-show-ten-steps");
+    let mut formula = String::from("formula = \"ten\"\n");
+    for number in 1..=10 {
+        formula.push_str(&format!(
+            "\n[[steps]]\nid = \"s{number}\"\ntitle = \"Step {number}\"\n"
+        ));
+    }
+    let outcome = pour(&data, "ten", &formula);
+    let root = outcome.root.clone().expect("a poured root has an id");
+
+    let show = with_store_read(&data, |conn| mol_show(conn, &root)).expect("show the molecule");
+    let ids: Vec<&str> = show.steps.iter().map(|step| step.row.id.as_str()).collect();
+    assert_eq!(ids.len(), 10);
+    assert_eq!(ids[0], format!("{root}.1"));
+    assert_eq!(ids[1], format!("{root}.2"));
+    assert_eq!(ids[8], format!("{root}.9"));
+    assert_eq!(
+        ids[9],
+        format!("{root}.10"),
+        "the numeric suffix is parsed, not string-sorted"
     );
 }

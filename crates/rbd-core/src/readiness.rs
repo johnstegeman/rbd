@@ -33,6 +33,30 @@ UNION ALL
 MATCH (p:Issue {status: 'deferred'})-[:PARENT_OF*1..]->(i:Issue {status: 'open'})
 RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
 
+/// The reasons query for every non-closed issue (`mol current`, spec "Reads ->
+/// `mol current`": `blocked` is "open or deferred with a non-closed blocker or
+/// a pending gate"). It is [`REASONS_QUERY`] with each target opened to any
+/// non-closed status; `ready` and `blocked` keep the open-only query.
+const NON_CLOSED_REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE i.status <> 'closed' AND b.status <> 'closed'
+RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
+UNION ALL
+MATCH (i:Issue)-[:WAITS_FOR]->(a:Issue) WHERE i.status <> 'closed' AND a.status <> 'closed'
+RETURN i.name AS issue, 'awaiting' AS kind, a.name AS ref
+UNION ALL
+MATCH (g:Gate)-[:GATES]->(i:Issue) WHERE i.status <> 'closed' AND g.state <> 'passed'
+RETURN i.name AS issue, 'gate' AS kind, g.name AS ref
+UNION ALL
+MATCH (p:Issue)-[:PARENT_OF*1..]->(i:Issue)
+WHERE i.status <> 'closed' AND p.status <> 'closed' AND (
+        EXISTS { MATCH (b:Issue)-[:BLOCKS]->(p) WHERE b.status <> 'closed' }
+     OR EXISTS { MATCH (p)-[:WAITS_FOR]->(a:Issue) WHERE a.status <> 'closed' }
+     OR EXISTS { MATCH (g:Gate)-[:GATES]->(p) WHERE g.state <> 'passed' } )
+RETURN DISTINCT i.name AS issue, 'ancestor' AS kind, p.name AS ref
+UNION ALL
+MATCH (p:Issue {status: 'deferred'})-[:PARENT_OF*1..]->(i:Issue)
+WHERE i.status <> 'closed'
+RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
+
 /// The digest `blocked_by` query, copied verbatim from readiness.md 3.4.
 const BLOCKED_BY_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE i.status <> 'closed' AND b.status <> 'closed'
 RETURN i.name AS issue, b.name AS ref
@@ -136,6 +160,20 @@ pub(crate) fn blocked_by_map(conn: &mut Connection) -> Result<BTreeMap<String, V
 /// sorted by (kind, id) and deduplicated.
 pub(crate) fn reasons_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<Reason>>> {
     let rows = run(conn, REASONS_QUERY, BTreeMap::new())?;
+    Ok(reasons_from_rows(&rows))
+}
+
+/// Like [`reasons_map`], for every non-closed issue (open, deferred and in
+/// progress): `mol current` reads a deferred step's blockers and gates, while
+/// `ready` and `blocked` stay open-only.
+pub(crate) fn non_closed_reasons_map(
+    conn: &mut Connection,
+) -> Result<BTreeMap<String, Vec<Reason>>> {
+    let rows = run(conn, NON_CLOSED_REASONS_QUERY, BTreeMap::new())?;
+    Ok(reasons_from_rows(&rows))
+}
+
+fn reasons_from_rows(rows: &relate::QueryResult) -> BTreeMap<String, Vec<Reason>> {
     let mut map: BTreeMap<String, Vec<Reason>> = BTreeMap::new();
     for row in &rows.rows {
         let (Some(issue), Some(kind), Some(id)) = (
@@ -151,5 +189,5 @@ pub(crate) fn reasons_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<
         reasons.sort();
         reasons.dedup();
     }
-    Ok(map)
+    map
 }

@@ -1793,6 +1793,56 @@ pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
     })
 }
 
+/// Digests for a batch of issue ids: one row query for the whole set plus one
+/// `parent_map` and one `blocked_by_map` for the graph, instead of the two
+/// whole-store scans per id that calling [`read_digest`] in a loop costs. A
+/// missing id is `Error::NotFound` (exit 3), as `read_digest` gives.
+pub(crate) fn read_digests(
+    conn: &mut Connection,
+    ids: &[String],
+) -> Result<BTreeMap<String, Digest>> {
+    let mut digests: BTreeMap<String, Digest> = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(digests);
+    }
+    let rows = run(
+        conn,
+        "MATCH (i:Issue) WHERE i.name IN $ids RETURN i.name, i.title, i.status, \
+         i.priority, i.type, i.assignee, i.labels, i.updated_at",
+        params(&[("ids", Value::List(Arc::new(texts(ids))))]),
+    )?;
+    let parents = parent_map(conn)?;
+    let blocked_by = crate::readiness::blocked_by_map(conn)?;
+    for row in &rows.rows {
+        let id = row.first().and_then(opt_str).unwrap_or_default();
+        digests.insert(
+            id.clone(),
+            Digest {
+                parent: parents.get(&id).cloned(),
+                blocked_by: blocked_by.get(&id).cloned().unwrap_or_default(),
+                id,
+                title: row.get(1).and_then(opt_str).unwrap_or_default(),
+                status: row.get(2).and_then(opt_str).unwrap_or_default(),
+                priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+                type_: row
+                    .get(4)
+                    .and_then(opt_str)
+                    .unwrap_or_else(|| DEFAULT_TYPE.to_string()),
+                assignee: row.get(5).and_then(opt_str),
+                labels: sorted_labels(row, 6),
+                updated_at: row.get(7).and_then(opt_str).unwrap_or_default(),
+                wisp: false,
+            },
+        );
+    }
+    for id in ids {
+        if !digests.contains_key(id) {
+            return Err(Error::NotFound(format!("issue {id} not found")));
+        }
+    }
+    Ok(digests)
+}
+
 pub(crate) fn texts(values: &[String]) -> Vec<Value> {
     values.iter().map(|value| text(value)).collect()
 }
