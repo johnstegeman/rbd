@@ -770,10 +770,14 @@ pub(crate) struct PrefixDecision {
     pub warnings: Vec<String>,
 }
 
-/// Count the issue prefixes on a checked-out data branch (D12): direct
-/// `Issue/*.md` entries only, each file stem taken as `<prefix>-<rest>` where
-/// the prefix matches `^[a-z0-9]+$` and the rest is non-empty. Anything else
-/// (`index.md`, `-foo.md`, `abc-.md`, `Abc-x.md`, a directory) is ignored.
+/// Count the issue prefixes on a checked-out data branch (D12, ADR 0017):
+/// direct `Issue/*.md` entries only, each file stem parsed by
+/// [`crate::ids::parse_id`] and counted only when it is an Issue id shape
+/// (`IdKind::Issue`) under its parsed prefix — a child stem such as
+/// `pi-rex-8qpl.1.md` counts under `pi-rex`, a Wisp stem
+/// (`pi-rex-w-8qpl.md`), a short Gate or Comment id (`gate-12345678.md`,
+/// `cmt-12345678.md`), a malformed stem and a non-markdown entry
+/// (`index.md`, `-foo.md`, `abc-.md`, `Abc-x.md`, a directory) are ignored.
 /// Sorted by count descending, then prefix ascending. Never opens the store.
 pub(crate) fn branch_prefix_candidates(data_dir: &Path) -> Vec<(String, usize)> {
     let entries = match std::fs::read_dir(data_dir.join("Issue")) {
@@ -793,13 +797,13 @@ pub(crate) fn branch_prefix_candidates(data_dir: &Path) -> Vec<(String, usize)> 
         let Some(stem) = name.strip_suffix(".md") else {
             continue;
         };
-        let Some((prefix, rest)) = stem.split_once('-') else {
+        let Ok(shape) = crate::ids::parse_id(stem) else {
             continue;
         };
-        if rest.is_empty() || validate_prefix(prefix).is_err() {
+        if shape.kind != crate::ids::IdKind::Issue {
             continue;
         }
-        *counts.entry(prefix.to_string()).or_insert(0) += 1;
+        *counts.entry(shape.prefix.to_string()).or_insert(0) += 1;
     }
     let mut candidates: Vec<(String, usize)> = counts.into_iter().collect();
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1577,13 +1581,12 @@ mod tests {
     }
 
     #[test]
-    fn explicit_prefix_longer_than_eight_characters_is_accepted_verbatim() {
-        let prefix = "abcdefghijklmnop";
-        validate_prefix(prefix).expect("long explicit prefixes are valid");
-        let decision = decide_prefix(Some(prefix), &[], Path::new("proj/.rbd")).expect("decide");
-        assert_eq!(decision.prefix, prefix);
-        assert_eq!(decision.source, PrefixSource::Flag);
-        // The derived default is still capped at eight characters.
+    fn explicit_prefix_over_32_characters_is_refused() {
+        let long = "a".repeat(33);
+        match decide_prefix(Some(&long), &[], Path::new("proj/.rbd")) {
+            Err(Error::Usage(message)) => assert!(message.contains("invalid prefix"), "{message}"),
+            other => panic!("expected a usage error, got {other:?}"),
+        }
         let derived =
             decide_prefix(None, &[], Path::new("averylongdirectoryname/.rbd")).expect("decide");
         assert_eq!(derived.prefix, "averylon");
@@ -1592,7 +1595,18 @@ mod tests {
 
     #[test]
     fn invalid_prefixes_are_rejected() {
-        for bad in ["gate", "a--b", "AB", "", "abc-", "has space"] {
+        assert!(validate_prefix("a-b").is_ok());
+        for bad in [
+            "gate",
+            "cmt",
+            "w",
+            "foo-w",
+            "AB",
+            "",
+            "abc-",
+            "has space",
+            "a--b",
+        ] {
             assert!(
                 validate_prefix(bad).is_err(),
                 "validate_prefix must reject {bad:?}"
@@ -1604,6 +1618,39 @@ mod tests {
                 other => panic!("expected a usage error for {bad:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn branch_prefix_candidates_uses_the_issue_splitter() {
+        let data = temp_parent("splitter");
+        write_note(&data, "pi-rex-8qpl.md", "one");
+        write_note(&data, "pi-rex-9abc.md", "two");
+        write_note(&data, "pi-rex-8qpl.1.md", "child");
+        write_note(&data, "index.md", "index");
+        write_note(&data, "gate-12345678.md", "gate id shape");
+        write_note(&data, "cmt-12345678.md", "comment id shape");
+        write_note(&data, "pi-rex-w-8qpl.md", "wisp id shape");
+        assert_eq!(
+            branch_prefix_candidates(&data),
+            vec![("pi-rex".to_string(), 3)]
+        );
+        write_note(&data, "abc-9xyz.md", "other prefix");
+        let candidates = branch_prefix_candidates(&data);
+        assert_eq!(
+            candidates,
+            vec![("pi-rex".to_string(), 3), ("abc".to_string(), 1)]
+        );
+        let decision = decide_prefix(None, &candidates, Path::new("proj/.rbd")).expect("decide");
+        assert_eq!(decision.prefix, "pi-rex");
+        assert!(
+            decision
+                .warnings
+                .iter()
+                .any(|w| w.contains("mixed prefixes")),
+            "{:?}",
+            decision.warnings
+        );
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
