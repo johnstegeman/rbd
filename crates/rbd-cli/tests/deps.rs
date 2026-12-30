@@ -111,12 +111,9 @@ impl Drop for Project {
     }
 }
 
-/// The bare hash of an issue id (everything after the first `-`).
+/// The bare hash of an issue id, through the shared id splitter.
 fn bare_hash(id: &str) -> &str {
-    match id.split_once('-') {
-        Some((_, hash)) => hash,
-        None => id,
-    }
+    rbd_core::hash_part(id)
 }
 
 /// The ids of an array of digests in a JSON envelope's `data`.

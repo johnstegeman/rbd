@@ -64,7 +64,9 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
 }
 
 /// The longest store prefix rbd accepts (ADR 0017): one or more segments of
-/// `[a-z0-9]+` joined by single dashes, at most this many characters.
+/// `[a-z0-9]+` joined by single dashes, at most this many characters. The `32`
+/// in [`prefix_reason`]'s length reason tracks this constant (the reason is a
+/// `&'static str`, so it cannot interpolate it).
 pub const MAX_PREFIX_LEN: usize = 32;
 
 /// Why `prefix` is not a valid store prefix, or `None` when it is: one or more
@@ -126,9 +128,11 @@ pub struct IdShape<'a> {
 /// with any dotted child suffix stripped, and the rest the prefix part. A
 /// prefix part whose last dash segment is `w` makes the id a Wisp with the
 /// prefix without that `-w`, which may not carry a child suffix; otherwise it
-/// is an Issue. The prefix part must pass [`prefix_reason`] and its reason is
-/// returned on failure. There is no hash-length floor here: the label checks
-/// apply their own floors.
+/// is an Issue. A prefix part of exactly `gate` or `cmt` (which the exact
+/// short-id check above did not accept) is refused with a reason naming that
+/// shape, not by [`prefix_reason`]; any other prefix part must pass
+/// [`prefix_reason`] and its reason is returned on failure. There is no
+/// hash-length floor here: the label checks apply their own floors.
 pub fn parse_id(name: &str) -> std::result::Result<IdShape<'_>, &'static str> {
     if let Some(reason) = id_shape_reason(name) {
         return Err(reason);
@@ -152,9 +156,6 @@ pub fn parse_id(name: &str) -> std::result::Result<IdShape<'_>, &'static str> {
     let Some((head, tail)) = name.rsplit_once('-') else {
         return Err("an id has no prefix");
     };
-    if head.is_empty() {
-        return Err("an id has no prefix");
-    }
     let (hash, child) = match tail.find('.') {
         Some(dot) => (&tail[..dot], Some(&tail[dot..])),
         None => (tail, None),
@@ -178,6 +179,14 @@ pub fn parse_id(name: &str) -> std::result::Result<IdShape<'_>, &'static str> {
             child: None,
         });
     }
+    // A `gate-` or `cmt-` head that the exact short-id check above did not
+    // accept is a wrong-length Gate or Comment id, not a reserved prefix.
+    if head == "gate" {
+        return Err("a Gate id is gate-<8>");
+    }
+    if head == "cmt" {
+        return Err("a Comment id is cmt-<8>");
+    }
     if let Some(reason) = prefix_reason(head) {
         return Err(reason);
     }
@@ -191,24 +200,22 @@ pub fn parse_id(name: &str) -> std::result::Result<IdShape<'_>, &'static str> {
 
 /// Split a wisp abbreviation argument — `w-<hash>`, `-w-<hash>` or
 /// `<partial>-w-<hash>` — into its prefix part, empty for the first two forms,
-/// and its hash abbreviation. `None` unless the hash part is non-empty
-/// lowercase base 36 with no `-` and a `<partial>` is non-empty.
+/// and its hash abbreviation. The `-w-` split is tried first from the right, so
+/// `w-a-w-8qpl` reads as partial `w-a` and hash `8qpl`; the `w-<hash>` form is
+/// tried only when there is no acceptable `-w-` split. `None` unless the hash
+/// part is non-empty lowercase base 36 with no `-`.
 pub fn wisp_suffix(input: &str) -> Option<(&str, &str)> {
-    let (prefix_part, hash) = if let Some(rest) = input.strip_prefix("-w-") {
-        ("", rest)
-    } else if let Some(rest) = input.strip_prefix("w-") {
-        ("", rest)
-    } else {
-        let (prefix_part, hash) = input.rsplit_once("-w-")?;
-        if prefix_part.is_empty() {
-            return None;
+    let is_hash = |hash: &str| !hash.is_empty() && hash.chars().all(is_base36);
+    if let Some((prefix_part, hash)) = input.rsplit_once("-w-") {
+        if is_hash(hash) {
+            return Some((prefix_part, hash));
         }
-        (prefix_part, hash)
-    };
-    if hash.is_empty() || !hash.chars().all(is_base36) {
+    }
+    let hash = input.strip_prefix("w-")?;
+    if !is_hash(hash) {
         return None;
     }
-    Some((prefix_part, hash))
+    Some(("", hash))
 }
 
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
@@ -308,8 +315,10 @@ pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'sta
                     return Some("the prefix is not the store's prefix");
                 }
                 // A child id's `.n` suffix is not part of the hash: the floor
-                // counts the hash itself (`parse_id` stripped the suffix).
-                if shape.hash.chars().count() < MIN_VALID_HASH_LEN {
+                // counts the hash itself (`parse_id` stripped the suffix). Only
+                // an `Issue` is checked here: `shape_reason` applied the Wisp
+                // floor above.
+                if shape.kind == IdKind::Issue && shape.hash.chars().count() < MIN_VALID_HASH_LEN {
                     return Some("the hash is too short");
                 }
                 None
@@ -384,16 +393,17 @@ pub fn hash_part(id: &str) -> &str {
 }
 
 /// The prefix a conversion report names for a bd id: the prefix [`parse_id`]
-/// splits from a well-formed id, otherwise the text before the first `-`, or
-/// the whole id when it has none. The report still names the export's prefix
+/// splits from a well-formed id, otherwise the text before the first `-` when
+/// that is non-empty, or the whole id when there is no `-` or the id starts
+/// with `-`. The report still names the export's prefix
 /// when the id itself cannot be kept ([`label_shape_reason`]).
 pub fn report_prefix(id: &str) -> &str {
     if let Ok(shape) = parse_id(id) {
         return shape.prefix;
     }
     match id.split_once('-') {
-        Some((prefix, _)) => prefix,
-        None => id,
+        Some((prefix, _)) if !prefix.is_empty() => prefix,
+        _ => id,
     }
 }
 
@@ -978,6 +988,9 @@ mod tests {
         for (label, good) in [
             ("Issue", "rbd-abcd"),
             ("Issue", "rbd-abcd.1"),
+            // ADR 0014: `structural_shape_reason` applies no hash floor to an
+            // Issue; the validation floor of 3 lives in `label_shape_reason`.
+            ("Issue", "rbd-3ch"),
             ("Wisp", "rbd-w-abcd"),
             ("Gate", "gate-abcdef12"),
             ("Comment", "cmt-01234567"),
@@ -1129,6 +1142,8 @@ mod tests {
         assert_eq!(hash_part("pi-rex-w-8qpl"), "rex-w-8qpl");
         assert_eq!(hash_part("rbd-8qpl"), "8qpl");
         assert_eq!(hash_part("8qpl"), "8qpl");
+        // A Gate or Comment id keeps the same textual fallback.
+        assert_eq!(hash_part("gate-12345678"), "12345678");
     }
 
     #[test]
@@ -1303,6 +1318,10 @@ mod tests {
         assert_eq!(wisp_suffix("-w-8qpl"), Some(("", "8qpl")));
         assert_eq!(wisp_suffix("rex-w-8qpl"), Some(("rex", "8qpl")));
         assert_eq!(wisp_suffix("pi-rex-w-8q"), Some(("pi-rex", "8q")));
+        // The `-w-` split wins from the right, so a store prefix ending in
+        // `w-a` keeps its wisps; a dash inside the would-be hash is no match.
+        assert_eq!(wisp_suffix("w-a-w-8qpl"), Some(("w-a", "8qpl")));
+        assert_eq!(wisp_suffix("abc-w-de-fg"), None);
         assert_eq!(wisp_suffix("foo-w-bar-8qpl"), None);
         assert_eq!(wisp_suffix("w-"), None);
         assert_eq!(wisp_suffix("-w-"), None);
@@ -1341,5 +1360,8 @@ mod tests {
         assert_eq!(report_prefix("foo-w-bar-8qpl"), "foo-w-bar");
         assert_eq!(report_prefix("x_y-1"), "x_y");
         assert_eq!(report_prefix("8qpl"), "8qpl");
+        // A Wisp id parses, and its parsed prefix differs from the text
+        // before the first `-`.
+        assert_eq!(report_prefix("pi-rex-w-8qpl"), "pi-rex");
     }
 }

@@ -151,7 +151,7 @@ impl Config {
 
 /// True when `dir` is a directory holding a `config.yaml` file. The contents
 /// are not validated here: a store with a bad `config.yaml` still resolves,
-/// and its load reports the validation error.
+/// and its load reports the config error.
 pub fn is_store(dir: &Path) -> bool {
     dir.is_dir() && dir.join(CONFIG_FILE).is_file()
 }

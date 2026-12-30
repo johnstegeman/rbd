@@ -62,7 +62,8 @@ enum Command {
     Init {
         /// The issue id prefix: segments of lowercase ASCII letters and digits
         /// joined by single dashes, at most 32 characters; `gate`, `cmt` and
-        /// any prefix whose last segment is `w` are reserved.
+        /// any prefix whose last segment is `w` are reserved; any refusal is
+        /// exit 2.
         #[arg(long, value_name = "PREFIX")]
         prefix: Option<String>,
         /// The git remote URL for the data branch (default: the project

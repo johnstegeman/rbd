@@ -66,8 +66,10 @@ rbd init --prefix pi-rex
 ```
 
 The prefix is validated against that rule on every store open, so a store whose `config.yaml`
-holds a prefix over 32 characters, a reserved prefix or a malformed one exits 2 on any command
-(a long explicit prefix is no longer accepted).
+holds a prefix over 32 characters, a reserved prefix or a malformed one exits 2 on any command.
+Existing single-segment stores and ids are unchanged, except an id of the old permissive shape
+whose text after the prefix carries another dash — `my-proj-8qpl` in a store with prefix `my` —
+which is now reported as a `bad_id` (the parsed prefix is `my-proj`).
 
 ### Work through an issue
 

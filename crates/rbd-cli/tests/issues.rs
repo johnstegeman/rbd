@@ -1017,3 +1017,20 @@ fn a_prefix_ending_in_w_bar_does_not_read_as_a_wisp() {
         .join(format!("{id}.md"))
         .is_file());
 }
+
+#[test]
+fn a_gate_x_prefix_issue_id_never_routes_as_a_gate() {
+    let project = Project::new_with_prefix("gate-x", "gate-x");
+    let id = project.create("An issue in a gate-x store");
+    assert!(id.starts_with("gate-x-"), "{id}");
+    let updated = project.ok_json(&["update", &id, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["id"], Value::String(id.clone()), "{shown}");
+    assert_eq!(shown["data"]["metadata"]["k"], "v", "{shown}");
+    assert!(project
+        .data_dir()
+        .join("Issue")
+        .join(format!("{id}.md"))
+        .is_file());
+}

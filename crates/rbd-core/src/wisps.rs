@@ -438,9 +438,10 @@ pub fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Resu
     resolve_wisp_id_in(&ids, input, prefix)
 }
 
-/// True when `input` can name a wisp at all: a `<prefix>-w-<hash>` id or a
-/// `-w-` suffix of one. Anything else is an issue id to [`resolve_wisp_id`],
-/// which refuses it as not a wisp id.
+/// True when `input` can name a wisp at all: a full `<prefix>-w-<hash>` id, or
+/// the `w-<hash>`, `-w-<hash>` and `<partial>-w-<hash>` abbreviation forms.
+/// Anything else is an issue id to [`resolve_wisp_id`], which refuses it as
+/// not a wisp id.
 pub(crate) fn is_wisp_reference(input: &str) -> bool {
     wisp_suffix(&input.to_ascii_lowercase()).is_some()
 }
@@ -648,5 +649,25 @@ mod tests {
         // No match is exit 3.
         let err = resolve_wisp_id_in(&store, "w-qqqq", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
+    }
+
+    #[test]
+    fn a_dashed_store_prefix_resolves_its_wisp_suffixes() {
+        let store = ids(&["pi-rex-w-abd1", "pi-rex-w-abd2"]);
+        assert_eq!(
+            resolve_wisp_id_in(&store, "rex-w-abd1", "pi-rex").unwrap(),
+            "pi-rex-w-abd1"
+        );
+        assert_eq!(
+            resolve_wisp_id_in(&store, "pi-rex-w-abd2", "pi-rex").unwrap(),
+            "pi-rex-w-abd2"
+        );
+        // A full wisp id of the store's own prefix that is not there is a
+        // not-found refusal, as in the `rbd` cases.
+        let err = resolve_wisp_id_in(&store, "pi-rex-w-zzzz", "pi-rex").unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        // A hash below the minting floor is refused the same way.
+        let err = resolve_wisp_id_in(&store, "pi-rex-w-ab", "pi-rex").unwrap_err();
+        assert_eq!(err.exit_code(), 6, "{err:?}");
     }
 }

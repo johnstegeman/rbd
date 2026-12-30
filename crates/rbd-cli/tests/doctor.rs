@@ -38,11 +38,7 @@ const CHECK_ORDER: [&str; 15] = [
 
 /// A fresh store at `T/ws` (prefix `rbd`), initialised as `ada`.
 fn store(tag: &str) -> (Fixture, PathBuf) {
-    let f = Fixture::new(tag).expect("fixture");
-    f.mkdir("ws").expect("mkdir ws");
-    let cwd = f.path("ws");
-    run_as(&f, &cwd, &["init", "--local", "--prefix", "rbd"], "ada").ok();
-    (f, cwd)
+    store_with_prefix(tag, "rbd")
 }
 
 /// A fresh store at `T/ws` with an explicit prefix, initialised as `ada`.

@@ -1183,9 +1183,14 @@ fn dashed_prefixes_are_accepted_and_create_the_store() {
 fn a_reserved_prefix_in_config_is_exit_2_on_open() {
     let f = Fixture::new("reserved-config").expect("fixture");
     layout_a(&f).expect("layout");
-    run_in(&f, "A/sub", &["init", "--prefix", "pi-rex"]).ok();
+    let init = run_in(&f, "A/sub", &["init", "--prefix", "pi-rex"]);
+    init.ok();
     let config = f.path("A/.rbd/config.yaml");
-    std::fs::write(&config, "schema_version: 1\nprefix: gate\n").expect("write config");
+    std::fs::write(
+        &config,
+        "schema_version: 1\nprefix: gate\nremote: \"\"\nbranch: rbd-data\n",
+    )
+    .expect("write config");
     let run = run_in(&f, "A/sub", &["ready"]);
     run.failed(2);
     assert!(

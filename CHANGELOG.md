@@ -39,7 +39,9 @@ All notable changes to rbd are recorded in this file. The format is based on
   single dashes, at most 32 characters (`pi-rex`, `my-proj`, `a-b-c`). The whole prefixes `gate`
   and `cmt`, and any prefix whose last segment is `w`, are reserved. One shared id splitter
   parses every id from the right, so no id parses as two kinds; existing single-segment stores
-  and ids are unchanged (no `schema_version` bump).
+  and ids are unchanged (no `schema_version` bump), except an id of the old permissive shape
+  whose text after the prefix carries another dash — `my-proj-8qpl` in a store with prefix `my`
+  — which is now a `bad_id` (the parsed prefix is `my-proj`).
 
 ### Changed
 

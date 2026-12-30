@@ -791,6 +791,7 @@ fn a_dashed_prefix_validates_issue_and_wisp_ids() {
         records.iter().all(|record| record.kind != "bad_id"),
         "{records:?}"
     );
+    assert!(records.is_empty(), "{records:?}");
     let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
     assert_eq!(report.summary.error, 0, "{report:?}");
     let _ = std::fs::remove_dir_all(store.parent().expect("store root"));

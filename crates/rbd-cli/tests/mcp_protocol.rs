@@ -1807,4 +1807,49 @@ async fn dashed_prefix_ids_resolve_through_mcp() {
     );
     let shown = data(&call(&client, "show", json!({"id": id})).await);
     assert_eq!(shown["metadata"]["k"], json!("v"));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn a_dashed_prefix_wisp_id_refuses_metadata_through_mcp() {
+    let f = Fixture::new("mcp-dashed-wisp-metadata").expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    common::run_as(
+        &f,
+        &cwd,
+        &["init", "--local", "--prefix", "pi-rex"],
+        ACTOR_A,
+    )
+    .ok();
+    let created = common::run_as(&f, &cwd, &["--json", "wisp", "create", "A wisp"], ACTOR_A);
+    created.ok();
+    let wisp_id = created.json()["data"]["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    assert!(wisp_id.starts_with("pi-rex-w-"), "{wisp_id}");
+
+    let client = connect(&f, &cwd, &[]).await;
+    let refused = call(
+        &client,
+        "update",
+        json!({"id": wisp_id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(
+        refused.is_error,
+        Some(true),
+        "{:?}",
+        refused.structured_content
+    );
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("wisps have no metadata")),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
 }

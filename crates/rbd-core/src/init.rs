@@ -774,10 +774,10 @@ pub(crate) struct PrefixDecision {
 /// direct `Issue/*.md` entries only, each file stem parsed by
 /// [`crate::ids::parse_id`] and counted only when it is an Issue id shape
 /// (`IdKind::Issue`) under its parsed prefix — a child stem such as
-/// `pi-rex-8qpl.1.md` counts under `pi-rex`, a Wisp stem
+/// `pi-rex-8qpl.1.md` counts under `pi-rex`; a Wisp stem
 /// (`pi-rex-w-8qpl.md`), a short Gate or Comment id (`gate-12345678.md`,
-/// `cmt-12345678.md`), a malformed stem and a non-markdown entry
-/// (`index.md`, `-foo.md`, `abc-.md`, `Abc-x.md`, a directory) are ignored.
+/// `cmt-12345678.md`), a stem that is not an id shape (`index.md`, `-foo.md`,
+/// `abc-.md`, `Abc-x.md`) and a directory are ignored.
 /// Sorted by count descending, then prefix ascending. Never opens the store.
 pub(crate) fn branch_prefix_candidates(data_dir: &Path) -> Vec<(String, usize)> {
     let entries = match std::fs::read_dir(data_dir.join("Issue")) {
