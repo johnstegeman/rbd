@@ -154,9 +154,12 @@ Concurrent commands, from one worktree or several, wait on `.rbd/lock`: a write 
 exclusively, a read shared, and one wait deadline applies per command (`RBD_LOCK_WAIT_MS`
 overrides it); a command that cannot take the lock in time exits 5.
 
+Formulas are found outside the store: `RBD_FORMULA_PATH` (`:` between directories, `;` on
+Windows), then `<store>/formulas/`, then `~/.rbd/formulas/`.
+
 ## MCP setup
 
-`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 8,940 characters of JSON (the budget is 12,000).
+`rbd mcp` serves the same store over the Model Context Protocol on stdio (rmcp 3.12.0), so an MCP host can drive rbd directly. It loads 14 tools (`ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `claim`, `dep`, `comment`, `context`, `stats`, `discover_tools`, `get_tool_info`); the rest sit behind `discover_tools` / `get_tool_info` and stay callable by name. The initial `tools/list` is 9,129 characters of JSON (the budget is 12,000); `ready` takes a `mol` parameter and `mol_pour`, `mol_show`, `mol_current` and `formula_list` are hidden tools.
 
 ```json
 {
@@ -172,12 +175,12 @@ overrides it); a command that cannot take the lock in time exits 5.
 }
 ```
 
-`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown` while other writes accept it); `--dir` and `--actor` in `args` work too. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
+`env` names the store (`RBD_DIR`; Claude Desktop cannot set a working directory) and the actor (`RBD_ACTOR`; `claim` refuses `unknown` while other writes accept it); `--dir` and `--actor` in `args` work too. The molecule tools read the formula search path from `RBD_FORMULA_PATH` (`:` on Unix, `;` on Windows), then `<store>/formulas/` and `~/.rbd/formulas/`. A store that does not exist makes the server exit 3 before the handshake, so run `rbd init` once. A write handler that panics or is cancelled after the write began returns `outcome unknown: read the issue before retrying` — read the issue before retrying. `doctor` carries `destructiveHint` for all calls (it can write with `fix` or `clear_conflicts`), so a host may ask for confirmation even for a plain check. No environment variable can make a tool panic. Nothing but protocol frames goes to stdout; diagnostics go to stderr.
 
 Manual check:
 
 1. Register the server in Claude Desktop and restart it.
-2. Confirm the 14 always-loaded tools are listed; the 19 hidden tools are not (call `discover_tools` to find them, or call one by name).
+2. Confirm the 14 always-loaded tools are listed; the 23 hidden tools are not (call `discover_tools` to find them, or call one by name).
 3. Call `context` and check the briefing carries the store's counts.
 4. Call `ready`, then `claim` an issue and confirm it leaves `ready`.
 
@@ -193,7 +196,7 @@ rbd close "$ISSUE" --reason "done"                    # refused when blocked or 
 rbd close "$ISSUE" --force                            # close anyway when blocked or gate-held
 ```
 
-Issue types are `task`, `bug`, `feature`, `epic`, `chore`, `decision`, `spike` and `story` (default `task`); an unknown type is exit 2. `rbd close` refuses an issue held by an open `BLOCKS` blocker or a pending gate: exit 4 with `error.code` `blocked` and `details` naming `closed` and `refused` (`blockers`, `gates`); `--force` skips the check and leaves the gates alone. Open children get an entry in `warnings`, and a `warning:` line on stderr in text mode; `WAITS_FOR` and ancestors do not refuse. `close` and `reopen` take several ids in one transaction and one checkpoint; their `--json` data is `{"closed": [digest...], "refused": [], "warnings": [{"id", "children"}]}` and `{"reopened": [digest...], "refused": []}`.
+Issue types are `task`, `bug`, `feature`, `epic`, `chore`, `decision`, `spike`, `story` and `molecule` (default `task`); an unknown type is exit 2. `molecule` is the root of a molecule (`rbd mol pour` is the supported way to make one; `create -t molecule` is accepted). `rbd close` refuses an issue held by an open `BLOCKS` blocker or a pending gate: exit 4 with `error.code` `blocked` and `details` naming `closed` and `refused` (`blockers`, `gates`); `--force` skips the check and leaves the gates alone. Open children get an entry in `warnings`, and a `warning:` line on stderr in text mode; `WAITS_FOR` and ancestors do not refuse. `close` and `reopen` take several ids in one transaction and one checkpoint; their `--json` data is `{"closed": [digest...], "refused": [], "warnings": [{"id", "children"}]}` and `{"reopened": [digest...], "refused": []}`.
 
 Metadata is a flat string map on issues and gates, stored as one `meta.<key>` property per key. `--set-metadata k=v` is repeatable on `create` and `update` and splits at the first `=`; `--remove-metadata k` is repeatable on `update`. Keys match `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$` and are at most 128 bytes; values are UTF-8 strings at most 1,024 bytes; a node holds at most 256 keys (bad keys or values and the limit are exit 6; a value without `=` is exit 2). `show` and `export` carry `metadata` (`{}` when empty), after `labels` on issue and wisp lines. `update <gate-id>` with metadata flags writes a gate's metadata and accepts no other field on a gate id; wisps have no metadata (exit 2). A metadata call that changes nothing writes nothing. `update` with metadata flags only also succeeds on a closed issue, which stays closed with its `closed_at` and `close_reason` untouched (a no-op metadata call still moves nothing); any other field on a closed issue is exit 4 with `run rbd reopen first`, and metadata given alongside another field writes nothing at all.
 
@@ -217,7 +220,24 @@ rbd gate resolve "$GATE"                              # exits 0; the issue is re
 rbd ready
 ```
 
-A human gate holds its issue until someone passes it; `gate list` hides passed gates unless `--all` is given. `gate add` exits 6 on a closed issue or a wisp, and 2 for any `--type` other than `human`. `gate resolve` exits 3 for a missing gate and is an idempotent success (exit 0) on a gate already passed.
+A gate holds its issue until someone passes it, whatever its type: `human`, `timer` (with `--timeout 30m`), `gh:run` or `gh:pr` (with `--await-id 42`). rbd stores `type`, `timeout` and `await_id` and never evaluates them — an expired timer still holds, and there is no `gate check` or `gh` call — so callers resolve gates with `gate resolve`. `gate list` shows `timeout=` and a JSON-quoted `await_id=` after the usual fields when set, and hides passed gates unless `--all` is given. `gate add` exits 6 on a closed issue or a wisp and 2 for an unknown type or a missing or refused `--timeout` / `--await-id`. `gate resolve` exits 3 for a missing gate and is an idempotent success (exit 0) on a gate already passed.
+
+### Molecules and formulas
+
+```sh
+rbd formula list                                      # every formula file on the search path
+rbd mol pour superpowers-workflow --var topic="ship the widget" --unique-label ws:main
+rbd mol show "$ROOT"                                  # steps in dotted order with needs and gates
+rbd mol current                                       # the store's one unfinished molecule
+rbd ready --mol "$ROOT"                               # only the steps of that molecule
+rbd mol pour demo --file ./demo.formula.toml --dry-run
+```
+
+A formula is a TOML file (`<name>.formula.toml`) in a strict subset: `formula`, `description`, `version`, `type = "workflow"`, `[vars.<name>]` and `[[steps]]` (`id`, `title`, `description`, `type`, `priority`, `labels`, `needs`, `[steps.gate]` with `type` (`human`, `timer`, `gh:run` or `gh:pr`) and optional `timeout` and `await_id` under ADR 0020's rules). Any other key, a gate field combination `gate add` refuses, an unknown variable or a bad step value is exit 6 naming it. `mol pour` searches `RBD_FORMULA_PATH` (`:` on Unix, `;` on Windows), then `<store>/formulas/`, then `~/.rbd/formulas/`, first hit wins; `--file` reads one file instead. A formula name that no directory holds is exit 3 (`not_found`) naming every directory searched.
+
+`mol pour` makes a root issue of type `molecule` (title the formula name, description the substituted formula description) and one child step per formula step with the dotted ids `<root>.1`, `<root>.2`, ... in formula order and the label `step:<key>`; a `needs` entry becomes a `BLOCKS` edge and a gated step gets a gate of its declared type with `timeout` / `await_id`. `--label` goes on the root and every step. `--unique-label L` also labels the new molecule with `L` and refuses with exit 4 (`error.code` `molecule_exists`, `details.existing` naming each `{root, title, status, progress: {done, total}}`) when an unfinished molecule (root not closed) already carries `L`; without the flag there is no guard, and the guard is per store only — two clones pouring the same formula each keep their molecule. `--dry-run` runs every check, the guard included, and writes nothing. `--json` data is `{root, formula, steps: [{key, id, title, gate_id}]}` (`root` and the ids null on a dry run); the text form prints the steps and ends with the root id (`(dry run)` on a dry run).
+
+`mol show --json` returns `{root, steps, progress}`: steps in dotted order (closed included), each a digest row with `needs` (formula step keys) and `gate` (`{id, state}` or null); `progress` is `{done, total}`. This differs from bd's `{root, issues, dependencies, ...}` subgraph. `mol current` returns bd's `MoleculeProgress` frames as a one-element array: `{molecule_id, molecule_title, current_step, next_step, steps, completed, total}`, each step `{issue, status, is_current, gate}`, where the additive `gate` field reports a gate rbd stores as a Gate node and not as a step issue. Without a root, `mol current` uses the store's one unfinished molecule (none is exit 3; two or more is exit 6). `ready --mol <root-or-step>` returns `{molecule_id, molecule_title, total_steps, ready_steps, steps}` restricted to that molecule; `--limit` caps `steps` only. `list` and `ready` take `--exclude-molecule-steps` (ADR 0022) to drop molecule steps — an issue with any `PARENT_OF` parent of type `molecule`, one hop, applied before `--limit`; the root and wisps stay, an excluded step still blocks, `blocked` and `stats` have no such flag, and with `ready --mol` the flag is exit 2. `formula list` prints one line per hit (`name`, `version` or `--`, `source`, `(shadowed)` after the first hit of a name) and never fails on a broken file.
 
 ### Wisps
 
@@ -249,6 +269,27 @@ rbd forget build-toolchain
 
 `remember` exits 6 for empty text, text over 2,048 bytes or an invalid `--key`; a single word that already looks like a key is exit 2 (`give an explicit --key to store a single word`). `recall` and `forget` exit 3 for a missing key.
 
+### Hygiene: stale and lint
+
+```sh
+rbd stale                                             # issues not updated in 30 days (limit 50)
+rbd stale --days 7 --status in_progress --limit 50    # abandoned in-progress work
+rbd stale --label "pi-rex" --label-any "bug,p0"       # the list label grammar on stale rows
+rbd lint                                              # open issues missing acceptance criteria
+rbd lint --status all --type task                     # closed issues too, tasks only
+rbd lint "$ISSUE" --json                              # exactly these issues, in the order given
+```
+
+`stale` lists issues whose stored `updated_at` is at least N days old (the boundary is inclusive): by default `open`, `in_progress` and `blocked`; `deferred` only with `--status deferred`; closed issues, wisps and gates never. `--status` accepts only those four values (`closed` is exit 2, as is `--days` or `--limit` below 1). Rows are the `list` digest row plus `days_stale` (whole days, floored; null when `updated_at` is missing or unparseable, which sorts first); order is oldest first with the id as tie-break. `--json` data is `{days, status, limit, total, issues}` where `status` is the value given or null on the default set and `total` counts matches before `--limit`. Always exit 0, read-only.
+
+`lint` reports issues missing a required section; findings are data, so it exits 0 either way. Without ids it lints open issues in `list` order (`--status all` for every status, or one status, plus `--type`); with ids it lints exactly those (an unknown id is exit 3 for the whole call, a wisp id exit 6, and `--status`/`--type` do not filter them). Wisps and gates are never linted. The built-in rule requires a non-empty `acceptance` section (after trimming) on `task`, `bug`, `feature`, `epic`, `story`, `spike` and `decision`; `chore` and `molecule` have none. `config.yaml` adds sections per type with flat keys, additive to the built-ins:
+
+```yaml
+lint_sections_task: design, notes
+lint_sections_chore: acceptance
+```
+
+The value is a comma list of `description`, `design`, `acceptance` and `notes`. Only `lint` reads these keys (on the CLI and in the MCP server): an unknown type or section name is exit 6 naming the key from `lint` only, and every other command ignores the keys. `--json` data uses bd's field names: `{total, issues, checked, results: [{id, title, type, missing, warnings}]}` — `warnings` is the length of `missing`, `results` holds only issues with findings, `total` is their sum, `issues` the count with findings and `checked` the number linted. Text prints `<id> [<type>]: <title>` then a `  missing: <section>` line per finding, or `no lint warnings (<n> issues checked)` on a clean run.
 ### Session context and counts
 
 ```sh
@@ -323,8 +364,8 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 | 0 | success |
 | 1 | unexpected failure |
 | 2 | usage error |
-| 3 | not found (issue, gate, wisp, memory key, store) |
-| 4 | conflict (already claimed, status transition not allowed, close refused by the guard) |
+| 3 | not found (issue, gate, wisp, memory key, store, formula name) |
+| 4 | conflict (already claimed, status transition not allowed, close refused by the guard, `molecule_exists` from the `--unique-label` pour guard) |
 | 5 | busy (could not take the store lock within the wait) |
 | 6 | validation failed (bad id, invalid input, bad metadata key or value or the 256-key limit, merge conflict needing a person; also `doctor` with an error check) |
 | 7 | remote unavailable (retryable) |
@@ -389,12 +430,22 @@ and `mise run test` skips those tests.
 | Release binary, macOS arm64 | 41,497,072 bytes (about 39.6 MiB) | measured |
 | Host archive `rbd-0.1.0-aarch64-apple-darwin.tar.gz` | 14,137,207 bytes (about 14.1 MB) | measured |
 | `rbd list`, 2,000 issues | 176–180 ms | measured |
+| `rbd list --exclude-molecule-steps`, 2,000 issues | 123–127 ms | measured |
 | `rbd close`, 20 ids at 2,000 issues | 0.8–1.0 s | measured |
+| `rbd mol pour` (12-step formula), 2,000 issues | 476–509 ms | measured |
+| `rbd mol current`, 2,000 issues | 136–154 ms | measured |
+| `rbd mol show`, 2,000 issues | 128–137 ms | measured |
+| `rbd stale`, 2,000 issues | 149–170 ms | measured |
+| `rbd lint`, 2,000 issues | 154–171 ms | measured |
 | `rbd list`, 2,000 issues | under 500 ms | budget |
+| `rbd list --exclude-molecule-steps`, 2,000 issues | under 500 ms | budget |
 | `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
 | `rbd sync`, 2,000 issues | under 10 s | budget |
 | `rbd prime`, 2,000 issues | within 6,000 characters and under 500 ms | budget |
 | `rbd doctor`, 2,000 issues | under 2 s | budget |
+| `rbd mol pour`, 2,000 issues | under 1 s (a write: one per workflow run, linear in notes written) | budget |
+| `rbd mol current`, `rbd mol show`, 2,000 issues | under 500 ms each | budget |
+| `rbd stale`, `rbd lint`, 2,000 issues | under 500 ms each | budget |
 
 ## Documentation
 

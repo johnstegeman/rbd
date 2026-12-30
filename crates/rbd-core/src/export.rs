@@ -117,6 +117,9 @@ struct GateLine {
     type_: String,
     state: String,
     reason: Option<String>,
+    timeout: Option<String>,
+    #[serde(rename = "await_id")]
+    await_id: Option<String>,
     checked_at: Option<String>,
     created_at: Option<String>,
     created_by: Option<String>,
@@ -232,6 +235,8 @@ pub fn export_lines(conn: &mut Connection, include_wisps: bool) -> Result<Vec<St
             type_: gate.type_,
             state: gate.state,
             reason: gate.reason,
+            timeout: gate.timeout,
+            await_id: gate.await_id,
             checked_at: gate.checked_at,
             created_at: gate.created_at,
             created_by: gate.created_by,

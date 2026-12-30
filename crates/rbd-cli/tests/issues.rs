@@ -798,6 +798,25 @@ fn perf_list_under_500ms_at_2000_issues() {
         elapsed < std::time::Duration::from_millis(500),
         "list took {elapsed:?}, over the 500 ms budget"
     );
+
+    // The same cold list with the molecule-step exclusion (ADR 0022): the
+    // step-id query runs once per call, so this measures that one extra query.
+    // It has no separate budget; it records the cost the README quotes.
+    let started = std::time::Instant::now();
+    let out = project.raw(&["--json", "list", "--exclude-molecule-steps"]);
+    let flagged = started.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(value["data"].as_array().expect("rows").len(), 2_000);
+    eprintln!("list --exclude-molecule-steps at 2,000 issues took {flagged:?}");
+    assert!(
+        flagged < std::time::Duration::from_millis(500),
+        "list --exclude-molecule-steps took {flagged:?}, over the 500 ms budget"
+    );
 }
 
 /// Review note on rbd-wcly: `read_digest` rebuilds the parent and blocked-by
@@ -956,20 +975,61 @@ fn new_types_are_accepted_end_to_end() {
     ]);
     assert_eq!(wisp["data"]["type"], "decision", "{wisp}");
 
-    // `molecule` is still not a type: exit 2 on every path.
+    // `molecule` is a type too (ADR 0018): `create -t`, `update --type`,
+    // `list --type` and `wisp create -t` all take it.
+    let root = project.ok_json(&[
+        "--actor",
+        "tester",
+        "create",
+        "A molecule root",
+        "-t",
+        "molecule",
+    ]);
+    assert_eq!(root["data"]["type"], "molecule", "{root}");
+    let root_id = root["data"]["id"].as_str().expect("id").to_string();
+    let retyped = project.ok_json(&[
+        "--actor", "tester", "update", &root_id, "--type", "molecule",
+    ]);
+    assert_eq!(retyped["data"]["type"], "molecule", "{retyped}");
+    let roots = project.ok_json(&["list", "--type", "molecule"]);
+    let root_ids: Vec<&str> = roots["data"]
+        .as_array()
+        .expect("array of digests")
+        .iter()
+        .map(|digest| digest["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(root_ids, vec![root_id.as_str()], "{roots}");
+    let wisp_molecule = project.ok_json(&[
+        "--actor",
+        "tester",
+        "wisp",
+        "create",
+        "A wisp molecule",
+        "-t",
+        "molecule",
+    ]);
+    assert_eq!(wisp_molecule["data"]["type"], "molecule", "{wisp_molecule}");
+
+    // A type outside the list is still exit 2 on every path.
     for args in [
-        vec!["--actor", "tester", "create", "Nope", "-t", "molecule"],
+        vec!["--actor", "tester", "create", "Nope", "-t", "milestone"],
         vec![
             "--actor",
             "tester",
             "update",
-            &decision_id,
+            &root_id,
             "--type",
-            "molecule",
+            "milestone",
         ],
-        vec!["list", "--type", "molecule"],
+        vec!["list", "--type", "milestone"],
         vec![
-            "--actor", "tester", "wisp", "create", "Nope", "-t", "molecule",
+            "--actor",
+            "tester",
+            "wisp",
+            "create",
+            "Nope",
+            "-t",
+            "milestone",
         ],
     ] {
         let (code, value) = project.fail_json(&args);

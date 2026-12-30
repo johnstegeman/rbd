@@ -16,13 +16,17 @@ pub fn format_rfc3339_millis(unix_millis: u128) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
-/// The current time as an RFC 3339 UTC timestamp with millisecond precision.
-pub fn now_rfc3339_millis() -> String {
-    let since_epoch = SystemTime::now()
+/// The current time as milliseconds since the Unix epoch.
+pub fn now_unix_millis() -> u128 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    format_rfc3339_millis(since_epoch)
+        .unwrap_or(0)
+}
+
+/// The current time as an RFC 3339 UTC timestamp with millisecond precision.
+pub fn now_rfc3339_millis() -> String {
+    format_rfc3339_millis(now_unix_millis())
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian (year, month, day), by

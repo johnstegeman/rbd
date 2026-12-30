@@ -11,9 +11,12 @@ use relate::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::issues::{list_issues, opt_str, run, Digest, ListFilter};
+use crate::issues::{list_issues, opt_str, run, Digest, ListFilter, MOLECULE_TYPE};
 
 /// The reasons query, copied verbatim from readiness.md 3.1.
+///
+/// [`NON_CLOSED_REASONS_QUERY`] below repeats these five clauses with each
+/// target opened to any non-closed status: keep the two in step.
 const REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue {status: 'open'}) WHERE b.status <> 'closed'
 RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
 UNION ALL
@@ -31,6 +34,31 @@ WHERE p.status <> 'closed' AND (
 RETURN DISTINCT i.name AS issue, 'ancestor' AS kind, p.name AS ref
 UNION ALL
 MATCH (p:Issue {status: 'deferred'})-[:PARENT_OF*1..]->(i:Issue {status: 'open'})
+RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
+
+/// The reasons query for every non-closed issue (`mol current`, spec "Reads ->
+/// `mol current`": `blocked` is "open or deferred with a non-closed blocker or
+/// a pending gate"). It is [`REASONS_QUERY`] with each target opened to any
+/// non-closed status; `ready` and `blocked` keep the open-only query. Every
+/// clause is also in [`REASONS_QUERY`] above: keep the two in step.
+const NON_CLOSED_REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE i.status <> 'closed' AND b.status <> 'closed'
+RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
+UNION ALL
+MATCH (i:Issue)-[:WAITS_FOR]->(a:Issue) WHERE i.status <> 'closed' AND a.status <> 'closed'
+RETURN i.name AS issue, 'awaiting' AS kind, a.name AS ref
+UNION ALL
+MATCH (g:Gate)-[:GATES]->(i:Issue) WHERE i.status <> 'closed' AND g.state <> 'passed'
+RETURN i.name AS issue, 'gate' AS kind, g.name AS ref
+UNION ALL
+MATCH (p:Issue)-[:PARENT_OF*1..]->(i:Issue)
+WHERE i.status <> 'closed' AND p.status <> 'closed' AND (
+        EXISTS { MATCH (b:Issue)-[:BLOCKS]->(p) WHERE b.status <> 'closed' }
+     OR EXISTS { MATCH (p)-[:WAITS_FOR]->(a:Issue) WHERE a.status <> 'closed' }
+     OR EXISTS { MATCH (g:Gate)-[:GATES]->(p) WHERE g.state <> 'passed' } )
+RETURN DISTINCT i.name AS issue, 'ancestor' AS kind, p.name AS ref
+UNION ALL
+MATCH (p:Issue {status: 'deferred'})-[:PARENT_OF*1..]->(i:Issue)
+WHERE i.status <> 'closed'
 RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
 
 /// The digest `blocked_by` query, copied verbatim from readiness.md 3.4.
@@ -62,9 +90,13 @@ pub struct BlockedIssue {
 /// The open issues with no reason, in `list` order, `filter.limit` applied
 /// after the blocked rows are dropped. The filter's `status` and `all` are
 /// forced to open issues (`blocked_issues` keeps its own open-only listing);
-/// every other field — labels, type, assignee, priority, `include_wisps` —
-/// applies. A wisp never has a reason, so with `include_wisps` an open wisp
-/// stays in and a closed one is dropped by the open status.
+/// every other field — labels, type, assignee, priority, `include_wisps`,
+/// `exclude_molecule_steps` — applies; the step exclusion is a listing filter
+/// only, so an excluded step still blocks (ADR 0022). A wisp never has a
+/// reason, so with `include_wisps` an open wisp stays in and a closed one is
+/// dropped by the open status. A molecule root
+/// (type [`MOLECULE_TYPE`]) is a container: it is dropped whatever its
+/// reasons, so it is never ready.
 pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {
     let reasons = reasons_map(conn)?;
     let mut digests = list_issues(
@@ -76,7 +108,7 @@ pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Di
             ..filter.clone()
         },
     )?;
-    digests.retain(|digest| !reasons.contains_key(&digest.id));
+    digests.retain(|digest| digest.type_ != MOLECULE_TYPE && !reasons.contains_key(&digest.id));
     if let Some(limit) = filter.limit {
         digests.truncate(limit);
     }
@@ -84,7 +116,8 @@ pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Di
 }
 
 /// Every open issue with at least one reason, in `list` order, each with its
-/// reasons sorted by (kind, id) and deduplicated.
+/// reasons sorted by (kind, id) and deduplicated. A molecule root (type
+/// [`MOLECULE_TYPE`]) is a container and is never blocked.
 pub fn blocked_issues(conn: &mut Connection) -> Result<Vec<BlockedIssue>> {
     let reasons = reasons_map(conn)?;
     let digests = list_issues(
@@ -96,6 +129,9 @@ pub fn blocked_issues(conn: &mut Connection) -> Result<Vec<BlockedIssue>> {
     )?;
     let mut blocked = Vec::new();
     for digest in digests {
+        if digest.type_ == MOLECULE_TYPE {
+            continue;
+        }
         if let Some(issue_reasons) = reasons.get(&digest.id) {
             blocked.push(BlockedIssue {
                 digest,
@@ -130,6 +166,20 @@ pub(crate) fn blocked_by_map(conn: &mut Connection) -> Result<BTreeMap<String, V
 /// sorted by (kind, id) and deduplicated.
 pub(crate) fn reasons_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<Reason>>> {
     let rows = run(conn, REASONS_QUERY, BTreeMap::new())?;
+    Ok(reasons_from_rows(&rows))
+}
+
+/// Like [`reasons_map`], for every non-closed issue (open, deferred and in
+/// progress): `mol current` reads a deferred step's blockers and gates, while
+/// `ready` and `blocked` stay open-only.
+pub(crate) fn non_closed_reasons_map(
+    conn: &mut Connection,
+) -> Result<BTreeMap<String, Vec<Reason>>> {
+    let rows = run(conn, NON_CLOSED_REASONS_QUERY, BTreeMap::new())?;
+    Ok(reasons_from_rows(&rows))
+}
+
+fn reasons_from_rows(rows: &relate::QueryResult) -> BTreeMap<String, Vec<Reason>> {
     let mut map: BTreeMap<String, Vec<Reason>> = BTreeMap::new();
     for row in &rows.rows {
         let (Some(issue), Some(kind), Some(id)) = (
@@ -145,5 +195,5 @@ pub(crate) fn reasons_map(conn: &mut Connection) -> Result<BTreeMap<String, Vec<
         reasons.sort();
         reasons.dedup();
     }
-    Ok(map)
+    map
 }

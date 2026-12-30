@@ -1,5 +1,8 @@
 //! Shared paging for `list`, `ready` and `blocked`: `limit` (default 50, max
 //! 200) and an opaque base64 `cursor`, returning `{"items", "next_cursor"}`.
+//! The cursor encodes an offset into the result list only and is not bound to
+//! the filters: a cursor taken from a call without a filter pages the filtered
+//! list at that same offset, so a client repeats its filters on every page.
 
 use rbd_core::{Error, Result};
 use serde_json::{json, Value};
@@ -76,6 +79,17 @@ pub fn decode_cursor(cursor: &str) -> Result<usize> {
     Ok(value)
 }
 
+/// Validate `limit` (default 50, max 200) and return it as the row count.
+pub fn parse_limit(limit: Option<i64>) -> Result<usize> {
+    let limit = limit.unwrap_or(DEFAULT_LIMIT as i64);
+    if !(1..=MAX_LIMIT as i64).contains(&limit) {
+        return Err(Error::Usage(format!(
+            "limit must be between 1 and {MAX_LIMIT}, got {limit}"
+        )));
+    }
+    Ok(limit as usize)
+}
+
 /// Take one page from `items`: `{"items": [...], "next_cursor": <string|null>}`.
 /// A cursor past the end gives empty items and a null cursor.
 pub fn page<T: serde::Serialize>(
@@ -83,18 +97,13 @@ pub fn page<T: serde::Serialize>(
     limit: Option<i64>,
     cursor: Option<&str>,
 ) -> Result<Value> {
-    let limit = limit.unwrap_or(DEFAULT_LIMIT as i64);
-    if !(1..=MAX_LIMIT as i64).contains(&limit) {
-        return Err(Error::Usage(format!(
-            "limit must be between 1 and {MAX_LIMIT}, got {limit}"
-        )));
-    }
+    let limit = parse_limit(limit)?;
     let offset = match cursor {
         Some(cursor) => decode_cursor(cursor)?,
         None => 0,
     };
     let start = offset.min(items.len());
-    let end = start.saturating_add(limit as usize).min(items.len());
+    let end = start.saturating_add(limit).min(items.len());
     let next_cursor = (end < items.len()).then(|| encode_cursor(end));
     let page = serde_json::to_value(&items[start..end])
         .map_err(|err| Error::Unexpected(format!("cannot serialize the page items: {err}")))?;

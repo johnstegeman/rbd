@@ -337,6 +337,218 @@ fn gate_state_group_is_taken_as_one_unit() {
     assert_eq!(records[0].lost, json!("passed"));
 }
 
+// --- the typed gate scalars (ADR 0020, design ruling 11) -------------------
+
+#[test]
+fn gate_timeout_and_await_id_merge_as_plain_scalars() {
+    // A timer gate changed on both sides: `timeout` is a plain scalar under
+    // sync.md rules 5 and 7, so the later note clock wins it and a `field`
+    // record is appended. The status group (`state`, `checked_at`) still moves
+    // whole, beside the new scalar.
+    let base = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("pending")),
+            ("type", text("timer")),
+            ("timeout", text("30m")),
+            ("updated_at", text(T1)),
+        ],
+    );
+    let ours = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("pending")),
+            ("type", text("timer")),
+            ("timeout", text("15m")),
+            ("updated_at", text(T3)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("pending")),
+            ("type", text("timer")),
+            ("timeout", text("45m")),
+            ("updated_at", text(T2)),
+        ],
+    );
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(
+        prop(&merged, "timeout"),
+        Some(&text("15m")),
+        "the later note clock wins the timeout"
+    );
+    assert_eq!(prop(&merged, "type"), Some(&text("timer")));
+    assert_eq!(prop(&merged, "state"), Some(&text("pending")));
+    assert_eq!(prop(&merged, "updated_at"), Some(&text(T3)));
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.kind, "field");
+    assert_eq!(record.id, "rbd-g1");
+    assert_eq!(record.field.as_deref(), Some("timeout"));
+    assert_eq!(record.kept, json!("15m"));
+    assert_eq!(record.lost, json!("45m"));
+    assert_eq!(record.detail, json!({"clocks": {"ours": T3, "theirs": T2}}));
+    // Swapped sides settle on the same note.
+    assert_eq!(
+        merge_notes(Some(&base), &theirs, &ours).0,
+        merged,
+        "the merge converges whichever side is ours"
+    );
+
+    // Our side resolved the gate while both sides changed the timeout: the
+    // status group still comes whole from the later clock's side and the
+    // timeout follows the same later clock as its own plain scalar.
+    let base = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("pending")),
+            ("type", text("timer")),
+            ("timeout", text("30m")),
+            ("updated_at", text(T1)),
+        ],
+    );
+    let ours = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("passed")),
+            ("type", text("timer")),
+            ("timeout", text("15m")),
+            ("checked_at", text(T3)),
+            ("updated_at", text(T3)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Gate",
+        "rbd-g1",
+        &[
+            ("state", text("failed")),
+            ("type", text("timer")),
+            ("timeout", text("45m")),
+            ("checked_at", text(T2)),
+            ("updated_at", text(T2)),
+        ],
+    );
+
+    let (merged, records) = merge_notes(Some(&base), &ours, &theirs);
+
+    assert_eq!(prop(&merged, "state"), Some(&text("passed")));
+    assert_eq!(
+        prop(&merged, "checked_at"),
+        Some(&text(T3)),
+        "the status group comes whole from the later clock's side"
+    );
+    assert_eq!(prop(&merged, "timeout"), Some(&text("15m")));
+    assert_eq!(prop(&merged, "updated_at"), Some(&text(T3)));
+    let fields: Vec<(&str, &serde_json::Value, &serde_json::Value)> = records
+        .iter()
+        .filter(|record| record.kind == "field")
+        .map(|record| {
+            (
+                record.field.as_deref().unwrap_or(""),
+                &record.kept,
+                &record.lost,
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            ("state", &json!("passed"), &json!("failed")),
+            ("timeout", &json!("15m"), &json!("45m")),
+        ],
+        "{records:?}"
+    );
+
+    // Two sides created the same Gate id on different clones: an add/add with
+    // different `created_at` is an id collision. `await_id` is a plain scalar
+    // with an empty base, so the later note clock wins it with a `field`
+    // record; the identity comes from the earlier side, and the id_collision
+    // record carries both originals once the driver fills them.
+    let ours = labelled_note(
+        "Gate",
+        "rbd-g2",
+        &[
+            ("created_at", text(T2)),
+            ("created_by", text("grace")),
+            ("type", text("gh:pr")),
+            ("state", text("pending")),
+            ("await_id", text("10")),
+            ("updated_at", text(T2)),
+        ],
+    );
+    let theirs = labelled_note(
+        "Gate",
+        "rbd-g2",
+        &[
+            ("created_at", text(T1)),
+            ("created_by", text("ada")),
+            ("type", text("gh:pr")),
+            ("state", text("pending")),
+            ("await_id", text("42")),
+            ("updated_at", text(T1)),
+        ],
+    );
+
+    let (merged, records) = merge_notes(None, &ours, &theirs);
+
+    assert_eq!(
+        prop(&merged, "created_at"),
+        Some(&text(T1)),
+        "the identity comes from the earlier created_at"
+    );
+    assert_eq!(prop(&merged, "created_by"), Some(&text("ada")));
+    assert_eq!(prop(&merged, "type"), Some(&text("gh:pr")));
+    assert_eq!(
+        prop(&merged, "await_id"),
+        Some(&text("10")),
+        "the later note clock wins the await_id on an add/add"
+    );
+    assert_eq!(prop(&merged, "updated_at"), Some(&text(T2)));
+    let field = records
+        .iter()
+        .find(|record| record.kind == "field")
+        .unwrap_or_else(|| panic!("a field record for await_id: {records:?}"));
+    assert_eq!(field.id, "rbd-g2");
+    assert_eq!(field.field.as_deref(), Some("await_id"));
+    assert_eq!(field.kept, json!("10"));
+    assert_eq!(field.lost, json!("42"));
+    assert_eq!(field.detail, json!({"clocks": {"ours": T2, "theirs": T1}}));
+    let collided = records
+        .iter()
+        .find(|record| record.kind == "id_collision")
+        .unwrap_or_else(|| panic!("an id_collision record: {records:?}"));
+    assert_eq!(collided.id, "rbd-g2");
+    assert_eq!(
+        collided.detail,
+        json!({}),
+        "the driver fills both original notes"
+    );
+    // Swapped sides settle on the same note.
+    let (swapped, records) = merge_notes(None, &theirs, &ours);
+    assert_eq!(
+        swapped, merged,
+        "the add/add converges whichever side is ours"
+    );
+    assert!(
+        records.iter().any(|record| record.kind == "id_collision"),
+        "{records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.kind == "field" && record.kept == json!("10")),
+        "{records:?}"
+    );
+}
+
 // --- the claim group (design 2.2) ------------------------------------------
 
 #[test]

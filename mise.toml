@@ -67,7 +67,7 @@ docker run --rm \
 
 
 [tasks.perf-issues]
-description = "Step 3 acceptance plus rbd-wcly's close measurement: seeds the 2,000-issue, 2,500-edge graph (release build) and runs every `perf_` test in `crates/rbd-cli/tests/issues.rs` — cold `rbd list` (stays under 500 ms) and closing 20 open issues in one `rbd close` call (no budget; prints the measured time)."
+description = "Step 3 acceptance plus rbd-wcly's close measurement: seeds the 2,000-issue, 2,500-edge graph (release build) and runs every `perf_` test in `crates/rbd-cli/tests/issues.rs` — cold `rbd list` and `rbd list --exclude-molecule-steps` (each stays under 500 ms) and closing 20 open issues in one `rbd close` call (no budget; prints the measured time)."
 run = "cargo test --release -p rbd-cli --test issues -- --ignored --nocapture perf_"
 
 
@@ -90,6 +90,13 @@ run = "cargo test --release -p rbd-cli --test prime -- --ignored --nocapture per
 [tasks.perf-doctor]
 description = "Step 7a follow-up (rbd-220w): whole `rbd doctor` at a 2,000-issue store (release build) stays under 2 s. Prints each check's time and the total."
 run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture perf_doctor"
+
+[tasks.perf-mol]
+description = "Budget for molecules (ADR 0018): at the 2,000-issue, 2,500-edge graph (release build) `rbd mol pour` of the 12-step superpowers formula stays under 1 s (a write: one per workflow run, linear in notes written), while the reads `rbd mol current` and `rbd mol show` stay under 500 ms. Prints `pour_ms`, `mol_current_ms` and `mol_show_ms`."
+run = "cargo test --release -p rbd-cli --test mol_perf -- --ignored --nocapture perf_mol"
+[tasks.perf-hygiene]
+description = "Budget for the hygiene reads (ADR 0019): at the 2,000-issue, 2,500-edge graph (release build) `rbd stale` and `rbd lint` each stay under the 500 ms read budget. Seeds the graph and prints the measured times."
+run = "cargo test --release -p rbd-cli --test hygiene_perf -- --ignored --nocapture perf_"
 
 [tasks.notices]
 description = "Regenerate THIRDPARTY-NOTICES.md from the dependency tree (offline and locked)."

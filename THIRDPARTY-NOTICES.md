@@ -171,6 +171,7 @@ The `rbd` binary links the crates listed below statically, and every release arc
 | serde_derive_internals | 0.30.0 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_norway | 0.9.42 | MIT OR Apache-2.0 |
+| serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | siphasher | 1.0.5 | MIT OR Apache-2.0 |
@@ -188,6 +189,9 @@ The `rbd` binary links the crates listed below statically, and every release arc
 | tokio | 1.55.0 | MIT |
 | tokio-macros | 2.7.2 | MIT |
 | tokio-util | 0.7.20 | MIT |
+| toml | 1.1.8+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
 | tracing | 0.1.45 | MIT |
 | tracing-attributes | 0.1.32 | MIT |
 | tracing-core | 0.1.37 | MIT |
@@ -207,6 +211,7 @@ The `rbd` binary links the crates listed below statically, and every release arc
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
+| winnow | 1.0.5 | MIT |
 | writeable | 0.6.4 | Unicode-3.0 |
 | xxhash-rust | 0.8.21 | BSL-1.0 |
 | yoke | 0.8.4 | Unicode-3.0 |
@@ -514,7 +519,7 @@ THE SOFTWARE.
 
 ### MIT OR Apache-2.0
 
-Applies to: anstream 1.0.1, anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.6, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2
+Applies to: anstream 1.0.1, anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.6, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 1.1.3, toml 1.1.8+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0
 
 Copyright (c) Individual contributors
 
@@ -538,7 +543,7 @@ SOFTWARE.
 
 ### MIT OR Apache-2.0
 
-Applies to: anstream 1.0.1, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2
+Applies to: anstream 1.0.1, clap 4.6.10, clap_builder 4.6.10, clap_derive 4.6.9, clap_lex 1.1.2, serde_spanned 1.1.3, toml 1.1.8+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0
 
                                  Apache License
                            Version 2.0, January 2004
@@ -7493,6 +7498,29 @@ Applies to: windows-link 0.101.0, windows-link 0.2.1, windows-sys 0.101.0, windo
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+### MIT
+
+Applies to: winnow 1.0.5
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### BSD-2-Clause OR Apache-2.0 OR MIT
 

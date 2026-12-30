@@ -261,3 +261,112 @@ fn where_help_carries_the_claim_actor_sentence() {
         "where text: {plain_out}"
     );
 }
+
+/// `--exclude-molecule-steps` (ADR 0022) drops the direct children of a
+/// molecule root from `list` and `ready`, keeps the root, a child of a step and
+/// a child of a plain issue, keeps wisps with `--include-wisps`, leaves
+/// `blocked` alone, and is exit 2 with `ready --mol`.
+#[test]
+fn exclude_molecule_steps_drops_molecule_steps() {
+    let project = Project::new("exclude-steps");
+    let root = project.create(&["superpowers-workflow", "--type", "molecule"]);
+    let step = project.create(&["Step one", "--parent", &root]);
+    let nested = project.create(&["Child of a step", "--parent", &step]);
+    let plain = project.create(&["Plain work"]);
+    let child = project.create(&["Child of a plain issue", "--parent", &plain]);
+    let wisp = project.create_wisp(&["Scratch"]);
+    // The plain issue is blocked by the step: an excluded step still blocks.
+    let blocked_plain = project.create(&["Blocked by a step"]);
+    let out = project.raw(&[
+        "--actor",
+        "tester",
+        "dep",
+        "add",
+        &step,
+        "blocks",
+        &blocked_plain,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Without the flag the step is in both listings (the blocked issue is not
+    // ready).
+    assert!(project.ids(&["list"]).contains(&step));
+    assert!(project.ids(&["ready"]).contains(&step));
+
+    // With the flag the step drops out of both; the root, the step's own child,
+    // the plain issue with its child stay, and the blocked issue stays out of
+    // `ready`.
+    let list = sorted(project.ids(&["list", "--exclude-molecule-steps"]));
+    assert_eq!(
+        list,
+        sorted(vec![
+            root.clone(),
+            nested.clone(),
+            plain.clone(),
+            child.clone(),
+            blocked_plain.clone(),
+        ])
+    );
+    assert_eq!(
+        sorted(project.ids(&["ready", "--exclude-molecule-steps"])),
+        sorted(vec![nested.clone(), plain.clone(), child.clone()])
+    );
+
+    // `list --type molecule` still returns the root.
+    assert_eq!(
+        project.ids(&["list", "--type", "molecule", "--exclude-molecule-steps"]),
+        vec![root.clone()]
+    );
+
+    // The wisp is unaffected by the flag.
+    let with_wisp = sorted(project.ids(&["list", "--include-wisps", "--exclude-molecule-steps"]));
+    assert!(with_wisp.contains(&wisp));
+    assert!(!with_wisp.contains(&step));
+
+    // `blocked` is unchanged and still names the excluded step.
+    let blocked = project.rows(&["blocked"]);
+    let entry = blocked
+        .iter()
+        .find(|row| row["id"] == blocked_plain.as_str())
+        .expect("the blocked issue is listed");
+    assert_eq!(entry["blocked_by"], serde_json::json!([step]));
+
+    // `ready --mol` with the flag is a usage error (exit 2).
+    for args in [
+        vec![
+            "--json",
+            "ready",
+            "--mol",
+            &root,
+            "--exclude-molecule-steps",
+        ],
+        vec![
+            "--json",
+            "ready",
+            "--mol",
+            "wrong",
+            "--exclude-molecule-steps",
+        ],
+    ] {
+        let bad = project.raw(&args);
+        let stdout = String::from_utf8_lossy(&bad.stdout).to_string();
+        assert_eq!(
+            bad.status.code(),
+            Some(2),
+            "rbd {args:?}: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        let envelope: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|err| panic!("invalid JSON from rbd {args:?}: {err}: {stdout}"));
+        let err = envelope["error"].clone();
+        assert_eq!(err["code"], "usage", "rbd {args:?}: {err}");
+        assert_eq!(
+            err["message"], "--exclude-molecule-steps cannot be combined with --mol",
+            "rbd {args:?}"
+        );
+    }
+}

@@ -187,6 +187,44 @@ pub fn validate_prefix(prefix: &str) -> Result<()> {
     }
 }
 
+/// The config key prefix of the additive lint rules: `lint_sections_<type>`.
+pub const LINT_SECTIONS_PREFIX: &str = "lint_sections_";
+
+/// The section names a lint rule may require, in the documented order.
+pub const LINT_SECTIONS: &[&str] = &["description", "design", "acceptance", "notes"];
+
+/// The `lint_sections_<type>` keys of `config.unknown`, parsed into per-type
+/// extra required sections in key order (ADR 0019). Only `lint` calls this, on
+/// the CLI and in the MCP server, so a mistyped key never makes `list`,
+/// `ready` or `close` fail: every other command ignores the keys.
+/// An unknown issue type or section name is exit 6 naming the key.
+pub fn lint_sections(config: &Config) -> Result<Vec<(String, Vec<String>)>> {
+    let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, value) in &config.unknown {
+        let Some(type_) = key.strip_prefix(LINT_SECTIONS_PREFIX) else {
+            continue;
+        };
+        if !crate::issues::TYPES.contains(&type_) {
+            return Err(Error::Validation(format!(
+                "{CONFIG_FILE}: unknown issue type in key `{key}`: {type_:?}; expected one of {}",
+                crate::issues::TYPES.join(", ")
+            )));
+        }
+        let mut sections = Vec::new();
+        for piece in value.split(',') {
+            let section = piece.trim();
+            if !LINT_SECTIONS.contains(&section) {
+                return Err(Error::Validation(format!(
+                    "{CONFIG_FILE}: unknown section {section:?} in key `{key}`; expected one of {}",
+                    LINT_SECTIONS.join(", ")
+                )));
+            }
+            sections.push(section.to_string());
+        }
+        parsed.push((type_.to_string(), sections));
+    }
+    Ok(parsed)
+}
 fn parse_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 {

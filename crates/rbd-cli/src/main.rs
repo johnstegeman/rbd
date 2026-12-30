@@ -9,18 +9,22 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
-    convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
-    doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
-    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions,
-    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
-    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace,
-    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
-    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    add_comment, add_gate_fields, blocked_issues, claim_issue, clear_conflicts, close_issues,
+    close_wisp, convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list,
+    dep_remove, doctor, doctor_conflicts, doctor_timed, export_lines, forget, git_user_name,
+    init_store, lint_issues, list_comments, list_formulas, list_gates, list_issues, list_memories,
+    list_wisps, mol_current, mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis,
+    parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
+    reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
+    show_wisp, stale_issues, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
+    with_store_read, with_store_write, CloseWarning, Comment, Config, ConflictRecord,
+    ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GateFields,
+    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
+    MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions, SyncOutcome, UpdateOutcome,
+    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
+    STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
 
 #[derive(Parser)]
@@ -227,7 +231,7 @@ enum Command {
         #[command(subcommand)]
         command: CommentCommand,
     },
-    /// Add a human gate to an issue, list gates or pass a gate.
+    /// Add a gate to an issue, list gates or pass a gate.
     Gate {
         #[command(subcommand)]
         command: GateCommand,
@@ -237,6 +241,16 @@ enum Command {
         #[command(subcommand)]
         command: WispCommand,
     },
+    /// Formula files: list the formulas found on the search path.
+    Formula {
+        #[command(subcommand)]
+        command: FormulaCommand,
+    },
+    /// Molecules: pour a formula into a molecule.
+    Mol {
+        #[command(subcommand)]
+        command: MolCommand,
+    },
     /// List the open issues that are ready to pick up.
     Ready {
         #[command(flatten)]
@@ -244,9 +258,37 @@ enum Command {
         /// Stop after this many issues.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        /// List only the ready steps of this molecule (a root or any step of it).
+        #[arg(long = "mol", value_name = "ID")]
+        mol: Option<String>,
     },
     /// List the open issues that are blocked, with the reasons.
     Blocked,
+    /// List issues not updated within N days (stale in-progress and open work).
+    Stale {
+        /// The cutoff in days: an issue whose updated_at is at least this old is stale.
+        #[arg(long, short = 'd', value_name = "N", default_value_t = STALE_DEFAULT_DAYS)]
+        days: i64,
+        /// Only this status: open, in_progress, blocked or deferred (default is the first three).
+        #[arg(long, short = 's', value_name = "STATUS")]
+        status: Option<String>,
+        /// Stop after this many issues.
+        #[arg(long, short = 'n', value_name = "N", default_value_t = STALE_DEFAULT_LIMIT)]
+        limit: i64,
+        #[command(flatten)]
+        label_filter: LabelArgs,
+    },
+    /// Report issues missing required sections (acceptance criteria on a task by default).
+    Lint {
+        /// Lint exactly these issue ids (an unknown id is an error).
+        ids: Vec<String>,
+        /// Only issues with this status (default open; `all` lints every status).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Only issues of this type.
+        #[arg(long = "type", value_name = "TYPE")]
+        type_: Option<String>,
+    },
     /// Store a durable project fact; the text form prints its key.
     Remember {
         /// The text; `-` reads it from stdin.
@@ -353,9 +395,11 @@ enum Command {
     },
 }
 
-/// The label filter flags `list` and `ready` share.
+/// The label filters of `list`, `ready` and `stale` (ADR 0015 grammar): a
+/// repeatable `--label` (every one required, a comma inside a value is AND
+/// shorthand) and a repeatable `--label-any` (at least one required).
 #[derive(clap::Args)]
-struct LabelFilterArgs {
+struct LabelArgs {
     /// Only issues carrying every one of these labels (repeatable; a comma
     /// inside one value is AND shorthand).
     #[arg(long = "label", value_name = "LABEL")]
@@ -364,9 +408,20 @@ struct LabelFilterArgs {
     /// comma inside one value splits it).
     #[arg(long = "label-any", value_name = "LABEL")]
     label_any: Vec<String>,
+}
+
+/// The list-and-ready flags they share: the label filters, wisps and the
+/// molecule-step exclusion.
+#[derive(clap::Args)]
+struct LabelFilterArgs {
+    #[command(flatten)]
+    labels: LabelArgs,
     /// Merge local-only wisp rows into the listing.
     #[arg(long = "include-wisps", alias = "include-ephemeral")]
     include_wisps: bool,
+    /// Drop molecule steps (an issue whose parent is a molecule root).
+    #[arg(long = "exclude-molecule-steps")]
+    exclude_molecule_steps: bool,
 }
 
 #[derive(Subcommand)]
@@ -413,16 +468,22 @@ enum DoctorCommand {
 
 #[derive(Subcommand)]
 enum GateCommand {
-    /// Add a pending human gate to an issue; the text form prints the gate's id.
+    /// Add a pending gate to an issue; the text form prints the gate's id.
     Add {
         /// The issue id.
         issue: String,
         /// Why the gate holds the issue; `-` reads it from stdin.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
-        /// The gate type; only `human` is available in v0.1.
+        /// The gate type: human, timer, gh:run or gh:pr (default human).
         #[arg(long = "type", value_name = "TYPE")]
         type_: Option<String>,
+        /// How long the gate runs, like 90s, 30m, 1h30m or 1d (required for `timer`).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        /// The GitHub run or pull request the gate waits on (required for `gh:run` and `gh:pr`).
+        #[arg(long = "await-id", value_name = "TEXT")]
+        await_id: Option<String>,
     },
     /// List pending gates, oldest `created_at` first.
     List {
@@ -516,6 +577,48 @@ enum WispCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum FormulaCommand {
+    /// List every formula file on the search path, one line per file.
+    List,
+}
+
+#[derive(Subcommand)]
+enum MolCommand {
+    /// Pour a formula into a molecule: a root issue plus one child per step.
+    Pour {
+        /// The formula name (the file base, without `.formula.toml`).
+        name: String,
+        /// Read this formula file instead of searching the formula path.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// A formula variable as K=V (repeatable; splits at the first `=`).
+        #[arg(long = "var", value_name = "K=V")]
+        var: Vec<String>,
+        /// Add a label to the root and every step (repeatable).
+        #[arg(long = "label", value_name = "LABEL")]
+        label: Vec<String>,
+        /// Refuse when an unfinished molecule already carries this label, and
+        /// put the label on the new molecule too.
+        #[arg(long = "unique-label", value_name = "LABEL")]
+        unique_label: Option<String>,
+        /// Run every check, the guard included, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show a molecule: its steps in dotted order and their progress.
+    Show {
+        /// The molecule root id or any step of it.
+        id: String,
+    },
+    /// Show the current step of a molecule: the frame the progress widget reads.
+    Current {
+        /// The molecule root id or any step of it; omit for the store's one
+        /// unfinished molecule.
+        root: Option<String>,
+    },
+}
+
 fn run() -> Result<u8, Error> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -576,11 +679,12 @@ fn run() -> Result<u8, Error> {
                 status: status.clone(),
                 type_: type_.clone(),
                 assignee: assignee.clone(),
-                labels: label_filter.label.clone(),
-                label_any: label_filter.label_any.clone(),
+                labels: label_filter.labels.label.clone(),
+                label_any: label_filter.labels.label_any.clone(),
                 priority: *priority,
                 all: *all,
                 include_wisps: label_filter.include_wisps,
+                exclude_molecule_steps: label_filter.exclude_molecule_steps,
                 limit: *limit,
             },
         ),
@@ -638,7 +742,16 @@ fn run() -> Result<u8, Error> {
                 issue,
                 reason,
                 type_,
-            } => cmd_gate_add(&cli, issue, reason.as_deref(), type_.as_deref()),
+                timeout,
+                await_id,
+            } => cmd_gate_add(
+                &cli,
+                issue,
+                reason.as_deref(),
+                type_.as_deref(),
+                timeout.as_deref(),
+                await_id.as_deref(),
+            ),
             GateCommand::List { issue, all } => cmd_gate_list(&cli, issue.as_deref(), *all),
             GateCommand::Resolve { gate_id } => cmd_gate_resolve(&cli, gate_id),
         },
@@ -679,20 +792,69 @@ fn run() -> Result<u8, Error> {
                 force,
             } => cmd_wisp_gc(&cli, age, *abandoned, *force),
         },
+        Some(Command::Formula { command }) => match command {
+            FormulaCommand::List => cmd_formula_list(&cli),
+        },
+        Some(Command::Mol { command }) => match command {
+            MolCommand::Pour {
+                name,
+                file,
+                var,
+                label,
+                unique_label,
+                dry_run,
+            } => cmd_mol_pour(
+                &cli,
+                name,
+                file.clone(),
+                var,
+                label,
+                unique_label.clone(),
+                *dry_run,
+            ),
+            MolCommand::Show { id } => cmd_mol_show(&cli, id),
+            MolCommand::Current { root } => cmd_mol_current(&cli, root.as_deref()),
+        },
         Some(Command::Ready {
             label_filter,
             limit,
+            mol,
         }) => cmd_ready(
             &cli,
             ListFilter {
-                labels: label_filter.label.clone(),
-                label_any: label_filter.label_any.clone(),
+                labels: label_filter.labels.label.clone(),
+                label_any: label_filter.labels.label_any.clone(),
                 include_wisps: label_filter.include_wisps,
+                exclude_molecule_steps: label_filter.exclude_molecule_steps,
                 limit: *limit,
                 ..ListFilter::default()
             },
+            mol.as_deref(),
         ),
         Some(Command::Blocked) => cmd_blocked(&cli),
+        Some(Command::Stale {
+            days,
+            status,
+            limit,
+            label_filter,
+        }) => cmd_stale(
+            &cli,
+            StaleFilter {
+                days: *days,
+                status: status.clone(),
+                limit: *limit,
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
+            },
+        ),
+        Some(Command::Lint { ids, status, type_ }) => cmd_lint(
+            &cli,
+            LintFilter {
+                ids: ids.clone(),
+                status: status.clone(),
+                type_: type_.clone(),
+            },
+        ),
         Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
         Some(Command::Recall { key }) => cmd_recall(&cli, key),
         Some(Command::Memories { query }) => cmd_memories(&cli, query.as_deref()),
@@ -890,12 +1052,27 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
 
 /// `rbd gate add`: one transaction under the exclusive lock; the text form
 /// prints the gate id, `--json` the full gate object.
+///
+/// The fields start as a plain human gate ([`GateFields::human`]) and each of
+/// `--type`, `--timeout` and `--await-id` overrides what was set.
 fn cmd_gate_add(
     cli: &Cli,
     issue: &str,
     reason: Option<&str>,
     type_: Option<&str>,
+    timeout: Option<&str>,
+    await_id: Option<&str>,
 ) -> Result<u8, Error> {
+    let mut fields = GateFields::human();
+    if let Some(type_) = type_ {
+        fields.type_ = type_.to_string();
+    }
+    if let Some(timeout) = timeout {
+        fields.timeout = Some(timeout.to_string());
+    }
+    if let Some(await_id) = await_id {
+        fields.await_id = Some(await_id.to_string());
+    }
     let where_out = resolved(cli)?;
     let reason = match reason {
         Some(text) => Some(read_text(text)?),
@@ -903,9 +1080,8 @@ fn cmd_gate_add(
     };
     let actor = actor(cli);
     let now = now_rfc3339_millis();
-    let type_ = type_.unwrap_or(GATE_TYPES[0]);
     let gate = with_store_write(&where_out.data, |conn| {
-        add_gate(conn, issue, reason.as_deref(), type_, &actor, &now)
+        add_gate_fields(conn, issue, reason.as_deref(), &fields, &actor, &now)
     })?;
     if cli.json {
         println!("{}", Envelope::success(&gate).to_json());
@@ -971,21 +1147,73 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     }
     Ok(0)
 }
+/// `rbd stale`: digest rows plus `days_stale`.
+fn cmd_stale(cli: &Cli, filter: StaleFilter) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let now = now_unix_millis();
+    let report = with_store_read(&where_out.data, |conn| stale_issues(conn, &filter, now))?;
+    if cli.json {
+        println!("{}", Envelope::success(&report).to_json());
+    } else {
+        for row in &report.issues {
+            println!("{}", stale_line(row));
+        }
+    }
+    Ok(0)
+}
 
-/// One `--set-metadata K=V` flag: split at the first `=` so the value may
-/// contain `=`; no `=` is a usage error (exit 2). The value may be empty.
-fn parse_metadata_flag(raw: &str) -> Result<(String, String), Error> {
+/// One `stale` text line: the digest line with the age in parentheses.
+fn stale_line(row: &StaleRow) -> String {
+    let age = match row.days_stale {
+        Some(days) => format!("{days}d stale"),
+        None => "unknown age".to_string(),
+    };
+    format!("{} ({age})", digest_line(&row.digest))
+}
+
+/// `rbd lint`: findings for missing required sections. Findings are data, so
+/// the exit code is 0 either way.
+fn cmd_lint(cli: &Cli, filter: LintFilter) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    // The `lint_sections_<type>` keys are read here and nowhere else: a bad
+    // key is exit 6 from `lint` only (ADR 0019).
+    let config = Config::load(&where_out.store)?;
+    let rules = LintRules::from_config(&config)?;
+    let report = with_store_read(&where_out.data, |conn| lint_issues(conn, &rules, &filter))?;
+    if cli.json {
+        println!("{}", Envelope::success(&report).to_json());
+    } else if report.results.is_empty() {
+        println!("no lint warnings ({} issues checked)", report.checked);
+    } else {
+        for result in &report.results {
+            println!("{} [{}]: {}", result.id, result.type_, result.title);
+            for section in &result.missing {
+                println!("  missing: {section}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// One `K=V` flag: split at the first `=` so the value may contain `=`; no
+/// `=` is a usage error (exit 2, naming `flag`). The value may be empty.
+fn parse_kv_flag(flag: &str, raw: &str) -> Result<(String, String), Error> {
     let Some((key, value)) = raw.split_once('=') else {
-        return Err(Error::Usage("--set-metadata needs K=V".to_string()));
+        return Err(Error::Usage(format!("{flag} needs K=V")));
     };
     Ok((key.to_string(), value.to_string()))
 }
 
+/// Parse every `K=V` flag of one call.
+fn parse_kv_flags(flag: &str, raw: &[String]) -> Result<Vec<(String, String)>, Error> {
+    raw.iter()
+        .map(|value| parse_kv_flag(flag, value.as_str()))
+        .collect()
+}
+
 /// Parse every `--set-metadata K=V` flag of one call.
 fn parse_metadata_flags(raw: &[String]) -> Result<Vec<(String, String)>, Error> {
-    raw.iter()
-        .map(|flag| parse_metadata_flag(flag.as_str()))
-        .collect()
+    parse_kv_flags("--set-metadata", raw)
 }
 
 /// `rbd update`: one transaction, routed by id shape in `rbd-core`
@@ -1177,9 +1405,197 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
     Ok(0)
 }
 
-/// `rbd ready`: open digests with no reason, in `list` order.
-fn cmd_ready(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
+/// `rbd formula list`: every formula file on the search path, one line per
+/// hit: `name<TAB>version<TAB>source`, `--` for a missing version, with
+/// ` (shadowed)` appended to a hit an earlier file of the same name shadows.
+fn cmd_formula_list(cli: &Cli) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
+    let hits = list_formulas(&where_out.store)?;
+    if cli.json {
+        println!("{}", Envelope::success(&hits).to_json());
+    } else {
+        for hit in &hits {
+            let version = hit.version.as_deref().unwrap_or("--");
+            let shadowed = if hit.shadowed { " (shadowed)" } else { "" };
+            println!("{}\t{version}\t{}{shadowed}", hit.name, hit.source);
+        }
+    }
+    Ok(0)
+}
+
+/// `rbd mol pour`: pour a formula into a molecule and its step children. A
+/// real pour runs under the exclusive lock, so the `--unique-label` guard
+/// reads the store in the same transaction as the writes; a `--dry-run` runs
+/// every check under the shared lock and writes nothing. The text form prints
+/// one line per step and ends with the root id (or `(dry run)`).
+fn cmd_mol_pour(
+    cli: &Cli,
+    name: &str,
+    file: Option<PathBuf>,
+    var: &[String],
+    label: &[String],
+    unique_label: Option<String>,
+    dry_run: bool,
+) -> Result<u8, Error> {
+    // The `--var K=V` flags are parsed before the store is resolved, so a
+    // malformed flag is a usage error (exit 2) wherever it is run.
+    let vars = parse_kv_flags("--var", var)?;
+    let where_out = resolved(cli)?;
+    let request = PourRequest {
+        name: name.to_string(),
+        file,
+        vars,
+        labels: label.to_vec(),
+        unique_label,
+        dry_run,
+    };
+    let actor = actor(cli);
+    let now = now_rfc3339_millis();
+    let outcome = if dry_run {
+        with_store_read(&where_out.data, |conn| {
+            mol_pour(
+                conn,
+                &where_out.store,
+                &request,
+                &where_out.prefix,
+                &actor,
+                &now,
+            )
+        })?
+    } else {
+        with_store_write(&where_out.data, |conn| {
+            mol_pour(
+                conn,
+                &where_out.store,
+                &request,
+                &where_out.prefix,
+                &actor,
+                &now,
+            )
+        })?
+    };
+    if cli.json {
+        println!("{}", Envelope::success(&outcome).to_json());
+    } else {
+        print_pour(&outcome);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol pour`: `<key> <id> <title>` per step, the id
+/// `(dry run)` when nothing was written, and the root id last (or `(dry run)`).
+fn print_pour(outcome: &PourOutcome) {
+    for step in &outcome.steps {
+        let id = step.id.as_deref().unwrap_or("(dry run)");
+        println!("{} {} {}", step.key, id, step.title);
+    }
+    match &outcome.root {
+        Some(root) => println!("{root}"),
+        None => println!("(dry run)"),
+    }
+}
+
+/// `rbd mol show`: the molecule under the shared lock. A step id resolves to
+/// its root through `mol_show`; the JSON form is the `{root, steps, progress}`
+/// object and the text form is one line per step then `progress done/total`.
+fn cmd_mol_show(cli: &Cli, id: &str) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let show = with_store_read(&where_out.data, |conn| mol_show(conn, id))?;
+    if cli.json {
+        println!("{}", Envelope::success(&show).to_json());
+    } else {
+        print_molecule(&show);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol show`: `<id> [<status>] <title>` per step, with a
+/// ` [gate: <state>]` marker on a gated step, then `progress <done>/<total>`.
+fn print_molecule(show: &MoleculeShow) {
+    for step in &show.steps {
+        let mut line = format!("{} [{}] {}", step.row.id, step.row.status, step.row.title);
+        if let Some(gate) = &step.gate {
+            line.push_str(&format!(" [gate: {}]", gate.state));
+        }
+        println!("{line}");
+    }
+    println!("progress {}/{}", show.progress.done, show.progress.total);
+}
+
+/// `rbd mol current`: the one frame of a molecule under the shared lock. With
+/// no root the store's single unfinished molecule is used; a step id resolves
+/// to its root. The JSON form is the one-element frame array, the text form the
+/// molecule line, the current and next step keys, the progress and one line per
+/// step.
+fn cmd_mol_current(cli: &Cli, root: Option<&str>) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let frames = with_store_read(&where_out.data, |conn| mol_current(conn, root))?;
+    if cli.json {
+        println!("{}", Envelope::success(&frames).to_json());
+    } else {
+        print_frames(&frames);
+    }
+    Ok(0)
+}
+
+/// The text form of `mol current`: `molecule <id> <title>`, `current: <key|->`,
+/// `next: <key|->`, `progress <done>/<total>`, then `<id> [<status>] <title>`
+/// per step, `* ` marking the current step and ` [gate: <state>]` a gated one.
+fn print_frames(frames: &[CurrentFrame]) {
+    for frame in frames {
+        println!("molecule {} {}", frame.molecule_id, frame.molecule_title);
+        let key = |row: &Option<IssueRow>| match row {
+            Some(row) => row.step_key().unwrap_or(&row.digest.id).to_string(),
+            None => "-".to_string(),
+        };
+        println!("current: {}", key(&frame.current_step));
+        println!("next: {}", key(&frame.next_step));
+        println!("progress {}/{}", frame.completed, frame.total);
+        let current = frame
+            .current_step
+            .as_ref()
+            .map(|row| row.digest.id.as_str());
+        for step in &frame.steps {
+            let marker = if Some(step.issue.digest.id.as_str()) == current {
+                "*"
+            } else {
+                " "
+            };
+            let mut line = format!(
+                "{marker} {} [{}] {}",
+                step.issue.digest.id, step.status, step.issue.digest.title
+            );
+            if let Some(gate) = &step.gate {
+                line.push_str(&format!(" [gate: {}]", gate.state));
+            }
+            println!("{line}");
+        }
+    }
+}
+
+/// `rbd ready`: open digests with no reason, in `list` order. With `--mol` the
+/// same rules restricted to the steps of that molecule, as `{molecule_id,
+/// molecule_title, total_steps, ready_steps, steps}` and a one-line header in
+/// the text form.
+fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    if let Some(target) = mol {
+        let ready = with_store_read(&where_out.data, |conn| mol_ready(conn, target, &filter))?;
+        if cli.json {
+            println!("{}", Envelope::success(&ready).to_json());
+        } else {
+            // The text header: the molecule, then its `ready/total` counts,
+            // above the one digest line per ready step.
+            println!(
+                "molecule: {} — {} · {}/{} ready",
+                ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
+            );
+            for digest in &ready.steps {
+                print_digest_line(digest);
+            }
+        }
+        return Ok(0);
+    }
     let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, &filter))?;
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
@@ -1907,10 +2323,19 @@ fn print_full(issue: &FullIssue) {
     }
 }
 
-/// The text form of one gate: `<id> <state> <type> <issue>`, then `: <first
-/// line of the reason>` when the gate carries one (section 3).
+/// The text form of one gate: `<id> <state> <type> <issue>`, then
+/// ` timeout=<duration>` and ` await_id=<json-quoted>` when the gate carries
+/// them (`await_id` last), then `: <first line of the reason>` when the gate
+/// has one (section 3).
 fn print_gate(gate: &Gate) {
     let mut line = format!("{} {} {} {}", gate.id, gate.state, gate.type_, gate.issue);
+    if let Some(timeout) = &gate.timeout {
+        line.push_str(&format!(" timeout={timeout}"));
+    }
+    if let Some(await_id) = &gate.await_id {
+        let quoted = serde_json::to_string(await_id).expect("a JSON string always serialises");
+        line.push_str(&format!(" await_id={quoted}"));
+    }
     if let Some(reason) = &gate.reason {
         line.push_str(&format!(": {}", first_line(reason, 80)));
     }

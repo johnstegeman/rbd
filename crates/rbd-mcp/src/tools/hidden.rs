@@ -1,12 +1,17 @@
 //! The hidden tools — the long tail reached through `discover_tools` and
 //! `get_tool_info`, still registered and callable by name: `reopen`,
-//! `release`, the `gate_*` and `wisp_*` families, memories, `sync`, `doctor`
-//! and `export`. Each handler parses its arguments, calls `rbd-core` (under
+//! `release`, the `gate_*` and `wisp_*` families, memories, `sync`, `doctor`,
+//! `export` and the molecule tools (`mol_pour`, `mol_show`, `mol_current`,
+//! `formula_list`) and the read-only hygiene tools (`stale`, `lint`). Each
+//! handler parses its arguments, calls `rbd-core` (under
 //! the shared or exclusive lock, or directly for the store-taking operations
 //! that lock internally) and returns the CLI's `--json` `data`.
 
+use std::collections::BTreeMap;
+
 use rbd_core::{
-    DoctorOptions, Error, NewIssue, Result, SyncOptions, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
+    DoctorOptions, Error, GateFields, NewIssue, PourRequest, Result, SyncOptions,
+    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
 };
 use rmcp::schemars;
 use schemars::JsonSchema;
@@ -39,6 +44,9 @@ pub struct GateAddArgs {
     pub reason: Option<String>,
     #[serde(rename = "type")]
     pub r#type: Option<String>,
+    pub timeout: Option<String>,
+    #[serde(rename = "await_id")]
+    pub await_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -158,6 +166,38 @@ pub struct ExportArgs {
     pub include_wisps: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolPourArgs {
+    pub name: String,
+    /// Reads that one formula file instead of searching the formula path.
+    pub file: Option<String>,
+    /// Variable name to value: the formula's `{{name}}` placeholders.
+    pub var: Option<BTreeMap<String, String>>,
+    /// Labels applied to the root and every step.
+    pub label: Option<Vec<String>>,
+    /// Refuses when an unfinished molecule already carries this label, and
+    /// also labels the new molecule with it.
+    pub unique_label: Option<String>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolShowArgs {
+    pub id: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolCurrentArgs {
+    pub root: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaListArgs {}
+
 pub fn reopen(state: &ServerState, value: Value) -> Result<Value> {
     let args: ReopenArgs = args::parse(value.as_object())?;
     if args.ids.is_empty() {
@@ -187,13 +227,19 @@ pub fn release(state: &ServerState, value: Value) -> Result<Value> {
 
 pub fn gate_add(state: &ServerState, value: Value) -> Result<Value> {
     let args: GateAddArgs = args::parse(value.as_object())?;
+    let mut fields = GateFields::human();
+    if let Some(type_) = args.r#type {
+        fields.type_ = type_;
+    }
+    fields.timeout = args.timeout;
+    fields.await_id = args.await_id;
     let now = rbd_core::now_rfc3339_millis();
     let gate = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::add_gate(
+        rbd_core::add_gate_fields(
             conn,
             &args.issue,
             args.reason.as_deref(),
-            args.r#type.as_deref().unwrap_or("human"),
+            &fields,
             &state.actor,
             &now,
         )
@@ -476,6 +522,121 @@ fn join_lines(lines: &[String]) -> String {
     text
 }
 
+pub fn mol_pour(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolPourArgs = args::parse(value.as_object())?;
+    let request = PourRequest {
+        name: args.name,
+        file: args.file.map(Into::into),
+        vars: args
+            .var
+            .map(|vars| vars.into_iter().collect())
+            .unwrap_or_default(),
+        labels: args.label.unwrap_or_default(),
+        unique_label: args.unique_label,
+        dry_run: args.dry_run.unwrap_or(false),
+    };
+    let now = rbd_core::now_rfc3339_millis();
+    // A real pour holds the exclusive lock so the `--unique-label` guard
+    // reads the store in the same transaction as the new notes; a dry run
+    // writes nothing, so it runs under the shared lock as the CLI's does.
+    let pour = |conn: &mut _| {
+        rbd_core::mol_pour(
+            conn,
+            &state.workspace.store,
+            &request,
+            &state.workspace.prefix,
+            &state.actor,
+            &now,
+        )
+    };
+    let outcome = if request.dry_run {
+        rbd_core::with_store_read(&state.workspace.data, pour)?
+    } else {
+        rbd_core::with_store_write(&state.workspace.data, pour)?
+    };
+    serialize(&outcome)
+}
+
+pub fn mol_show(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolShowArgs = args::parse(value.as_object())?;
+    let show = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::mol_show(conn, &args.id)
+    })?;
+    serialize(&show)
+}
+
+pub fn mol_current(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolCurrentArgs = args::parse(value.as_object())?;
+    let frames = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::mol_current(conn, args.root.as_deref())
+    })?;
+    serialize(&frames)
+}
+
+pub fn formula_list(state: &ServerState, value: Value) -> Result<Value> {
+    // `FormulaListArgs` has no fields; parsing still rejects unknown keys.
+    args::parse::<FormulaListArgs>(value.as_object())?;
+    let hits = rbd_core::list_formulas(&state.workspace.store)?;
+    serialize(&hits)
+}
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StaleArgs {
+    pub days: Option<i64>,
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+    pub label: Option<crate::args::OneOrMany>,
+    pub label_any: Option<crate::args::OneOrMany>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LintArgs {
+    pub ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
+    pub r#type: Option<String>,
+}
+
+pub fn stale(state: &ServerState, value: Value) -> Result<Value> {
+    let args: StaleArgs = args::parse(value.as_object())?;
+    let filter = rbd_core::StaleFilter {
+        days: args.days.unwrap_or(rbd_core::STALE_DEFAULT_DAYS),
+        status: args.status,
+        limit: args.limit.unwrap_or(rbd_core::STALE_DEFAULT_LIMIT),
+        labels: args
+            .label
+            .map(crate::args::OneOrMany::values)
+            .unwrap_or_default(),
+        label_any: args
+            .label_any
+            .map(crate::args::OneOrMany::values)
+            .unwrap_or_default(),
+    };
+    let now = rbd_core::now_unix_millis();
+    let report = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::stale_issues(conn, &filter, now)
+    })?;
+    serialize(&report)
+}
+
+pub fn lint(state: &ServerState, value: Value) -> Result<Value> {
+    let args: LintArgs = args::parse(value.as_object())?;
+    // The lint rules (and their `lint_sections_<type>` config keys) are read
+    // by `lint` only, so a bad key is exit 6 here and nowhere else (ADR 0019).
+    let config = rbd_core::Config::load(&state.workspace.store)?;
+    let rules = rbd_core::LintRules::from_config(&config)?;
+    let filter = rbd_core::LintFilter {
+        ids: args.ids.unwrap_or_default(),
+        status: args.status,
+        type_: args.r#type,
+    };
+    let report = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::lint_issues(conn, &rules, &filter)
+    })?;
+    serialize(&report)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

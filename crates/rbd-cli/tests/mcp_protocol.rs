@@ -1,44 +1,12 @@
 mod common;
 
-use common::{Fixture, ACTOR_A};
+use common::{call, connect, connect_env, data, Fixture, ACTOR_A};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, GetPromptRequestParams, MetaObject,
     PaginatedRequestParams, ReadResourceRequestParams, RequestMetaObject, Role,
 };
-use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
-use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
-fn mcp_command(
-    f: &Fixture,
-    cwd: &Path,
-    extra: &[&str],
-    env: &[(&str, &str)],
-) -> tokio::process::Command {
-    let mut args: Vec<String> = vec!["mcp".to_string()];
-    args.extend(extra.iter().map(|a| a.to_string()));
-    let env: Vec<(String, String)> = env
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    tokio::process::Command::from(f.rbd_command(&args, cwd, &f.home, &env))
-}
-
-async fn connect_env(
-    f: &Fixture,
-    cwd: &Path,
-    extra: &[&str],
-    env: &[(&str, &str)],
-) -> RunningService<RoleClient, ()> {
-    let transport = TokioChildProcess::new(mcp_command(f, cwd, extra, env)).expect("spawn rbd mcp");
-    ().serve(transport).await.expect("MCP handshake")
-}
-
-async fn connect(f: &Fixture, cwd: &Path, extra: &[&str]) -> RunningService<RoleClient, ()> {
-    connect_env(f, cwd, extra, &[("RBD_ACTOR", ACTOR_A)]).await
-}
 
 fn store(f: &Fixture) -> PathBuf {
     let cwd = f.path("project");
@@ -140,27 +108,6 @@ fn json_flag_is_refused_with_exit_2() {
     let f = Fixture::new("mcp-json-flag").expect("fixture");
     let cwd = store(&f);
     common::run_as(&f, &cwd, &["--json", "mcp"], ACTOR_A).failed(2);
-}
-
-async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
-    let mut params = CallToolRequestParams::new(name.to_string());
-    if let Value::Object(map) = args {
-        params = params.with_arguments(map);
-    }
-    client.call_tool(params).await.expect("tools/call")
-}
-
-fn data(result: &CallToolResult) -> Value {
-    assert_eq!(
-        result.is_error,
-        Some(false),
-        "tool error: {:?}",
-        result.structured_content
-    );
-    result
-        .structured_content
-        .clone()
-        .expect("structuredContent")
 }
 
 /// The `items` array of a paged read tool result.
@@ -414,7 +361,7 @@ const VISIBLE: [&str; 14] = [
     "discover_tools",
     "get_tool_info",
 ];
-const HIDDEN: [&str; 19] = [
+const HIDDEN: [&str; 25] = [
     "reopen",
     "release",
     "gate_add",
@@ -434,8 +381,14 @@ const HIDDEN: [&str; 19] = [
     "sync",
     "doctor",
     "export",
+    "mol_pour",
+    "mol_show",
+    "mol_current",
+    "formula_list",
+    "stale",
+    "lint",
 ];
-const READ_ONLY_TOOLS: [&str; 14] = [
+const READ_ONLY_TOOLS: [&str; 19] = [
     "ready",
     "blocked",
     "list",
@@ -450,6 +403,11 @@ const READ_ONLY_TOOLS: [&str; 14] = [
     "recall",
     "memories",
     "export",
+    "mol_show",
+    "mol_current",
+    "formula_list",
+    "stale",
+    "lint",
 ];
 const DESTRUCTIVE_TOOLS: [&str; 4] = ["forget", "wisp_delete", "wisp_gc", "doctor"];
 
@@ -511,7 +469,7 @@ async fn initial_tools_list_is_the_fourteen_with_annotations() {
 }
 
 #[tokio::test]
-async fn include_hidden_lists_all_thirty_three() {
+async fn include_hidden_lists_all_thirty_seven() {
     let f = Fixture::new("mcp-tool-list-all").expect("fixture");
     let cwd = store(&f);
     let client = connect(&f, &cwd, &[]).await;
@@ -522,7 +480,7 @@ async fn include_hidden_lists_all_thirty_three() {
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
     let all: Vec<&str> = VISIBLE.iter().chain(HIDDEN.iter()).copied().collect();
     assert_eq!(names, all);
-    assert_eq!(names.len(), 33);
+    assert_eq!(names.len(), 39);
     assert_annotations(&list.tools);
     client.cancel().await.expect("cancel");
 }
@@ -1254,6 +1212,75 @@ async fn gate_wisp_and_memory_tools_work_over_mcp() {
 }
 
 #[tokio::test]
+async fn gate_add_takes_type_timeout_and_await_id() {
+    let f = Fixture::new("mcp-gate-add-types").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Typed gates", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let timer = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "type": "timer", "timeout": "30m"}),
+        )
+        .await,
+    );
+    assert_eq!(timer["type"], json!("timer"), "{timer}");
+    assert_eq!(timer["timeout"], json!("30m"), "{timer}");
+    assert!(timer["await_id"].is_null(), "{timer}");
+    assert_eq!(timer["issue"], json!(id), "{timer}");
+    assert!(timer.get("blocks").is_none(), "{timer}");
+
+    // The schema advertises the two new optional fields.
+    let info = data(&call(&client, "get_tool_info", json!({"name": "gate_add"})).await);
+    for key in ["type", "timeout", "await_id"] {
+        assert!(
+            info["input_schema"]["properties"][key].is_object(),
+            "{info}"
+        );
+    }
+
+    let run = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "type": "gh:run", "await_id": "1700000"}),
+        )
+        .await,
+    );
+    assert_eq!(run["type"], json!("gh:run"), "{run}");
+    assert_eq!(run["await_id"], json!("1700000"), "{run}");
+    assert!(run["timeout"].is_null(), "{run}");
+    assert_eq!(run["issue"], json!(id), "{run}");
+    assert!(run.get("blocks").is_none(), "{run}");
+
+    // A bad combination is the CLI's usage error, and nothing is written.
+    let refused = call(&client, "gate_add", json!({"issue": id, "type": "timer"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("timeout"),
+        "{body}"
+    );
+    let cli = common::run_as(&f, &cwd, &["gate", "add", &id, "--type", "timer"], ACTOR_A);
+    cli.failed(2);
+    assert_eq!(body["message"], json!(cli.error_message()), "{body}");
+
+    let listed = data(&call(&client, "gate_list", json!({"issue": id, "all": true})).await);
+    assert_eq!(
+        listed["value"].as_array().expect("value").len(),
+        2,
+        "the refused gate was not written: {listed}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn destructive_tools_require_confirm() {
     let f = Fixture::new("mcp-confirm").expect("fixture");
     let cwd = store(&f);
@@ -1549,7 +1576,7 @@ async fn server_write_waits_for_a_short_lock() {
 /// The four issue-type arguments carry the eight types of `rbd_core::TYPES`
 /// as a JSON Schema `enum` on the `type` property, taken from that one list.
 #[tokio::test]
-async fn type_enum_lists_the_eight_types() {
+async fn type_enum_lists_every_issue_type() {
     let f = Fixture::new("mcp-type-enum").expect("fixture");
     let cwd = store(&f);
     let client = connect(&f, &cwd, &[]).await;
@@ -1557,7 +1584,7 @@ async fn type_enum_lists_the_eight_types() {
         .list_tools(Some(include_hidden_params()))
         .await
         .expect("tools/list with include_hidden");
-    let eight: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
+    let types: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
     for name in ["create", "update", "list", "wisp_create"] {
         let tool = list
             .tools
@@ -1568,7 +1595,7 @@ async fn type_enum_lists_the_eight_types() {
         let type_schema = &schema["inputSchema"]["properties"]["type"];
         assert_eq!(
             type_schema["enum"],
-            Value::Array(eight.clone()),
+            Value::Array(types.clone()),
             "{name}: inputSchema.properties.type.enum is {type_schema}"
         );
         assert_eq!(type_schema["type"], "string", "{name}: {type_schema}");

@@ -3,19 +3,47 @@
 //! clones at once merges through the driver's Gate status group
 //! (`docs/design/sync.md` 2.1 rule 3): `state` and `checked_at` move together,
 //! so both sides resolving the same pending gate to `passed` converge with the
-//! later clock's `checked_at` and no conflict record.
+//! later clock's `checked_at` and no conflict record. A gate's `type`,
+//! `timeout` and `await_id` (ADR 0020) are plain scalars beside that status
+//! group, so two clones changing them on the same gate merge by the later note
+//! clock, one `field` record each, and both converge with validation clean.
 
 mod common;
 
 use common::*;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
-use rbd_core::read_conflicts;
+use rbd_core::{read_conflicts, read_note, render_note, Note, Prop};
 use serde_json::Value;
 
+/// The note path of a Gate.
+fn gate_rel(id: &str) -> String {
+    format!("Gate/{id}.md")
+}
+
+/// Rewrite one note in a clone's data work tree through relate (read, edit the
+/// properties, render) and commit it with git, so the clone's next sync hands
+/// git the rewritten note on top of the shared base.
+fn rewrite_note(
+    f: &Fixture,
+    data: &Path,
+    rel: &str,
+    message: &str,
+    edit: impl FnOnce(&mut BTreeMap<String, Prop>),
+) {
+    let path = data.join(rel);
+    let mut note: Note = read_note(&path, Path::new(rel)).expect("read the note");
+    edit(&mut note.props);
+    let bytes = render_note(&note).expect("render the note");
+    std::fs::write(&path, bytes).expect("write the note");
+    f.git(data, &["add", rel]).expect("stage the note");
+    f.git(data, &["commit", "-q", "-m", message])
+        .expect("commit the note");
+}
 /// The ids of `show --json`'s inbound `GATES` edges for one issue.
 fn gate_edges(f: &Fixture, cwd: &Path, issue: &str) -> Vec<Value> {
     show(f, cwd, issue)["edges"]["GATES"]["in"]
@@ -187,4 +215,207 @@ fn both_clones_resolving_the_same_gate_converge_without_a_conflict_record() {
             "{name}: resolving the same gate on both sides records no conflict: {records:?}"
         );
     }
+}
+
+#[test]
+fn typed_gates_sync_and_merge_across_clones() {
+    let f = Fixture::new("sync-gates-typed").expect("fixture");
+    let c = two_clones(&f, "gates-typed");
+    let issue = create_issue(&f, &c.a, "Typed gate work", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A adds a timer gate carrying a timeout; B adds a gh:pr gate carrying an
+    // await_id on the same issue, so each clone's next sync takes in the gate
+    // the other added.
+    let run = run_as(
+        &f,
+        &c.a,
+        &[
+            "--json",
+            "gate",
+            "add",
+            &issue,
+            "--type",
+            "timer",
+            "--timeout",
+            "30m",
+        ],
+        ACTOR_A,
+    );
+    run.ok();
+    let timer = run.json()["data"].clone();
+    let timer_id = timer["id"].as_str().expect("the timer gate id").to_string();
+    assert_eq!(timer["issue"], issue.as_str());
+    assert_eq!(timer["type"], "timer");
+    assert_eq!(timer["timeout"], "30m");
+    assert_eq!(timer["await_id"], Value::Null);
+
+    let run = run_as(
+        &f,
+        &c.b,
+        &[
+            "--json",
+            "gate",
+            "add",
+            &issue,
+            "--type",
+            "gh:pr",
+            "--await-id",
+            "42",
+        ],
+        ACTOR_B,
+    );
+    run.ok();
+    let pr = run.json()["data"].clone();
+    let pr_id = pr["id"].as_str().expect("the gh:pr gate id").to_string();
+    assert_eq!(pr["issue"], issue.as_str());
+    assert_eq!(pr["type"], "gh:pr");
+    assert_eq!(pr["await_id"], "42");
+    assert_eq!(pr["timeout"], Value::Null);
+    assert_ne!(timer_id, pr_id, "two gates on one issue have two ids");
+
+    // A publishes first, B merges A's gate in and publishes, A catches up.
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+    sync_ok(&f, &c.a, ACTOR_A);
+
+    // A's `gate list --json` shows both typed gates with their fields.
+    let listed = gate_list(&f, &c.a, &[]);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let timer_listed = listed
+        .iter()
+        .find(|gate| gate["id"] == timer_id.as_str())
+        .unwrap_or_else(|| panic!("the timer gate in A's list: {listed:?}"));
+    assert_eq!(timer_listed, &timer);
+    let pr_listed = listed
+        .iter()
+        .find(|gate| gate["id"] == pr_id.as_str())
+        .unwrap_or_else(|| panic!("the gh:pr gate in A's list: {listed:?}"));
+    assert_eq!(pr_listed, &pr);
+
+    // Both clones now change the same timer gate: A to a gh:pr gate with a
+    // 15m timeout and await_id "10" on the later note clock, B to a gh:run
+    // gate with a 45m timeout and await_id "7" on the earlier one. `type`,
+    // `timeout` and `await_id` are plain scalars (sync.md rules 5 and 7), not
+    // a group: the later clock wins each field and each difference is one
+    // `field` record.
+    let clock_b = "2026-12-30T00:00:00.001Z";
+    let clock_a = "2026-12-30T00:00:00.002Z";
+    let rel = gate_rel(&timer_id);
+    rewrite_note(&f, &c.data_b, &rel, "B changes the gate", |props| {
+        props.insert("type".to_string(), Prop::Text("gh:run".to_string()));
+        props.insert("timeout".to_string(), Prop::Text("45m".to_string()));
+        props.insert("await_id".to_string(), Prop::Text("7".to_string()));
+        props.insert("updated_at".to_string(), Prop::Text(clock_b.to_string()));
+    });
+    rewrite_note(&f, &c.data_a, &rel, "A changes the gate", |props| {
+        props.insert("type".to_string(), Prop::Text("gh:pr".to_string()));
+        props.insert("timeout".to_string(), Prop::Text("15m".to_string()));
+        props.insert("await_id".to_string(), Prop::Text("10".to_string()));
+        props.insert("updated_at".to_string(), Prop::Text(clock_a.to_string()));
+    });
+
+    // B publishes its note first; A merges it through the driver, validation
+    // fixes nothing, and B catches up.
+    let b_sync = run_as(&f, &c.b, &["--json", "sync"], ACTOR_B);
+    b_sync.ok();
+    assert_eq!(b_sync.json()["data"]["fixes"], 0, "{}", b_sync.stdout);
+    let a_sync = run_as(&f, &c.a, &["--json", "sync"], ACTOR_A);
+    a_sync.ok();
+    let a_summary = a_sync.json()["data"].clone();
+    assert_eq!(
+        a_summary["fixes"], 0,
+        "validation fixes nothing: {a_summary}"
+    );
+    assert_eq!(
+        a_summary["merged"], 3,
+        "one field conflict per changed scalar: {a_summary}"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+    sync_ok(&f, &c.a, ACTOR_A);
+    c.assert_converged(&f, "typed gates across two clones");
+
+    // Both clones agree on the merged gate: the later clock's value in each of
+    // the three plain scalars, `state` untouched, and the gh:pr gate still
+    // beside it. The merged note holds a combination `gate add` would have
+    // refused (a gh:pr gate with a timeout); it still reads, holds and
+    // resolves, and validation accepted it.
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let gates = gate_list(&f, cwd, &[]);
+        assert_eq!(gates.len(), 2, "{name}: {gates:?}");
+        let merged_gate = gates
+            .iter()
+            .find(|gate| gate["id"] == timer_id.as_str())
+            .unwrap_or_else(|| panic!("{name}: the merged gate: {gates:?}"));
+        assert_eq!(merged_gate["type"], "gh:pr", "{name}: {merged_gate}");
+        assert_eq!(merged_gate["state"], "pending", "{name}: {merged_gate}");
+        assert_eq!(
+            merged_gate["timeout"], "15m",
+            "{name}: the later clock's timeout wins"
+        );
+        assert_eq!(
+            merged_gate["await_id"], "10",
+            "{name}: the later clock's await_id wins"
+        );
+        assert_eq!(
+            merged_gate["checked_at"],
+            Value::Null,
+            "{name}: {merged_gate}"
+        );
+        let pr_gate = gates
+            .iter()
+            .find(|gate| gate["id"] == pr_id.as_str())
+            .unwrap_or_else(|| panic!("{name}: the gh:pr gate: {gates:?}"));
+        assert_eq!(pr_gate["type"], "gh:pr", "{name}: {pr_gate}");
+        assert_eq!(pr_gate["await_id"], "42", "{name}: {pr_gate}");
+        assert_eq!(pr_gate["timeout"], Value::Null, "{name}: {pr_gate}");
+    }
+
+    // Only the side that merged records the three field conflicts; B
+    // fast-forwarded.
+    let records = read_conflicts(&c.store_a).expect("the conflict records");
+    let mut fields: Vec<(String, Value, Value)> = records
+        .iter()
+        .map(|record| {
+            assert_eq!(record.kind, "field", "{record:?}");
+            assert_eq!(record.id, timer_id, "{record:?}");
+            assert_eq!(record.detail["clocks"]["ours"], clock_a, "{record:?}");
+            assert_eq!(record.detail["clocks"]["theirs"], clock_b, "{record:?}");
+            assert_eq!(record.actor, ACTOR_A, "{record:?}");
+            assert_eq!(record.sync, "", "a driver record carries no sync sha");
+            (
+                record.field.clone().unwrap_or_default(),
+                record.kept.clone(),
+                record.lost.clone(),
+            )
+        })
+        .collect();
+    fields.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        fields,
+        vec![
+            (
+                "await_id".to_string(),
+                serde_json::json!("10"),
+                serde_json::json!("7")
+            ),
+            (
+                "timeout".to_string(),
+                serde_json::json!("15m"),
+                serde_json::json!("45m")
+            ),
+            (
+                "type".to_string(),
+                serde_json::json!("gh:pr"),
+                serde_json::json!("gh:run")
+            ),
+        ],
+        "{records:?}"
+    );
+    let b_records = read_conflicts(&c.store_b).expect("the conflict records");
+    assert!(
+        b_records.is_empty(),
+        "B fast-forwards: no records of its own: {b_records:?}"
+    );
 }

@@ -1,27 +1,28 @@
-//! Issue types widened to the eight of ADR 0016: the one `TYPES` list, every
-//! listed type accepted by `create`, and anything else refused as a usage
-//! error (exit 2).
+//! Issue types widened to the eight of ADR 0016 plus `molecule` (ADR 0018):
+//! the one `TYPES` list, every listed type accepted by `create`, and anything
+//! else refused as a usage error (exit 2).
 mod common;
 
 use common::temp_data;
 use rbd_core::{create_issue, update_issue, with_store_write, Error, IssueUpdate, NewIssue, TYPES};
 const AT: &str = "2026-12-29T12:00:00.000Z";
 
-/// The eight types `TYPES` must name, in the documented order.
-const EIGHT: &[&str] = &[
-    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+/// The types `TYPES` must name, in the documented order: the eight of
+/// ADR 0016 and `molecule` (ADR 0018) last.
+const ALL_TYPES: &[&str] = &[
+    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
 ];
 
 #[test]
-fn all_eight_types_are_accepted() {
-    assert_eq!(TYPES, EIGHT);
+fn every_listed_type_is_accepted() {
+    assert_eq!(TYPES, ALL_TYPES);
 }
 
 #[test]
 fn create_accepts_every_listed_type() {
     let data = temp_data("create");
     with_store_write(&data, |conn| {
-        for type_ in EIGHT {
+        for type_ in ALL_TYPES {
             let new = NewIssue {
                 title: format!("a {type_}"),
                 type_: Some((*type_).to_string()),
@@ -51,7 +52,7 @@ fn update_accepts_every_listed_type() {
             AT,
         )?
         .id;
-        for type_ in EIGHT {
+        for type_ in ALL_TYPES {
             let update = IssueUpdate {
                 id: id.clone(),
                 type_: Some((*type_).to_string()),
@@ -72,18 +73,18 @@ fn unknown_type_is_usage_exit_2() {
     let err = with_store_write(&data, |conn| {
         let new = NewIssue {
             title: "T".to_string(),
-            type_: Some("molecule".to_string()),
+            type_: Some("milestone".to_string()),
             ..NewIssue::default()
         };
         create_issue(conn, &new, "rbd", "tester", AT)
     })
-    .expect_err("molecule is not a type yet");
+    .expect_err("milestone is not a type");
     assert!(matches!(err, Error::Usage(_)), "{err:?}");
     assert_eq!(err.exit_code(), 2);
     assert!(
         err.message()
-            .contains("task, bug, feature, epic, chore, decision, spike, story"),
-        "the message names the eight types: {}",
+            .contains("task, bug, feature, epic, chore, decision, spike, story, molecule"),
+        "the message names every type: {}",
         err.message()
     );
     let _ = std::fs::remove_dir_all(&data);

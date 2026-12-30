@@ -643,3 +643,75 @@ fn export_lines_carry_metadata() {
         "the gate line carries metadata: {raw_gate}"
     );
 }
+
+#[test]
+fn export_gate_line_carries_timeout_and_await_id() {
+    // ADR 0020: a gate line carries `timeout` and `await_id` after `reason`,
+    // null when unset, so a typed gate exports what `gate add` stored.
+    let (f, cwd) = store("export-gate-fields");
+    let issue = common::create_issue(&f, &cwd, "Typed gates", "ada");
+
+    let timer = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "gate",
+            "add",
+            &issue,
+            "--type",
+            "timer",
+            "--timeout",
+            "30m",
+        ],
+        "ada",
+    );
+    timer.ok();
+    let timer_id = timer.json()["data"]["id"]
+        .as_str()
+        .expect("the timer gate id")
+        .to_string();
+    let human = run_as(
+        &f,
+        &cwd,
+        &["--json", "gate", "add", &issue, "--type", "human"],
+        "ada",
+    );
+    human.ok();
+    let human_id = human.json()["data"]["id"]
+        .as_str()
+        .expect("the human gate id")
+        .to_string();
+
+    let run = run_as(&f, &cwd, &["export"], "ada");
+    run.ok();
+    let gates: BTreeMap<String, serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .filter(|value: &serde_json::Value| value["kind"] == "gate")
+        .map(|value| (value["id"].as_str().expect("gate id").to_string(), value))
+        .collect();
+    assert_eq!(gates.len(), 2, "{gates:?}");
+
+    let timer_line = &gates[&timer_id];
+    assert_eq!(timer_line["type"], "timer", "{timer_line}");
+    assert_eq!(timer_line["timeout"], "30m", "{timer_line}");
+    assert!(timer_line["await_id"].is_null(), "{timer_line}");
+    let human_line = &gates[&human_id];
+    assert_eq!(human_line["type"], "human", "{human_line}");
+    assert!(human_line["timeout"].is_null(), "{human_line}");
+    assert!(human_line["await_id"].is_null(), "{human_line}");
+
+    // The two fields sit after `reason` and before `checked_at`.
+    let raw_timer = run
+        .stdout
+        .lines()
+        .find(|line| line.contains(&timer_id))
+        .expect("the timer gate line");
+    assert!(
+        raw_timer
+            .contains("\"reason\":null,\"timeout\":\"30m\",\"await_id\":null,\"checked_at\":null"),
+        "timeout and await_id follow reason: {raw_timer}"
+    );
+}

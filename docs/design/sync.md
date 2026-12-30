@@ -35,6 +35,7 @@ Notation: for a property `p`, `o`, `a`, `b` are the base, ours (`%A`) and theirs
    - status group: `status`, `closed_at`, `close_reason` (Issue); `state`, `checked_at` (Gate). The group is taken from the side chosen by rule 2 applied to `status` / `state`.
    - claim group: `claimed_by`, `claimed_at` (2.2).
    A group is compared whole: rule 1 applies to the group first (equal on both sides, or changed on one side only); otherwise rule 2 picks the side for the whole group — the later note clock, and on equal clocks the larger group order with the deciding key first.
+   A Gate's `type`, `timeout` and `await_id` are plain scalars under rules 5 and 7, the status group stays `state`/`checked_at`; after an id collision, or a merge where both sides changed the fields, a merged gate can hold a combination `gate add` would have refused (for example `type: human` with a `timeout`); it still holds and resolves, and the `id_collision` record names both originals.
 4. `updated_at` is the clock of the merge and is never a conflict: result is `max(a, b)`.
 5. Everything else on every label is a plain scalar: Issue `title`, `priority`, `type`, `assignee`, `created_at`... except the immutable ones below. Body sections (`description`, `design`, `acceptance`, `notes`) and Memory text follow rule 2 per section.
 6. Immutable properties (`name`, `created_at`, `created_by`, the label): equal on both sides except in an add/add (2.4).

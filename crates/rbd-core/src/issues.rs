@@ -25,17 +25,22 @@ pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "closed", "def
 /// `blocked` is computed from edges rather than set.
 pub const UPDATABLE_STATUSES: &[&str] = &["open", "in_progress", "deferred"];
 
-/// Every issue type, in the documented order (ADR 0016). The CLI's `--type`
-/// filter, `update`, `wisp create` and the MCP schemas all read this one list.
-/// `convert-from-bd` keeps its own frozen five (`BD_KEPT_TYPES` in
-/// `crates/rbd-core/src/convert/mapping.rs`) so its output does not change
-/// when this list grows.
+/// Every issue type, in the documented order (ADR 0016, then `molecule` from
+/// ADR 0018). The CLI's `--type` filter, `update`, `wisp create` and the MCP
+/// schemas all read this one list. `convert-from-bd` keeps its own frozen
+/// five (`BD_KEPT_TYPES` in `crates/rbd-core/src/convert/mapping.rs`) so its
+/// output does not change when this list grows.
 pub const TYPES: &[&str] = &[
-    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
 ];
 
+/// The type of a molecule's root (ADR 0018): a container, never in `ready`,
+/// never in `blocked` and never claimable. A step is an ordinary issue whose
+/// parent is an issue of this type.
+pub const MOLECULE_TYPE: &str = "molecule";
+
 /// [`TYPES`] as an English list for `--type` help text: `task, bug, … or
-/// story`. The CLI's help strings are built from this, so a type added to
+/// molecule`. The CLI's help strings are built from this, so a type added to
 /// `TYPES` needs no other front-end change.
 pub fn types_help() -> String {
     match TYPES.split_last() {
@@ -245,6 +250,10 @@ pub struct ListFilter {
     /// Merge wisp rows into the listing. A wisp row carries `wisp: true`, no
     /// parent and no blockers, and the whole filter applies to it.
     pub include_wisps: bool,
+    /// Drop molecule steps (ADR 0022): an issue with any `PARENT_OF` parent of
+    /// type `molecule`. Display filter only, so an excluded step still blocks,
+    /// and applied before `limit` so `--limit` counts the rows left.
+    pub exclude_molecule_steps: bool,
     pub limit: Option<usize>,
 }
 
@@ -572,6 +581,32 @@ pub(crate) fn create_note(conn: &mut Connection, note: &NewNote<'_>) -> Result<(
     Ok(())
 }
 
+/// Insert one stored edge `from -[label]-> to` with the `created_at` and
+/// `created_by` properties every stored edge carries (`dep_add`, `mol pour`).
+pub(crate) fn create_edge(
+    conn: &mut Connection,
+    label: &str,
+    from: &str,
+    to: &str,
+    actor: &str,
+    now: &str,
+) -> Result<()> {
+    run(
+        conn,
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $now, created_by: $actor}}]->(b)"
+        ),
+        params(&[
+            ("from", text(from)),
+            ("to", text(to)),
+            ("now", text(now)),
+            ("actor", text(actor)),
+        ]),
+    )?;
+    Ok(())
+}
+
 /// Create a new issue and return its digest. All reads (existence of the
 /// parent, the issue count, collisions) and the write happen in the caller's
 /// one transaction, so the uniqueness check cannot race the create.
@@ -825,7 +860,7 @@ fn edge_ref(row: &[Value]) -> EdgeRef {
 /// Split every label filter value on `,`, keeping each piece verbatim; a
 /// piece that is empty or whitespace-only is a usage error. `--label` is AND
 /// and `--label-any` is OR, and a comma inside a value means the same in both.
-fn label_values(values: &[String]) -> Result<Vec<String>> {
+pub(crate) fn label_values(values: &[String]) -> Result<Vec<String>> {
     let mut pieces = Vec::new();
     for value in values {
         for piece in value.split(',') {
@@ -841,7 +876,7 @@ fn label_values(values: &[String]) -> Result<Vec<String>> {
 /// Every one of the AND labels is present and, when the OR list is
 /// non-empty, so is at least one of those. Exact, case-sensitive, and never
 /// trimmed.
-fn labels_match(labels: &[String], all_of: &[String], any_of: &[String]) -> bool {
+pub(crate) fn labels_match(labels: &[String], all_of: &[String], any_of: &[String]) -> bool {
     let present = |wanted: &String| labels.iter().any(|value| value == wanted);
     all_of.iter().all(present) && (any_of.is_empty() || any_of.iter().any(present))
 }
@@ -880,6 +915,30 @@ fn digest_matches(
     labels_match(&digest.labels, all_of, any_of)
 }
 
+/// The listing query shared by `list_issues` and `stale_issues`: the columns
+/// [`digest_from_list_row`] reads, in order — id, title, status, priority,
+/// type, assignee, created_at, labels, updated_at.
+pub(crate) const LIST_QUERY: &str = "MATCH (i:Issue) RETURN i.name, i.title, i.status, \
+     i.priority, i.type, i.assignee, i.created_at, i.labels, i.updated_at";
+
+/// Build one digest from a row of [`LIST_QUERY`], leaving `parent` and
+/// `blocked_by` empty for the caller to fill.
+pub(crate) fn digest_from_list_row(row: &[Value]) -> Digest {
+    Digest {
+        id: row.first().and_then(opt_str).unwrap_or_default(),
+        title: row.get(1).and_then(opt_str).unwrap_or_default(),
+        status: row.get(2).and_then(opt_str).unwrap_or_default(),
+        priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+        type_: row.get(4).and_then(opt_str).unwrap_or_default(),
+        assignee: row.get(5).and_then(opt_str),
+        parent: None,
+        blocked_by: Vec::new(),
+        labels: sorted_labels(row, 7),
+        updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
+        wisp: false,
+    }
+}
+
 /// List issue digests with the filters, in a deterministic order: priority,
 /// then `created_at`, then id. Closed issues are excluded unless the filter
 /// names a status or sets `all`. With `include_wisps`, wisp rows merge into the
@@ -905,31 +964,27 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     // error even when no row matches.
     let all_of = label_values(&filter.labels)?;
     let any_of = label_values(&filter.label_any)?;
+    // The molecule-step exclusion is structural (ADR 0022): the ids of every
+    // issue with any PARENT_OF parent of type `molecule`, in one query for the
+    // whole call rather than per row. It is display-only: readiness, `blocked`
+    // and `stats` read the graph, not this listing.
+    let molecule_steps: BTreeSet<String> = if filter.exclude_molecule_steps {
+        molecule_step_ids(conn)?
+    } else {
+        BTreeSet::new()
+    };
 
-    let rows = run(
-        conn,
-        "MATCH (i:Issue) RETURN i.name, i.title, i.status, i.priority, i.type, \
-         i.assignee, i.created_at, i.labels, i.updated_at",
-        BTreeMap::new(),
-    )?;
+    let rows = run(conn, LIST_QUERY, BTreeMap::new())?;
 
     let mut picked: Vec<(i64, String, Digest)> = Vec::new();
     for row in &rows.rows {
-        let labels = sorted_labels(row, 7);
+        // The listing query's column order: 6 is `created_at`, inside the
+        // digest at index 7.
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
-        let digest = Digest {
-            id: row.first().and_then(opt_str).unwrap_or_default(),
-            title: row.get(1).and_then(opt_str).unwrap_or_default(),
-            status: row.get(2).and_then(opt_str).unwrap_or_default(),
-            priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
-            type_: row.get(4).and_then(opt_str).unwrap_or_default(),
-            assignee: row.get(5).and_then(opt_str),
-            parent: None,
-            blocked_by: Vec::new(),
-            labels,
-            updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
-            wisp: false,
-        };
+        let digest = digest_from_list_row(row);
+        if filter.exclude_molecule_steps && molecule_steps.contains(&digest.id) {
+            continue;
+        }
         if digest_matches(&digest, filter, &all_of, &any_of) {
             picked.push((digest.priority, created_at, digest));
         }
@@ -961,8 +1016,28 @@ pub fn list_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Dig
     Ok(digests)
 }
 
+/// The ids of every molecule step: a child with any `PARENT_OF` parent of type
+/// `molecule` (ADR 0022). One hop only, so a child of a step is not a step, and
+/// every parent edge counts, so a child a merge left with two parents is a step
+/// when either parent is a molecule.
+fn molecule_step_ids(conn: &mut Connection) -> Result<BTreeSet<String>> {
+    let rows = run(
+        conn,
+        "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) WHERE p.type = 'molecule' \
+         RETURN DISTINCT c.name",
+        BTreeMap::new(),
+    )?;
+    let mut steps = BTreeSet::new();
+    for row in &rows.rows {
+        if let Some(id) = row.first().and_then(opt_str) {
+            steps.insert(id);
+        }
+    }
+    Ok(steps)
+}
+
 /// Every `PARENT_OF` edge as child id → parent id.
-fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
+pub(crate) fn parent_map(conn: &mut Connection) -> Result<BTreeMap<String, String>> {
     let rows = run(
         conn,
         "MATCH (p:Issue)-[:PARENT_OF]->(c:Issue) RETURN c.name, p.name",
@@ -1786,6 +1861,56 @@ pub(crate) fn read_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         updated_at: row.get(6).and_then(opt_str).unwrap_or_default(),
         wisp: false,
     })
+}
+
+/// Digests for a batch of issue ids: one row query for the whole set plus one
+/// `parent_map` and one `blocked_by_map` for the graph, instead of the two
+/// whole-store scans per id that calling [`read_digest`] in a loop costs. A
+/// missing id is `Error::NotFound` (exit 3), as `read_digest` gives.
+pub(crate) fn read_digests(
+    conn: &mut Connection,
+    ids: &[String],
+) -> Result<BTreeMap<String, Digest>> {
+    let mut digests: BTreeMap<String, Digest> = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(digests);
+    }
+    let rows = run(
+        conn,
+        "MATCH (i:Issue) WHERE i.name IN $ids RETURN i.name, i.title, i.status, \
+         i.priority, i.type, i.assignee, i.labels, i.updated_at",
+        params(&[("ids", Value::List(Arc::new(texts(ids))))]),
+    )?;
+    let parents = parent_map(conn)?;
+    let blocked_by = crate::readiness::blocked_by_map(conn)?;
+    for row in &rows.rows {
+        let id = row.first().and_then(opt_str).unwrap_or_default();
+        digests.insert(
+            id.clone(),
+            Digest {
+                parent: parents.get(&id).cloned(),
+                blocked_by: blocked_by.get(&id).cloned().unwrap_or_default(),
+                id,
+                title: row.get(1).and_then(opt_str).unwrap_or_default(),
+                status: row.get(2).and_then(opt_str).unwrap_or_default(),
+                priority: row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY),
+                type_: row
+                    .get(4)
+                    .and_then(opt_str)
+                    .unwrap_or_else(|| DEFAULT_TYPE.to_string()),
+                assignee: row.get(5).and_then(opt_str),
+                labels: sorted_labels(row, 6),
+                updated_at: row.get(7).and_then(opt_str).unwrap_or_default(),
+                wisp: false,
+            },
+        );
+    }
+    for id in ids {
+        if !digests.contains_key(id) {
+            return Err(Error::NotFound(format!("issue {id} not found")));
+        }
+    }
+    Ok(digests)
 }
 
 pub(crate) fn texts(values: &[String]) -> Vec<Value> {

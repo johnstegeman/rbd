@@ -8,6 +8,70 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Added
 
+- Gate types beyond human (ADR 0020): `rbd gate add` takes `--type human|timer|gh:run|gh:pr`
+  (default `human`), `--timeout <duration>` and `--await-id <text>`, stores what is set on
+  the `Gate` note and prints it in `gate list` (`timeout=<dur>` bare, then a JSON-quoted
+  `await_id=`, only when set) and in the `gate add`, `gate list` and `gate resolve` JSON
+  (`timeout` and `await_id` after `reason`, null when unset; `issue`, no `blocks` field and
+  no `gate show`). A human gate refuses both; a timer needs `timeout` (segments of `s`, `m`,
+  `h` or `d`, stored as typed) and refuses `await_id`; `gh:run` and `gh:pr` need `await_id`
+  (1 to 256 bytes, no control characters, stored as typed) and refuse `timeout`; any refusal
+  is exit 2. Formulas allow `type`, `timeout` and `await_id` in `[steps.gate]` as literals,
+  validated by the same rules and exit 6 naming the step; `mol pour` creates the gate with
+  them. Nothing evaluates a gate: readiness, the close guard and time are unchanged and there
+  is no `gate check` or `gh` call. `type`, `timeout` and `await_id` merge as plain Gate
+  scalars; `export` gate lines carry both fields and the MCP `gate_add` tool takes them. The
+  initial MCP `tools/list` still measures 9,425 serialized characters, within the
+  12,000-character budget of ADR 0012.
+
+- `rbd stale [--days/-d n] [--status/-s s] [--limit/-n n] [--label l]... [--label-any l]...`
+  and `rbd lint [ids...] [--status s] [--type t]` (ADR 0019): read-only hygiene queries
+  under the shared lock, both exiting 0 on findings. `stale` lists issues whose stored
+  `updated_at` is at least N days old (default 30, boundary inclusive; `--days` or `--limit`
+  below 1 is exit 2) with a default limit of 50: `open`, `in_progress` and `blocked` by
+  default, `deferred` only with `--status deferred`, closed issues, wisps and gates never
+  (`--status closed` is exit 2); rows are the `list` digest plus `days_stale`, oldest first
+  with the id as tie-break, and an untimed row sorts first with `days_stale` null; `--json`
+  data `{days, status, limit, total, issues}` (`status` null on the default set, `total`
+  before the limit). `lint` reports issues missing a required section: with ids, exactly
+  those (unknown id exit 3, wisp id exit 6 naming it, in the given order); without ids, open
+  issues in `list` order (`--status all` for every status, or one status; `--type`). The
+  built-in rule requires a non-empty `acceptance` on `task`, `bug`, `feature`, `epic`,
+  `story`, `spike` and `decision` (none on `chore` and `molecule`); `config.yaml` adds
+  sections per type with flat keys `lint_sections_<type>` holding a comma list of
+  `description`, `design`, `acceptance` and `notes`, additive only and read by `lint` alone
+  (CLI and MCP), so a bad key is exit 6
+  naming the key from `lint` only and every other command ignores it; `--json` data
+  `{total, issues, checked, results: [{id, title, type, missing, warnings}]}`.
+  The MCP server adds hidden tools `stale` and `lint` behind `discover_tools`; the initial
+  `tools/list` still measures 9,425 serialized characters, within the 12,000-character budget
+  of ADR 0012.
+
+- Molecules and formulas (ADR 0018): `rbd mol pour <name> [--file p] [--var k=v]...
+  [--label l]... [--unique-label l] [--dry-run]`, `rbd mol show <id>`,
+  `rbd mol current [<root>]`, `rbd ready --mol <id>` and `rbd formula list`; issue type
+  `molecule`. Formulas are strict-subset TOML files (`<name>.formula.toml`) found through
+  `--file`, `RBD_FORMULA_PATH` (`:` on Unix, `;` on Windows), `<store>/formulas/` and
+  `~/.rbd/formulas/`; a name no directory holds is exit 3 (`not_found`) naming every
+  directory searched. `mol pour` builds a root of type `molecule` with dotted step children
+  (`<root>.1`, `.2` in formula order), `step:<key>` labels, `BLOCKS` edges and human gates;
+  `--unique-label L` also labels the new molecule with `L` and refuses with exit 4
+  (`molecule_exists`, details `existing`) when an unfinished molecule already carries it,
+  and the guard is per store only (without the flag there is no guard). `mol current`
+  returns bd's `MoleculeProgress` frame array with an additive `gate` field on each step;
+  `mol show` returns `{root, steps, progress}`, which differs from bd's `{root, issues,
+  dependencies, ...}` subgraph. The MCP server adds hidden tools `mol_pour`, `mol_show`,
+  `mol_current` and `formula_list` and a `mol` parameter on `ready`.
+
+- `rbd list` and `rbd ready` take `--exclude-molecule-steps` (ADR 0022), and the MCP
+  `list` and `ready` tools take `exclude_molecule_steps: boolean`: drop molecule steps — an
+  issue with any `PARENT_OF` parent of type `molecule`, one hop — before `--limit`. The
+  root, a child of a step and wisp rows stay; the flag is display-only (an excluded step still
+  blocks, and `blocked_by` still names it), `blocked` and `stats` have no such flag, and
+  `ready --mol` with it is exit 2 (`usage`, a tool error over MCP). The initial MCP
+  `tools/list` measures 9,425 serialized characters (9,163 before this change), within the
+  12,000-character budget of ADR 0012.
+
 - The issue write path (ADR 0016): `rbd close` refuses an issue held by an open `BLOCKS`
   blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and
   `refused`), and `--force` skips the check and leaves the gates pending; `close` and
@@ -48,7 +112,7 @@ All notable changes to rbd are recorded in this file. The format is based on
 - `rbd close --json` data changes from a bare digest to
   `{"closed": [...], "refused": [...], "warnings": [...]}` (and `rbd reopen --json` to
   `{"reopened": [...], "refused": [...]}`); a refused batch exits 4 with `details`. The
-  initial MCP `tools/list` is 8,940 characters (8,171 before).
+  initial MCP `tools/list` is 9,129 characters (8,940 before).
 - `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
   so test binaries run in parallel; the full suite takes about 2m20s locally instead of 4m.
 - The dev/test Cargo profile carries line-table debug info only, cutting compile, link and

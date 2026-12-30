@@ -793,10 +793,10 @@ fn wisp_list_orders_by_priority_then_created_at_then_id() {
 }
 
 #[test]
-fn wisp_create_accepts_each_of_the_eight_types() {
+fn wisp_create_accepts_every_listed_type() {
     let (f, cwd) = store("wisp-types");
     for type_ in [
-        "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+        "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
     ] {
         let digest = create_wisp_json(&f, &cwd, &[&format!("A {type_} wisp"), "-t", type_], "ada");
         assert_eq!(digest["type"], type_, "{digest}");
@@ -804,11 +804,11 @@ fn wisp_create_accepts_each_of_the_eight_types() {
         assert_eq!(show_wisp(&f, &cwd, id, "ada")["type"], type_);
     }
 
-    // `molecule` is not a type on this path either: exit 2.
+    // A type outside the list is exit 2 on this path too.
     let run = run_as(
         &f,
         &cwd,
-        &["--json", "wisp", "create", "Nope", "-t", "molecule"],
+        &["--json", "wisp", "create", "Nope", "-t", "milestone"],
         "ada",
     );
     run.failed(2);
