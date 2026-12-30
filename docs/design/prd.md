@@ -48,7 +48,7 @@ rbd is a greenfield tool that keeps the good ideas and drops the rest. It is not
   - Being a drop-in replacement for bd, hooks, commands that create or manage worktrees (resolving the right store from any worktree is in scope), backup and compaction commands, raw query surface in v0.
   - Workflow orchestration policy such as routing, scheduling or model choice.
 
-  - Cut from v0.1 (ADR 0013): gh:pr, gh:run, timer and bead gates and `gate check`; formulas, molecules, `stale` and `lint`; general `import` (`convert-from-bd` is added by ADR 0014); Homebrew tap, crates.io publish and signing. Reinstated for pi-rex adoption (2026-12-29): formulas and molecules (ADR 0018), `stale` and `lint` (ADR 0019) and gate types timer, gh:run and gh:pr as stored, caller-resolved gates (ADR 0020); `gate check` and any `gh` dependency stay cut. Other accepted amendments: ADRs 0015 (listing surface), 0016 (close guard, issue types, metadata), 0017 (dashed prefixes) and 0021 (convert-from-bd update).
+  - Cut from v0.1 (ADR 0013): gh:pr, gh:run, timer and bead gates and `gate check`; formulas, molecules (reinstated by ADR 0018), `stale` and `lint`; general `import` (`convert-from-bd` is added by ADR 0014); Homebrew tap, crates.io publish and signing. Reinstated for pi-rex adoption (2026-12-29): formulas and molecules (ADR 0018), `stale` and `lint` (ADR 0019) and gate types timer, gh:run and gh:pr as stored, caller-resolved gates (ADR 0020); `gate check` and any `gh` dependency stay cut. Other accepted amendments: ADRs 0015 (listing surface), 0016 (close guard, issue types, metadata), 0017 (dashed prefixes) and 0021 (convert-from-bd update).
 
 ## **Decisions taken**
 

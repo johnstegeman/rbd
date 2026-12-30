@@ -410,11 +410,15 @@ and `mise run test` skips those tests.
 | Host archive `rbd-0.1.0-aarch64-apple-darwin.tar.gz` | 14,137,207 bytes (about 14.1 MB) | measured |
 | `rbd list`, 2,000 issues | 176–180 ms | measured |
 | `rbd close`, 20 ids at 2,000 issues | 0.8–1.0 s | measured |
+| `rbd mol pour` (12-step formula), 2,000 issues | 476–509 ms | measured |
+| `rbd mol current`, 2,000 issues | 136–154 ms | measured |
+| `rbd mol show`, 2,000 issues | 128–137 ms | measured |
 | `rbd list`, 2,000 issues | under 500 ms | budget |
 | `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
 | `rbd sync`, 2,000 issues | under 10 s | budget |
 | `rbd prime`, 2,000 issues | within 6,000 characters and under 500 ms | budget |
 | `rbd doctor`, 2,000 issues | under 2 s | budget |
+| `rbd mol pour`, `rbd mol current`, `rbd mol show`, 2,000 issues | under 500 ms each | budget |
 
 ## Documentation
 

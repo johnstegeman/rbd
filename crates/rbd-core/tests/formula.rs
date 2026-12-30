@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use rbd_core::{parse_formula, resolve, Error, Formula, GateSpec};
+use rbd_core::{parse_formula, resolve, validate_formula_name, Error, Formula, GateSpec};
 
 /// A minimal valid formula: one required variable, two steps (`b` needs `a`),
 /// a human gate on `b`.
@@ -469,4 +469,28 @@ fn resolve_rejects_an_explicitly_empty_required_value() {
         .expect_err("explicitly empty required value");
     assert_eq!(err.exit_code(), 6);
     assert!(err.message().contains("topic"), "{:?}", err.message());
+}
+
+/// The formula name rules: the name is joined onto each search directory as
+/// `<dir>/<name>.formula.toml`, so only a plain file base is allowed and
+/// anything else is exit 2 (`usage`) before a directory is read.
+#[test]
+fn validate_formula_name_accepts_plain_names_and_refuses_the_rest() {
+    for name in ["superpowers-workflow", "demo.v2", "a_b-1", "A1", "x"] {
+        validate_formula_name(name)
+            .unwrap_or_else(|err| panic!("{name:?} should be accepted, got {err:?}"));
+    }
+    for name in [
+        "", "../x", "a/b", r"a\b", ".", "..", "a b", "x\n", "é", "x\0",
+    ] {
+        let err = validate_formula_name(name)
+            .expect_err(&format!("{name:?} should be refused as a formula name"));
+        assert_eq!(err.exit_code(), 2, "{name:?} should be exit 2, got {err:?}");
+        assert_eq!(err.code(), "usage", "{name:?}: {err:?}");
+        assert!(
+            err.message().contains("formula name"),
+            "{name:?}: message {:?} should name the formula name",
+            err.message()
+        );
+    }
 }

@@ -16,7 +16,8 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::formula::{
-    find_formula, read_formula_file, resolve, Formula, ResolvedFormula, ResolvedStep,
+    find_formula, read_formula_file, resolve, validate_formula_name, Formula, ResolvedFormula,
+    ResolvedStep,
 };
 use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
 use crate::ids::{child_id, generate_id, parse_id, random_nonce};
@@ -161,6 +162,10 @@ pub fn mol_pour(
     actor: &str,
     now: &str,
 ) -> Result<PourOutcome> {
+    // The name is part of the request even with `--file`: it is checked before
+    // anything is read or searched, so a name that leaves the formula search
+    // path is exit 2 on both a dry run and a real pour.
+    validate_formula_name(&req.name)?;
     let formula = read_formula(store, req)?;
     let resolved = resolve(&formula, &req.vars)?;
     // Every other write path refuses a blank title (`validate_title`, exit 6);

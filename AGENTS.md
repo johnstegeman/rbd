@@ -63,6 +63,7 @@ Run from `main/`:
 - `mise run perf-convert` — the conversion's scale probe: builds a 2,000-issue, 3,000-edge bd export in memory and converts it into a fresh prefix-`bd` store (release build); prints `plan_ms=<value>` for the dry run over the same export (the read, the mapping and the preflight, must stay under 10 s) and `convert_ms=<value>` for the whole conversion (must stay under 60 s, since relate's checkpoint writes one durable note per note: about 20 s for 2,000 notes on APFS, ADR 0001). Not part of `test` or `ci`.
 - `mise run perf-prime` — step 7a's budget: seeds the 2,000-issue, 2,500-edge graph and checks `rbd prime` stays within its 6,000-character budget and under 500 ms (release build). Not part of `test` or `ci`.
 - `mise run perf-doctor` — step 7a follow-up (rbd-220w): seeds the 2,000-issue, 2,500-edge graph, runs `rbd doctor` (release build) and prints each check's time and the total; the whole command must stay under 2 s. Not part of `test` or `ci`.
+- `mise run perf-mol` — molecules budget (ADR 0018): seeds the 2,000-issue, 2,500-edge graph and times `rbd mol pour` of the 12-step superpowers formula, `rbd mol current` and `rbd mol show` against the built binary (release build); each must stay under 500 ms and it prints `pour_ms`, `mol_current_ms` and `mol_show_ms`. Not part of `test` or `ci`.
 
 Commit with `jj` (`jj describe`, `jj new`, `jj squash`), not `git`. The spike tasks and `lint-spikes` are not part of `test` or `ci`; run them locally when changing anything under `spikes/`.
 

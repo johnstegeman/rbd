@@ -256,7 +256,8 @@ fn find_formula_finds_the_first_hit_and_reports_every_dir_when_missing() {
     let found = find_formula(&store, "other").expect("other is found");
     assert_eq!(found, home_dir.join("other.formula.toml"));
 
-    // No hit anywhere is exit 3 and names every directory that was searched.
+    // No hit anywhere is exit 3 and names every candidate directory, with no
+    // marking when every candidate was searched.
     let err = find_formula(&store, "missing").expect_err("missing is not found");
     assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
     assert_eq!(err.exit_code(), 3);
@@ -268,6 +269,64 @@ fn find_formula_finds_the_first_hit_and_reports_every_dir_when_missing() {
             dir.display()
         );
     }
+    for dir in [&env_dir, &store_dir, &home_dir] {
+        assert!(
+            !err.message().contains(&format!("{} (", dir.display())),
+            "a directory that was searched carries no marking: {:?}",
+            err.message()
+        );
+    }
+}
+
+#[test]
+fn find_formula_marks_a_missing_path_entry() {
+    let _locked = lock();
+    let (store, home) = workspace("formula-typo");
+    let store_dir = store.join("formulas");
+    let home_dir = home.join(".rbd").join("formulas");
+    write(
+        &store_dir,
+        "demo.formula.toml",
+        &formula("demo", "From the store dir", "1"),
+    );
+    write(
+        &home_dir,
+        "other.formula.toml",
+        &formula("other", "From the home dir", "2"),
+    );
+    // A typo in `RBD_FORMULA_PATH`: the entry names a directory that is not
+    // there, so it is a candidate the search cannot read.
+    let typo = store.join("formlulas");
+    let _env = EnvGuard::set(&[
+        ("HOME", Some(home.clone())),
+        ("USERPROFILE", Some(home.clone())),
+        ("RBD_FORMULA_PATH", path_env(&typo)),
+    ]);
+
+    let err = find_formula(&store, "missing").expect_err("missing is not found");
+    assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+    assert_eq!(err.exit_code(), 3);
+    let message = err.message();
+    let marked = format!("{} (does not exist)", typo.display());
+    assert!(
+        message.contains(&marked),
+        "message {message:?} should name the typo'd entry marked as missing"
+    );
+    for dir in [&store_dir, &home_dir] {
+        let plain = dir.display().to_string();
+        assert!(
+            message.contains(&plain),
+            "message {message:?} should name {plain}"
+        );
+        assert!(
+            !message.contains(&format!("{plain} (")),
+            "the directories that were read carry no marking: {message:?}"
+        );
+    }
+    assert!(
+        message.find(&typo.display().to_string()) < message.find(&store_dir.display().to_string()),
+        "the message lists the candidates in search order: {message:?}"
+    );
 }
 
 #[test]
@@ -280,16 +339,17 @@ fn find_formula_names_the_candidates_when_none_is_readable() {
         ("RBD_FORMULA_PATH", None),
     ]);
 
-    // Neither candidate exists, so the search can read no directory at all.
+    // Neither candidate exists, so the search can read no directory at all;
+    // both are still named and each is marked as missing.
     let err = find_formula(&store, "demo").expect_err("nothing is readable");
     assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
     assert_eq!(err.exit_code(), 3);
     for dir in [store.join("formulas"), home.join(".rbd").join("formulas")] {
+        let marked = format!("{} (does not exist)", dir.display());
         assert!(
-            err.message().contains(&dir.display().to_string()),
-            "message {:?} should still name {}",
-            err.message(),
-            dir.display()
+            err.message().contains(&marked),
+            "message {:?} should name {marked}",
+            err.message()
         );
     }
 }
@@ -315,11 +375,13 @@ fn find_formula_skips_a_regular_file_in_the_path() {
     let found = find_formula(&store, "demo").expect("demo is found in the store dir");
     assert_eq!(found, store_dir.join("demo.formula.toml"));
 
-    // The regular file is not reported as a searched directory either.
+    // The regular file is a candidate on the search path, so the not-found
+    // message names it too, marked as not a directory.
     let err = find_formula(&store, "missing").expect_err("missing is not found");
+    let marked = format!("{} (not a directory)", not_a_dir.display());
     assert!(
-        !err.message().contains("notes.toml"),
-        "message {:?} should not name the regular file",
+        err.message().contains(&marked),
+        "message {:?} should name {marked}",
         err.message()
     );
 }

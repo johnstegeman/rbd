@@ -333,3 +333,51 @@ async fn formula_list_with_an_unknown_argument_is_a_usage_error() {
     assert_eq!(body["code"], json!("usage"), "{body}");
     client.cancel().await.expect("cancel");
 }
+
+#[tokio::test]
+async fn mol_pour_with_a_name_that_leaves_the_search_path_is_a_tool_error() {
+    let f = Fixture::new("mcp-mol-name").expect("fixture");
+    let cwd = store(&f);
+    let dir = formula_dir(&f);
+    // A formula one level above the search dir: a traversal name would reach
+    // it if the name were joined onto the search dir unchecked.
+    f.write("escape.formula.toml", FORMULA)
+        .expect("write the escape formula");
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
+
+    for name in ["../escape", "a/b", ".."] {
+        let refused = call(
+            &client,
+            "mol_pour",
+            json!({"name": name, "var": {"topic": "widgets"}}),
+        )
+        .await;
+        assert_eq!(refused.is_error, Some(true), "{name:?}: {refused:?}");
+        let text = refused.content[0]
+            .as_text()
+            .expect("one text item")
+            .text
+            .clone();
+        assert!(
+            text.contains("formula name"),
+            "{name:?}: the tool error names the problem: {text}"
+        );
+        let body = refused.structured_content.clone().expect("error body");
+        assert_eq!(body["code"], json!("usage"), "{name:?}: {body}");
+    }
+
+    // Nothing was poured: the store still lists no issue.
+    let listed = data(&call(&client, "list", json!({})).await);
+    assert_eq!(
+        listed["items"].as_array().expect("items").len(),
+        0,
+        "a refused pour writes nothing: {listed}"
+    );
+    client.cancel().await.expect("cancel");
+}

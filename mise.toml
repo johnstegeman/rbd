@@ -91,6 +91,10 @@ run = "cargo test --release -p rbd-cli --test prime -- --ignored --nocapture per
 description = "Step 7a follow-up (rbd-220w): whole `rbd doctor` at a 2,000-issue store (release build) stays under 2 s. Prints each check's time and the total."
 run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture perf_doctor"
 
+[tasks.perf-mol]
+description = "Budget for molecules (ADR 0018): at the 2,000-issue, 2,500-edge graph (release build) `rbd mol pour` of the 12-step superpowers formula, `rbd mol current` and `rbd mol show` each stay under 500 ms. Prints `pour_ms`, `mol_current_ms` and `mol_show_ms`."
+run = "cargo test --release -p rbd-cli --test mol_perf -- --ignored --nocapture perf_mol"
+
 [tasks.notices]
 description = "Regenerate THIRDPARTY-NOTICES.md from the dependency tree (offline and locked)."
 run = "cargo run --offline --locked --quiet -p rbd-dist -- notices --write"

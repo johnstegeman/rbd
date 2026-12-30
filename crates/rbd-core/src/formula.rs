@@ -214,6 +214,40 @@ fn unknown_step_key(name: &str, id: Option<&str>, key: &str) -> Error {
     }
 }
 
+/// Refuse a formula name that could leave the formula search path.
+///
+/// The name is joined onto each search directory as `<dir>/<name>.formula.toml`,
+/// so it may only be a plain file base: ASCII letters, digits, `.`, `_` and
+/// `-`, not empty, and neither `.` nor `..`. A name that breaks any of these is
+/// [`Error::Usage`] (exit 2), never a lookup: the check runs before any
+/// directory is read, so a name like `../../x` cannot probe outside the search
+/// path.
+pub fn validate_formula_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::Usage("formula name must not be empty".to_string()));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(Error::Usage(format!(
+            "formula name {name:?} must not contain a path separator"
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(Error::Usage(format!(
+            "formula name {name:?} is not a valid formula name"
+        )));
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(Error::Usage(format!(
+            "formula name {name:?} contains {bad:?}; a formula name may only hold \
+             letters, digits, '.', '_' and '-'"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse and validate the text of the formula file found under `name` (the
 /// file base before `.formula.toml`). Every failure is [`Error::Validation`]
 /// naming the offending key, step id or variable.
@@ -615,46 +649,49 @@ fn unique_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
-/// Search [`formula_dirs`] for `<name>.formula.toml`; the first hit wins. No
-/// hit anywhere is [`Error::NotFound`] (exit 3) naming every directory that
-/// was searched.
+/// Search [`formula_dirs`] for `<name>.formula.toml`; the first hit wins. The
+/// name is checked first by [`validate_formula_name`] so no caller can search
+/// with a name that leaves the search path. No hit anywhere is
+/// [`Error::NotFound`] (exit 3) naming every candidate directory on the search
+/// path, marking the ones that cannot be read (missing, not a directory or
+/// unreadable).
 pub fn find_formula(store: &Path, name: &str) -> Result<PathBuf> {
+    validate_formula_name(name)?;
     let file = format!("{name}{FORMULA_SUFFIX}");
     let candidates = unique_dirs(formula_dirs(store));
-    let searched: Vec<PathBuf> = candidates
-        .iter()
-        .filter(|dir| searchable(dir))
-        .cloned()
-        .collect();
-    for dir in &searched {
+    for dir in candidates.iter().filter(|dir| searchable(dir)) {
         let candidate = dir.join(&file);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
-    Err(Error::NotFound(not_found_message(
-        name,
-        &searched,
-        &candidates,
-    )))
+    Err(Error::NotFound(not_found_message(name, &candidates)))
 }
 
-fn not_found_message(name: &str, searched: &[PathBuf], candidates: &[PathBuf]) -> String {
-    let candidates: Vec<String> = candidates
-        .iter()
-        .map(|dir| dir.display().to_string())
-        .collect();
-    if searched.is_empty() {
-        // Nothing on the search path could be read: name the candidates anyway
-        // so the message still says where the search looked.
-        return format!(
-            "formula \"{name}\" not found: no formula directory exists (looked in: {})",
-            candidates.join(", ")
-        );
+/// Why a candidate directory on the search path could not be searched, for the
+/// not-found message: `None` when it can be read.
+fn unreadable_mark(dir: &Path) -> Option<&'static str> {
+    if searchable(dir) {
+        None
+    } else if !dir.exists() {
+        Some("does not exist")
+    } else if !dir.is_dir() {
+        Some("not a directory")
+    } else {
+        Some("cannot be read")
     }
-    let dirs: Vec<String> = searched
+}
+
+/// The exit-3 message: every candidate directory on the search path in
+/// [`formula_dirs`] order, each unreadable one marked with the reason (a typo
+/// in `RBD_FORMULA_PATH` is how a candidate comes to be missing).
+fn not_found_message(name: &str, candidates: &[PathBuf]) -> String {
+    let dirs: Vec<String> = candidates
         .iter()
-        .map(|dir| dir.display().to_string())
+        .map(|dir| match unreadable_mark(dir) {
+            Some(mark) => format!("{} ({mark})", dir.display()),
+            None => dir.display().to_string(),
+        })
         .collect();
     format!("formula \"{name}\" not found in: {}", dirs.join(", "))
 }

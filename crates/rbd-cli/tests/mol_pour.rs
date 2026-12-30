@@ -293,3 +293,69 @@ fn unique_label_refusal_is_exit_4_molecule_exists() {
         "the message names the existing root: {body}"
     );
 }
+
+#[test]
+fn a_formula_name_that_leaves_the_search_path_is_exit_2_and_writes_nothing() {
+    let (f, cwd) = store("mol-pour-name");
+    // A formula that a traversal name would find if the name were joined
+    // blindly: `<ws>/escape.formula.toml` sits one level above the search dir.
+    f.write("escape.formula.toml", FORMULA)
+        .expect("write the escape formula");
+    let search_dir = f.path("formulas");
+    f.write("formulas/demo.formula.toml", FORMULA)
+        .expect("write the fixture formula");
+    let before = list_all(&f, &cwd);
+    assert_eq!(before.as_array().map(Vec::len), Some(0));
+
+    for name in ["../escape", "a/b", "..", ""] {
+        let run = run_as(
+            &f,
+            &cwd,
+            &["--json", "mol", "pour", name, "--var", "topic=widgets"],
+            "ada",
+        );
+        run.failed(2);
+        let body = run.json();
+        assert_eq!(
+            body["error"]["code"], "usage",
+            "{name:?} should be a usage error: {body}"
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("a message")
+                .contains("formula name"),
+            "{name:?}: the message names the formula name: {body}"
+        );
+        assert_eq!(list_all(&f, &cwd), before, "{name:?} writes no note");
+    }
+
+    // The same name with `--file`: the name is part of the request and is
+    // still refused (exit 2), and nothing is written.
+    let file = search_dir.join("demo.formula.toml");
+    let file = file.to_str().expect("the fixture path is UTF-8");
+    let run = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "mol",
+            "pour",
+            "../escape",
+            "--file",
+            file,
+            "--var",
+            "topic=widgets",
+            "--dry-run",
+        ],
+        "ada",
+    );
+    run.failed(2);
+    assert_eq!(
+        run.json()["error"]["code"],
+        "usage",
+        "a dry run with a bad name is still exit 2: {}",
+        run.stdout
+    );
+    assert_eq!(list_all(&f, &cwd), before, "nothing is written");
+}
