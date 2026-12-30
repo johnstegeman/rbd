@@ -1774,3 +1774,37 @@ async fn close_and_reopen_refuse_an_empty_id_list() {
     }
     client.cancel().await.expect("cancel");
 }
+
+#[tokio::test]
+async fn dashed_prefix_ids_resolve_through_mcp() {
+    let f = Fixture::new("mcp-dashed-prefix").expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    common::run_as(
+        &f,
+        &cwd,
+        &["init", "--local", "--prefix", "pi-rex"],
+        ACTOR_A,
+    )
+    .ok();
+    let id = common::create_issue(&f, &cwd, "Dashed issue", ACTOR_A);
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    let hash = id.rsplit('-').next().expect("hash").to_string();
+    let client = connect(&f, &cwd, &[]).await;
+    let shown = data(&call(&client, "show", json!({"id": hash})).await);
+    assert_eq!(shown["id"], json!(id));
+    let updated = call(
+        &client,
+        "update",
+        json!({"id": id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(
+        updated.is_error,
+        Some(false),
+        "{:?}",
+        updated.structured_content
+    );
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"]["k"], json!("v"));
+}

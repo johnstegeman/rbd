@@ -45,6 +45,15 @@ fn store(tag: &str) -> (Fixture, PathBuf) {
     (f, cwd)
 }
 
+/// A fresh store at `T/ws` with an explicit prefix, initialised as `ada`.
+fn store_with_prefix(tag: &str, prefix: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new(tag).expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    run_as(&f, &cwd, &["init", "--local", "--prefix", prefix], "ada").ok();
+    (f, cwd)
+}
+
 /// The store directory (`T/ws/.rbd`).
 fn store_dir(f: &Fixture) -> PathBuf {
     f.path("ws/.rbd")
@@ -332,6 +341,26 @@ fn notes_reports_a_bad_id() {
     assert_eq!(status(&run, "notes"), "error");
     assert!(
         message(&run, "notes").contains("Issue/bad.md"),
+        "{:?}",
+        message(&run, "notes")
+    );
+}
+
+#[test]
+fn a_dashed_prefix_store_is_clean_and_a_foreign_id_is_reported() {
+    let (f, cwd) = store_with_prefix("doctor-dashed", "pi-rex");
+    let run = doctor_json(&f, &cwd, &[]);
+    run.ok();
+    assert_eq!(status(&run, "notes"), "ok");
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    let bytes = issue_note_with("pi-8qpl", AT, "ada", "Foreign prefix", AT);
+    std::fs::write(issue_dir.join("pi-8qpl.md"), bytes).expect("write the foreign-prefix note");
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    assert!(
+        message(&run, "notes").contains("Issue/pi-8qpl.md"),
         "{:?}",
         message(&run, "notes")
     );

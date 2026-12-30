@@ -3177,3 +3177,16 @@ fn an_un_staged_hand_edit_survives_a_modify_delete_resolution() {
         );
     }
 }
+
+#[test]
+fn two_clones_sync_a_dashed_prefix_store() {
+    let f = Fixture::new("sync-dashed-prefix").expect("fixture");
+    let t = two_clones_with_prefix(&f, "dashed", "pi-rex");
+    let id = create_issue(&f, &t.a, "Dashed issue", ACTOR_A);
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    sync_ok(&f, &t.a, ACTOR_A);
+    sync_ok(&f, &t.b, ACTOR_B);
+    t.assert_converged(&f, "dashed prefix");
+    let shown = show(&f, &t.b, &id);
+    assert_eq!(shown["id"], serde_json::json!(id));
+}
