@@ -2538,6 +2538,11 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         report.notes.memory_key_changed.len(),
         report.notes.empty_title
     );
+    println!(
+        "minted: count={} by_reason={}",
+        report.minted.count,
+        pairs_or_none(&report.minted.by_reason)
+    );
     println!("templates: {}", report.templates);
     println!("problems: {}", report.problems.len());
     println!("conflicts: {}", report.conflicts.len());

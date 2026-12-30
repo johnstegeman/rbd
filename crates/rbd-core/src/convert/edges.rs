@@ -186,6 +186,10 @@ pub struct ExistingGate {
 pub struct StoreState {
     /// Existing `Issue` names.
     pub issue_ids: BTreeSet<String>,
+    /// Existing `Issue` notes carrying a `bd-id:<bd id>` label, keyed by that
+    /// whole label, to the note name, so a re-run finds a minted Issue even if
+    /// the current record count would mint a different id.
+    pub issue_bd_ids: BTreeMap<String, String>,
     /// Existing `Wisp` names.
     pub wisp_ids: BTreeSet<String>,
     /// Existing wisps by their `bd-id:<id>` label, to the wisp name, so a

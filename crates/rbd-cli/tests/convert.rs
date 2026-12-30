@@ -290,6 +290,7 @@ fn json_output_is_the_report_object() {
             "gates",
             "dropped",
             "notes",
+            "minted",
             "templates",
             "problems",
             "conflicts"
@@ -434,6 +435,19 @@ fn skip_invalid_converts_the_rest_and_names_the_dropped_count() {
             .iter()
             .any(|line| line.starts_with("bad_id: rbd-mix1, rbd-mix2")),
         "the dropped records stay listed: {:?}",
+        run.stdout
+    );
+    let minted = lines
+        .iter()
+        .position(|line| *line == "minted: count=0 by_reason=none")
+        .unwrap_or_else(|| panic!("the minted line is printed: {:?}", run.stdout));
+    let templates = lines
+        .iter()
+        .position(|line| line.starts_with("templates: "))
+        .expect("the templates line is printed");
+    assert!(
+        minted < templates,
+        "the minted line comes before templates: {:?}",
         run.stdout
     );
 

@@ -6,8 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ids::{
-    domain_digest_suffix, hash_length, label_shape_reason, report_prefix, MAX_ID_LEN,
-    PADDED_BASE36_LEN, SHORT_ID_LEN,
+    domain_digest_suffix, hash_length, report_prefix, MAX_ID_LEN, PADDED_BASE36_LEN, SHORT_ID_LEN,
 };
 use crate::issues::DEFAULT_PRIORITY;
 use crate::memories::{derive_key, is_valid_key, truncate_key, MAX_MEMORY_BYTES, SUFFIX_BASE_LEN};
@@ -16,6 +15,7 @@ use super::edges::{
     plan_edges, DependencyCandidate, EdgeCounts, EdgeOutcome, PlannedEdge, StoreState,
 };
 use super::gates::{plan_gates, GateOutcome, PlannedGate};
+use super::ids::{plan_ids, IdOutcome};
 use super::mapping::{
     classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
     normalise_ts, parse_priority, title_of, Class,
@@ -67,7 +67,8 @@ fn max_wisp_hash_len(prefix: &str) -> usize {
 pub struct PlannedNote {
     /// The relate label: `Issue` or `Wisp`.
     pub label: &'static str,
-    /// The note name: the bd id for an Issue, the [`wisp_id`] for a Wisp.
+    /// The note name: the mapped Issue id for an Issue, the [`wisp_id`] for a
+    /// Wisp.
     pub id: String,
     /// The title; `(untitled)` when bd's was empty or blank.
     pub title: String,
@@ -308,6 +309,17 @@ pub struct NotesReport {
     pub empty_title: usize,
 }
 
+/// The `minted` block of the conversion report: the Issue ids minted in this
+/// run, by reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MintedReport {
+    /// Ids minted in this run (the sum of `by_reason`).
+    pub count: usize,
+    /// Ids minted in this run, counted by mint reason (`issue`,
+    /// `molecule_root`, `molecule_step`, `molecule_descendant`), sorted.
+    pub by_reason: BTreeMap<String, usize>,
+}
+
 /// The conversion report: the `--json` `data` object of contract section 8,
 /// in field order (plus `notes.empty_title`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -328,6 +340,8 @@ pub struct ConversionReport {
     pub dropped: DroppedReport,
     /// Mapping notes.
     pub notes: NotesReport,
+    /// Issue ids minted in this run, by reason.
+    pub minted: MintedReport,
     /// Templates converted to plain `deferred` issues.
     pub templates: usize,
     /// Preflight problems, sorted by code then id.
@@ -338,15 +352,15 @@ pub struct ConversionReport {
 
 impl ConversionReport {
     /// Zero the counts of what a blocked real conversion would have created:
-    /// Zero the counts of what a blocked real conversion would have created:
     /// the `created` block, the created gates (by await type, by rbd type and
-    /// degraded) and the template count. A blocked dry run keeps them, since
-    /// it reports what it would have made.
+    /// degraded), the minted ids and the template count. A blocked dry run
+    /// keeps them, since it reports what it would have made.
     pub fn zero_blocked_counts(&mut self) {
         self.created = CreatedReport::default();
         self.gates.by_await_type.clear();
         self.gates.by_rbd_type.clear();
         self.gates.degraded = 0;
+        self.minted = MintedReport::default();
         self.templates = 0;
     }
 }
@@ -401,6 +415,12 @@ pub struct ConversionOutcome {
 struct Planner<'a> {
     prefix: &'a str,
     state: &'a StoreState,
+    /// The bd id -> converted Issue id map this pass reads.
+    id_map: BTreeMap<String, String>,
+    /// The bd ids minted in this run, with their mint reasons.
+    id_minted: BTreeMap<String, &'static str>,
+    /// The `bad_id` problems the id rules raised, by bd id.
+    id_problems: BTreeMap<String, Problem>,
     report: ConversionReport,
     notes: Vec<PlannedNote>,
     comments: Vec<PlannedComment>,
@@ -432,9 +452,31 @@ struct Planner<'a> {
 /// [`ConversionOutcome::blocked`]. `report.mode` and `report.source.kind`
 /// stay empty for the caller to set.
 pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: bool) -> Plan {
+    let inputs = id_inputs(records);
+    let IdOutcome {
+        map: id_map,
+        minted: id_minted,
+        problems: id_problem_list,
+    } = plan_ids(
+        &inputs.records,
+        &inputs.molecule_roots,
+        &inputs.parent,
+        &inputs.needs,
+        prefix,
+        records.len(),
+        &state.issue_ids,
+        &inverse(&state.issue_bd_ids),
+    );
+    let id_problems: BTreeMap<String, Problem> = id_problem_list
+        .into_iter()
+        .map(|problem| (problem.id.clone(), problem))
+        .collect();
     let mut planner = Planner {
         prefix,
         state,
+        id_map,
+        id_minted,
+        id_problems,
         report: ConversionReport::default(),
         notes: Vec::new(),
         comments: Vec::new(),
@@ -458,6 +500,118 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
     let mut plan = planner.finish();
     plan.blocked = !plan.report.problems.is_empty() && !skip_invalid;
     plan
+}
+
+/// The inputs [`plan_ids`] reads from the export records, gathered in one
+/// pass: the Issue-classified records in export order, the bd ids of the
+/// molecule roots, the parent edge rule 3 keeps for each child, and each
+/// record's blocking `needs`.
+struct IdInputs<'a> {
+    /// The `Class::Issue` and `Class::Molecule` records, in export order.
+    records: Vec<&'a BdIssue>,
+    /// The bd ids of the molecule roots among them.
+    molecule_roots: BTreeSet<String>,
+    /// bd child id -> the bd parent rule 3 keeps.
+    parent: BTreeMap<String, String>,
+    /// bd id -> the bd blockers of its `blocks` dependencies.
+    needs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Gather the [`IdInputs`] of `records` for [`plan_ids`].
+fn id_inputs(records: &[Record]) -> IdInputs<'_> {
+    let mut inputs = IdInputs {
+        records: Vec::new(),
+        molecule_roots: BTreeSet::new(),
+        parent: BTreeMap::new(),
+        needs: BTreeMap::new(),
+    };
+    let mut issue_ids: BTreeSet<String> = BTreeSet::new();
+    for record in records {
+        if let Record::Issue(issue) = record {
+            match classify(issue) {
+                Class::Issue => {
+                    issue_ids.insert(issue.id.clone());
+                    inputs.records.push(issue);
+                }
+                Class::Molecule => {
+                    issue_ids.insert(issue.id.clone());
+                    inputs.molecule_roots.insert(issue.id.clone());
+                    inputs.records.push(issue);
+                }
+                _ => {}
+            }
+        }
+    }
+    // The parent-child candidates and the blocking needs of the records that
+    // convert, gathered the way `gather_candidates` gathers them (the owning
+    // record's `created_at` is the fallback).
+    let mut parents: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for record in records {
+        let Record::Issue(issue) = record else {
+            continue;
+        };
+        let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
+        for dependency in issue.dependencies() {
+            let (Some(depends_on_id), Some(dep_type)) =
+                (dependency.depends_on_id, dependency.dep_type)
+            else {
+                continue;
+            };
+            let dependent = dependency.issue_id.unwrap_or_else(|| issue.id.clone());
+            if !issue_ids.contains(&dependent) {
+                continue;
+            }
+            if dep_type == "parent-child" {
+                let created_at = dependency
+                    .created_at
+                    .as_deref()
+                    .and_then(normalise_ts)
+                    .or_else(|| owner_created_at.clone())
+                    .unwrap_or_default();
+                parents
+                    .entry(dependent)
+                    .or_default()
+                    .push((created_at, depends_on_id));
+            } else if dep_type == "blocks" && issue_ids.contains(&depends_on_id) {
+                inputs
+                    .needs
+                    .entry(dependent)
+                    .or_default()
+                    .insert(depends_on_id);
+            }
+        }
+    }
+    for (child, candidates) in parents {
+        let named = child.rsplit_once('.').map(|(parent, _)| parent);
+        let chosen = candidates
+            .iter()
+            .find(|(_, parent)| Some(parent.as_str()) == named)
+            .map(|(_, parent)| parent.clone())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                    .map(|(_, parent)| parent.clone())
+            });
+        if let Some(parent) = chosen {
+            inputs.parent.insert(child, parent);
+        }
+    }
+    inputs
+}
+
+/// The bd id -> existing note name map [`plan_ids`] reads (`existing_minted`),
+/// built from the store's `bd-id:` labels: [`StoreState::issue_bd_ids`] is
+/// keyed by the whole label, as `wisp_bd_ids` is.
+fn inverse(issue_bd_ids: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    issue_bd_ids
+        .iter()
+        .filter_map(|(label, name)| {
+            label
+                .strip_prefix("bd-id:")
+                .map(|bd_id| (bd_id.to_string(), name.clone()))
+        })
+        .collect()
 }
 
 impl Planner<'_> {
@@ -575,16 +729,8 @@ impl Planner<'_> {
     fn issue_record(&mut self, issue: &BdIssue, molecule: bool) {
         self.prefixes.insert(report_prefix(&issue.id).to_string());
         let mut problems = Vec::new();
-        if let Some(reason) = label_shape_reason("Issue", &issue.id, self.prefix) {
-            let export_prefix = report_prefix(&issue.id);
-            problems.push(Problem {
-                code: "bad_id",
-                id: issue.id.clone(),
-                detail: format!(
-                    "bd id {:?} cannot be kept in a store with prefix {:?}: {reason}; the export uses the prefix {export_prefix:?} (create the store with `rbd init --prefix {export_prefix}`)",
-                    issue.id, self.prefix
-                ),
-            });
+        if let Some(problem) = self.id_problems.get(&issue.id) {
+            problems.push(problem.clone());
         }
         if !self.seen_issue_ids.insert(issue.id.clone()) {
             problems.push(Problem {
@@ -608,27 +754,49 @@ impl Planner<'_> {
         self.gather_candidates(issue);
         let priority = priority.unwrap_or(DEFAULT_PRIORITY);
         let created_at = created_at.unwrap_or_default();
-        if self.state.issue_ids.contains(&issue.id) {
+        let mapped_id = self
+            .id_map
+            .get(&issue.id)
+            .cloned()
+            .unwrap_or_else(|| issue.id.clone());
+        if self.state.issue_ids.contains(&mapped_id)
+            || self
+                .state
+                .issue_bd_ids
+                .contains_key(&format!("bd-id:{}", issue.id))
+        {
             self.report.existing_skipped.issues += 1;
-            self.comments_for(issue, &created_at);
+            self.comments_for(issue, &mapped_id, &created_at);
             return;
+        }
+        let mut extra_labels = Vec::new();
+        if mapped_id != issue.id {
+            extra_labels.push(format!("bd-id:{}", issue.id));
+            if let Some(reason) = self.id_minted.get(&issue.id) {
+                *self
+                    .report
+                    .minted
+                    .by_reason
+                    .entry((*reason).to_string())
+                    .or_insert(0) += 1;
+            }
         }
         let note = self.build_note(
             issue,
-            issue.id.clone(),
+            mapped_id.clone(),
             "Issue",
-            Vec::new(),
+            extra_labels,
             priority,
             created_at.clone(),
         );
         self.notes.push(note);
-        self.planned_issue_ids.insert(issue.id.clone());
+        self.planned_issue_ids.insert(mapped_id.clone());
         if molecule {
-            self.molecule_root_ids.insert(issue.id.clone());
+            self.molecule_root_ids.insert(mapped_id.clone());
             self.report.created.molecules += 1;
         }
         self.report.created.issues += 1;
-        self.comments_for(issue, &created_at);
+        self.comments_for(issue, &mapped_id, &created_at);
     }
 
     /// An ephemeral record: a Wisp with a minted id, unless the store already
@@ -721,7 +889,7 @@ impl Planner<'_> {
     /// [`PlannedComment`]s. A bd comment with no id is hashed with its
     /// 0-based index on the issue (`#idx-<index>`, which no bd comment id
     /// can be) so two id-less comments on one issue get distinct ids.
-    fn comments_for(&mut self, issue: &BdIssue, issue_created_at: &str) {
+    fn comments_for(&mut self, issue: &BdIssue, issue_id: &str, issue_created_at: &str) {
         for (index, comment) in issue.comments().into_iter().enumerate() {
             if comment.text.trim().is_empty() {
                 self.report.dropped.comments += 1;
@@ -731,7 +899,7 @@ impl Planner<'_> {
                 Some(id) => id.clone(),
                 None => format!("#idx-{index}"),
             };
-            let id = comment_id(&issue.id, &bd_comment_id, 0);
+            let id = comment_id(issue_id, &bd_comment_id, 0);
             if self.state.comment_ids.contains(&id) || self.planned_comment_ids.contains(&id) {
                 self.report.existing_skipped.comments += 1;
                 continue;
@@ -748,7 +916,7 @@ impl Planner<'_> {
             self.planned_comment_ids.insert(id.clone());
             self.comments.push(PlannedComment {
                 id,
-                issue: issue.id.clone(),
+                issue: issue_id.to_string(),
                 author,
                 created_at,
                 text: comment.text,
@@ -1020,6 +1188,24 @@ impl Planner<'_> {
                 wisp_endpoints.insert(bd_id.to_string());
             }
         }
+        self.report.minted.count = self.report.minted.by_reason.values().sum();
+        let candidates: Vec<DependencyCandidate> = self
+            .candidates
+            .iter()
+            .map(|candidate| DependencyCandidate {
+                issue_id: self
+                    .id_map
+                    .get(&candidate.issue_id)
+                    .cloned()
+                    .unwrap_or_else(|| candidate.issue_id.clone()),
+                depends_on_id: self
+                    .id_map
+                    .get(&candidate.depends_on_id)
+                    .cloned()
+                    .unwrap_or_else(|| candidate.depends_on_id.clone()),
+                ..candidate.clone()
+            })
+            .collect();
         let EdgeOutcome {
             edges: planned_edges,
             created: edge_counts,
@@ -1033,7 +1219,7 @@ impl Planner<'_> {
             cycle_downgraded,
             unknown_dep_type,
         } = plan_edges(
-            &self.candidates,
+            &candidates,
             self.state,
             &converted_issues,
             &converted_gates,
@@ -1075,7 +1261,7 @@ impl Planner<'_> {
             dropped_metadata_keys,
         } = plan_gates(
             &self.gate_records,
-            &self.candidates,
+            &candidates,
             &converted_issues,
             self.state,
         );
@@ -1696,15 +1882,28 @@ mod tests {
         );
         assert!(outcome.notes.is_empty());
 
-        // A 2-character hash is a bad_id problem; a 3-character one passes.
+        // An in-namespace id whose hash is too short is minted with a
+        // `bd-id:` label; a 3-character hash is kept as it is.
         let short = [record("bd-ab", &[("title", s("Short"))])];
         let outcome = plan_of(&short, &StoreState::default(), false);
-        assert_eq!(outcome.report.problems.len(), 1);
-        assert_eq!(outcome.report.problems[0].code, "bad_id");
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 1);
+        assert_ne!(outcome.notes[0].id, "bd-ab");
+        assert!(outcome.notes[0].labels.contains(&"bd-id:bd-ab".to_string()));
+        assert_eq!(
+            outcome.report.minted.by_reason,
+            BTreeMap::from([("issue".to_string(), 1)])
+        );
         let ok = [record("bd-abc", &[("title", s("Bd lci"))])];
         let outcome = plan_of(&ok, &StoreState::default(), false);
         assert!(outcome.report.problems.is_empty());
         assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.notes[0].id, "bd-abc");
+        assert_eq!(outcome.report.minted.count, 0);
     }
 
     #[test]
@@ -1919,7 +2118,7 @@ mod tests {
             record("bd-ccc", &[("title", s("C")), ("priority", json!(9))]),
             record("bd-aaa", &[("title", s("A")), ("priority", json!(9))]),
             record("bd-bbb", &[("title", s("B")), ("created_at", s("nope"))]),
-            record("bd-x", &[("title", s("X"))]),
+            record("zz-x", &[("title", s("X"))]),
             record("bd-eee", &[("title", s("E"))]),
             record("bd-eee", &[("title", s("E again"))]),
         ];
@@ -1933,7 +2132,7 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                ("bad_id", "bd-x"),
+                ("bad_id", "zz-x"),
                 ("bad_priority", "bd-aaa"),
                 ("bad_priority", "bd-ccc"),
                 ("bad_timestamp", "bd-bbb"),
@@ -2060,7 +2259,7 @@ mod tests {
     #[test]
     fn a_dashed_bd_prefix_against_another_store_prefix_reports_that_prefix() {
         let records = [record("pi-rex-8qpl", &[("title", s("T"))])];
-        let outcome = plan(&records, &StoreState::default(), "pi", false);
+        let outcome = plan(&records, &StoreState::default(), "rbd", false);
         assert_eq!(outcome.report.problems.len(), 1);
         assert_eq!(outcome.report.problems[0].code, "bad_id");
         assert!(
@@ -2133,6 +2332,7 @@ mod tests {
                 r#""notes":{"blocked_to_open":0,"in_progress_unclaimed":0,"extra_parent":0,"#,
                 r#""cycle_downgraded":[],"unknown_status":{},"unknown_dep_type":{},"#,
                 r#""memory_key_changed":[],"empty_title":0},"#,
+                r#""minted":{"count":0,"by_reason":{}},"#,
                 r#""templates":0,"problems":[],"conflicts":[]}"#
             )
         );
@@ -2829,5 +3029,220 @@ mod tests {
             planned.metadata,
             BTreeMap::from([("gm.k".to_string(), "v".to_string())])
         );
+    }
+
+    #[test]
+    fn minted_ids_reach_notes_edges_comments_and_gates() {
+        let records = [
+            record(
+                "pi-rex-mol-aa",
+                &[("title", s("A molecule")), ("issue_type", s("molecule"))],
+            ),
+            record(
+                "pi-rex-mol-bb",
+                &[
+                    ("title", s("A step")),
+                    ("issue_type", s("task")),
+                    (
+                        "comments",
+                        json!([{
+                            "id": "c0",
+                            "author": "ada",
+                            "text": "hi",
+                            "created_at": RAW_T1
+                        }]),
+                    ),
+                    (
+                        "dependencies",
+                        json!([
+                            {
+                                "issue_id": "pi-rex-mol-bb",
+                                "depends_on_id": "pi-rex-mol-aa",
+                                "type": "parent-child",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            },
+                            {
+                                "issue_id": "pi-rex-mol-bb",
+                                "depends_on_id": "pi-rex-gt",
+                                "type": "blocks",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            }
+                        ]),
+                    ),
+                ],
+            ),
+            record(
+                "pi-rex-gt",
+                &[
+                    ("title", s("Gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                ],
+            ),
+        ];
+        let outcome = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 2);
+        let root = outcome
+            .notes
+            .iter()
+            .find(|note| note.labels.contains(&"bd-id:pi-rex-mol-aa".to_string()))
+            .expect("the molecule root note");
+        let step = outcome
+            .notes
+            .iter()
+            .find(|note| note.labels.contains(&"bd-id:pi-rex-mol-bb".to_string()))
+            .expect("the step note");
+        assert_ne!(root.id, "pi-rex-mol-aa");
+        assert_ne!(step.id, "pi-rex-mol-bb");
+        assert_eq!(root.type_, "molecule");
+        assert_eq!(
+            step.labels
+                .iter()
+                .filter(|l| *l == "bd-id:pi-rex-mol-bb")
+                .count(),
+            1
+        );
+
+        let parent_of = outcome
+            .edges
+            .iter()
+            .find(|edge| edge.type_ == "PARENT_OF")
+            .expect("a PARENT_OF edge");
+        assert_eq!(parent_of.from, root.id);
+        assert_eq!(parent_of.to, step.id);
+
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].id, comment_id(&step.id, "c0", 0));
+        assert_eq!(outcome.comments[0].issue, step.id);
+
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(
+            outcome.gates[0].id,
+            crate::convert::gate_id("pi-rex-gt", &step.id, 0)
+        );
+        assert_eq!(outcome.gates[0].issue, step.id);
+
+        assert_eq!(outcome.report.minted.count, 2);
+        assert_eq!(
+            outcome.report.minted.by_reason,
+            BTreeMap::from([
+                ("molecule_root".to_string(), 1),
+                ("molecule_step".to_string(), 1),
+            ])
+        );
+        assert_eq!(outcome.report.created.molecules, 1);
+        assert_eq!(outcome.report.created.molecule_steps, 1);
+    }
+
+    #[test]
+    fn a_rerun_finds_minted_records_by_their_bd_id_label() {
+        let mut state = StoreState::default();
+        state
+            .issue_bd_ids
+            .insert("bd-id:pi-rex-mol-aa".to_string(), "pi-rex-zz11".to_string());
+        let records = [record(
+            "pi-rex-mol-aa",
+            &[
+                ("title", s("A molecule")),
+                ("issue_type", s("molecule")),
+                (
+                    "comments",
+                    json!([{
+                        "id": "c0",
+                        "author": "ada",
+                        "text": "hi",
+                        "created_at": RAW_T1
+                    }]),
+                ),
+            ],
+        )];
+        let outcome = plan(&records, &state, "pi-rex", false);
+        assert!(outcome.report.problems.is_empty());
+        assert!(outcome.notes.is_empty());
+        assert_eq!(outcome.report.existing_skipped.issues, 1);
+        assert_eq!(outcome.report.minted.count, 0);
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].issue, "pi-rex-zz11");
+        assert_eq!(outcome.comments[0].id, comment_id("pi-rex-zz11", "c0", 0));
+    }
+
+    #[test]
+    fn a_rerun_into_a_grown_store_mints_the_same_ids() {
+        let records = [record(
+            "pi-rex-mol-aa",
+            &[("title", s("A molecule")), ("issue_type", s("molecule"))],
+        )];
+        let empty = plan(&records, &StoreState::default(), "pi-rex", false);
+        let mut grown = StoreState::default();
+        for index in 0..2_000 {
+            grown.issue_ids.insert(format!("pi-rex-x{index:04}"));
+        }
+        let rerun = plan(&records, &grown, "pi-rex", false);
+        assert_eq!(empty.notes.len(), 1);
+        assert_eq!(rerun.notes.len(), 1);
+        assert_eq!(rerun.notes[0].id, empty.notes[0].id);
+        assert_ne!(rerun.notes[0].id, "pi-rex-mol-aa");
+    }
+
+    #[test]
+    fn a_foreign_prefix_is_a_bad_id_problem_and_nothing_is_created() {
+        let records = [record("bd-abc", &[("title", s("Foreign"))])];
+        let blocked = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert_eq!(blocked.report.problems.len(), 1);
+        assert_eq!(blocked.report.problems[0].code, "bad_id");
+        assert_eq!(blocked.report.problems[0].id, "bd-abc");
+        assert!(
+            blocked.report.problems[0]
+                .detail
+                .contains("rbd init --prefix bd"),
+            "{}",
+            blocked.report.problems[0].detail
+        );
+        assert!(blocked.blocked);
+        assert!(blocked.notes.is_empty());
+        assert_eq!(blocked.report.created.issues, 0);
+        assert_eq!(blocked.report.minted.count, 0);
+
+        let skipped = plan(&records, &StoreState::default(), "pi-rex", true);
+        assert!(!skipped.blocked);
+        assert!(skipped.notes.is_empty());
+        assert_eq!(skipped.report.problems.len(), 1);
+    }
+
+    #[test]
+    fn zero_blocked_counts_zeroes_minted() {
+        let mut report = ConversionReport {
+            created: CreatedReport {
+                issues: 3,
+                molecules: 1,
+                molecule_steps: 1,
+                ..CreatedReport::default()
+            },
+            minted: MintedReport {
+                count: 3,
+                by_reason: BTreeMap::from([
+                    ("issue".to_string(), 1),
+                    ("molecule_root".to_string(), 1),
+                    ("molecule_step".to_string(), 1),
+                ]),
+            },
+            templates: 1,
+            ..ConversionReport::default()
+        };
+        report.zero_blocked_counts();
+        assert_eq!(report.created, CreatedReport::default());
+        assert_eq!(report.minted, MintedReport::default());
+        assert_eq!(report.minted.count, 0);
+        assert!(report.minted.by_reason.is_empty());
+        assert_eq!(report.templates, 0);
     }
 }

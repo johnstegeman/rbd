@@ -203,6 +203,22 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
         state.wisp_ids.insert(name);
     }
 
+    let issues = run(
+        conn,
+        "MATCH (i:Issue) RETURN i.name, i.labels",
+        BTreeMap::new(),
+    )?;
+    for row in &issues.rows {
+        let Some(name) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        for label in row.get(1).map(list_of_strings).unwrap_or_default() {
+            if label.starts_with("bd-id:") {
+                state.issue_bd_ids.insert(label, name.clone());
+            }
+        }
+    }
+
     let gates = run(
         conn,
         "MATCH (g:Gate) OPTIONAL MATCH (g)-[:GATES]->(i:Issue) \

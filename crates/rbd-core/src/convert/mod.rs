@@ -51,8 +51,8 @@ pub use mapping::{
 pub use plan::{
     comment_id, plan, wisp_id, ConversionOutcome, ConversionReport, CreatedReport, DroppedEdges,
     DroppedReport, ExistingSkippedReport, GatesReport, InfraSkipped, MemoryConflict,
-    MemoryKeyChange, NotesReport, Plan, PlannedComment, PlannedMemory, PlannedNote, Problem,
-    SkippedReport, SourceReport,
+    MemoryKeyChange, MintedReport, NotesReport, Plan, PlannedComment, PlannedMemory, PlannedNote,
+    Problem, SkippedReport, SourceReport,
 };
 
 pub use reader::{parse_export, BdComment, BdDependency, BdIssue, Record, CONVERSION_TAG};
