@@ -19,6 +19,7 @@ pub struct ReadyArgs {
     pub label: Option<OneOrMany>,
     pub label_any: Option<OneOrMany>,
     pub include_wisps: Option<bool>,
+    pub mol: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
@@ -79,6 +80,24 @@ fn label_filter(
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;
     let (labels, label_any) = label_filter(args.label, args.label_any);
+    if let Some(mol) = args.mol {
+        if args.cursor.is_some() {
+            return Err(Error::Usage(
+                "cursor cannot be combined with mol".to_string(),
+            ));
+        }
+        let filter = ListFilter {
+            labels,
+            label_any,
+            include_wisps: args.include_wisps.unwrap_or(false),
+            limit: Some(paging::parse_limit(args.limit)?),
+            ..ListFilter::default()
+        };
+        let ready = rbd_core::with_store_read(&state.workspace.data, |conn| {
+            rbd_core::mol_ready(conn, &mol, &filter)
+        })?;
+        return serialize(&ready);
+    }
     let filter = ListFilter {
         labels,
         label_any,

@@ -1,12 +1,16 @@
 //! The hidden tools — the long tail reached through `discover_tools` and
 //! `get_tool_info`, still registered and callable by name: `reopen`,
-//! `release`, the `gate_*` and `wisp_*` families, memories, `sync`, `doctor`
-//! and `export`. Each handler parses its arguments, calls `rbd-core` (under
+//! `release`, the `gate_*` and `wisp_*` families, memories, `sync`, `doctor`,
+//! `export` and the molecule tools (`mol_pour`, `mol_show`, `mol_current`,
+//! `formula_list`). Each handler parses its arguments, calls `rbd-core` (under
 //! the shared or exclusive lock, or directly for the store-taking operations
 //! that lock internally) and returns the CLI's `--json` `data`.
 
+use std::collections::BTreeMap;
+
 use rbd_core::{
-    DoctorOptions, Error, NewIssue, Result, SyncOptions, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
+    DoctorOptions, Error, NewIssue, PourRequest, Result, SyncOptions, DEFAULT_STALE_DAYS,
+    DEFAULT_WISP_GC_AGE,
 };
 use rmcp::schemars;
 use schemars::JsonSchema;
@@ -157,6 +161,38 @@ pub struct DoctorArgs {
 pub struct ExportArgs {
     pub include_wisps: Option<bool>,
 }
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolPourArgs {
+    pub name: String,
+    /// Reads that one formula file instead of searching the formula path.
+    pub file: Option<String>,
+    /// Variable name to value: the formula's `{{name}}` placeholders.
+    pub var: Option<BTreeMap<String, String>>,
+    /// Labels applied to the root and every step.
+    pub label: Option<Vec<String>>,
+    /// Refuses when an unfinished molecule already carries this label, and
+    /// also labels the new molecule with it.
+    pub unique_label: Option<String>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolShowArgs {
+    pub id: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MolCurrentArgs {
+    pub root: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaListArgs {}
 
 pub fn reopen(state: &ServerState, value: Value) -> Result<Value> {
     let args: ReopenArgs = args::parse(value.as_object())?;
@@ -474,6 +510,72 @@ fn join_lines(lines: &[String]) -> String {
         text.push('\n');
     }
     text
+}
+
+pub fn mol_pour(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolPourArgs = args::parse(value.as_object())?;
+    let request = PourRequest {
+        name: args.name,
+        file: args.file.map(Into::into),
+        vars: args
+            .var
+            .map(|vars| vars.into_iter().collect())
+            .unwrap_or_default(),
+        labels: args.label.unwrap_or_default(),
+        unique_label: args.unique_label,
+        dry_run: args.dry_run.unwrap_or(false),
+    };
+    let now = rbd_core::now_rfc3339_millis();
+    // A real pour holds the exclusive lock so the `--unique-label` guard
+    // reads the store in the same transaction as the new notes; a dry run
+    // writes nothing, so it runs under the shared lock as the CLI's does.
+    let outcome = if request.dry_run {
+        rbd_core::with_store_read(&state.workspace.data, |conn| {
+            rbd_core::mol_pour(
+                conn,
+                &state.workspace.store,
+                &request,
+                &state.workspace.prefix,
+                &state.actor,
+                &now,
+            )
+        })?
+    } else {
+        rbd_core::with_store_write(&state.workspace.data, |conn| {
+            rbd_core::mol_pour(
+                conn,
+                &state.workspace.store,
+                &request,
+                &state.workspace.prefix,
+                &state.actor,
+                &now,
+            )
+        })?
+    };
+    serialize(&outcome)
+}
+
+pub fn mol_show(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolShowArgs = args::parse(value.as_object())?;
+    let show = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::mol_show(conn, &args.id)
+    })?;
+    serialize(&show)
+}
+
+pub fn mol_current(state: &ServerState, value: Value) -> Result<Value> {
+    let args: MolCurrentArgs = args::parse(value.as_object())?;
+    let frames = rbd_core::with_store_read(&state.workspace.data, |conn| {
+        rbd_core::mol_current(conn, args.root.as_deref())
+    })?;
+    serialize(&frames)
+}
+
+pub fn formula_list(state: &ServerState, value: Value) -> Result<Value> {
+    // `FormulaListArgs` has no fields; parsing still rejects unknown keys.
+    args::parse::<FormulaListArgs>(value.as_object())?;
+    let hits = rbd_core::list_formulas(&state.workspace.store)?;
+    serialize(&hits)
 }
 
 #[cfg(test)]

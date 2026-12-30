@@ -414,7 +414,7 @@ const VISIBLE: [&str; 14] = [
     "discover_tools",
     "get_tool_info",
 ];
-const HIDDEN: [&str; 19] = [
+const HIDDEN: [&str; 23] = [
     "reopen",
     "release",
     "gate_add",
@@ -434,8 +434,12 @@ const HIDDEN: [&str; 19] = [
     "sync",
     "doctor",
     "export",
+    "mol_pour",
+    "mol_show",
+    "mol_current",
+    "formula_list",
 ];
-const READ_ONLY_TOOLS: [&str; 14] = [
+const READ_ONLY_TOOLS: [&str; 17] = [
     "ready",
     "blocked",
     "list",
@@ -450,6 +454,9 @@ const READ_ONLY_TOOLS: [&str; 14] = [
     "recall",
     "memories",
     "export",
+    "mol_show",
+    "mol_current",
+    "formula_list",
 ];
 const DESTRUCTIVE_TOOLS: [&str; 4] = ["forget", "wisp_delete", "wisp_gc", "doctor"];
 
@@ -511,7 +518,7 @@ async fn initial_tools_list_is_the_fourteen_with_annotations() {
 }
 
 #[tokio::test]
-async fn include_hidden_lists_all_thirty_three() {
+async fn include_hidden_lists_all_thirty_seven() {
     let f = Fixture::new("mcp-tool-list-all").expect("fixture");
     let cwd = store(&f);
     let client = connect(&f, &cwd, &[]).await;
@@ -522,7 +529,7 @@ async fn include_hidden_lists_all_thirty_three() {
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_ref()).collect();
     let all: Vec<&str> = VISIBLE.iter().chain(HIDDEN.iter()).copied().collect();
     assert_eq!(names, all);
-    assert_eq!(names.len(), 33);
+    assert_eq!(names.len(), 37);
     assert_annotations(&list.tools);
     client.cancel().await.expect("cancel");
 }
