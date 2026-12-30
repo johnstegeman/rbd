@@ -22,15 +22,15 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 
 | Label | Id shape | Notes |
 |---|---|---|
-| Issue | `<prefix>-<hash>` and dotted children | unchanged; validation checks the store prefix and the hash floor (see the note under the table), with a dotted child's `.n` suffix not counted toward the hash. |
-| Wisp | `<prefix>-w-<hash>` | exactly two dashes, so it can never be an issue id (prefix has no dash). Validation checks the store prefix and the validation floor of 3 (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4), never `hash_length(count)`. |
+| Issue | `<prefix>-<hash>` and dotted children | parsed from the right by the one id splitter (ADR 0017): the last dash segment is the hash (with any `.n` child suffix), and an Issue id may not parse as a Gate, Comment or Wisp id. Validation checks the store prefix and the hash floor (see the note under the table), with a dotted child's `.n` suffix not counted toward the hash. |
+| Wisp | `<prefix>-w-<hash>` | parsed from the right by the one id splitter (ADR 0017): a `w` segment before the hash makes the id a Wisp, whose prefix is everything before that `-w`. No prefix may end in `w`, and the whole prefixes `gate` and `cmt` are reserved, so no id parses as two labels. Validation checks the store prefix and the validation floor of 3 (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4), never `hash_length(count)`. |
 | Gate | `gate-<8>` | 8 lowercase base-36 characters, the last 8 of the SHA-256 digest of (issue id, actor, created_at, nonce, attempt). A collision with an existing gate retries with a new nonce and the next attempt, inside the transaction. |
 | Comment | `cmt-<8>` | same derivation over (issue id, actor, created_at, nonce, attempt). |
 | Memory | slug key | section 5. |
 
 The digest a Gate or Comment id is cut from includes the attempt counter: a colliding id retries with a new nonce and the next attempt inside the transaction, so the two attempts cannot hash to the same 8 characters.
 
-- Validation (`bad_id`) checks an `Issue` or `Wisp` id against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
+- Validation (`bad_id`) checks an `Issue` or `Wisp` id through the one right-to-left id splitter (ADR 0017) against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
 
 - Text arguments that take free text accept `-` for "read stdin" (UTF-8, trailing newline kept as given).
 - Comments, gates, wisps and memories reuse the sync rules unchanged (ADR 0011): comments and gates have `created_at`, so a same-path add/add with differing `created_at` or `created_by` is an `id_collision`; Memory has no `created_at` and takes the scalar rule (section 2.4 of `sync.md`).

@@ -35,6 +35,11 @@ All notable changes to rbd are recorded in this file. The format is based on
   the rows inside `prime --json` (ADR 0015).
 - `rbd where --help` states that `claim` refuses an unknown actor while other writes accept
   one; `where` output is unchanged.
+- Dashed id prefixes (ADR 0017): a store prefix is one or more `[a-z0-9]+` segments joined by
+  single dashes, at most 32 characters (`pi-rex`, `my-proj`, `a-b-c`). The whole prefixes `gate`
+  and `cmt`, and any prefix whose last segment is `w`, are reserved. One shared id splitter
+  parses every id from the right, so no id parses as two kinds; existing single-segment stores
+  and ids are unchanged (no `schema_version` bump).
 
 ### Changed
 
@@ -51,6 +56,11 @@ All notable changes to rbd are recorded in this file. The format is based on
   pull-request label, with the Cargo registry and `target/` cached per job and
   `CARGO_INCREMENTAL=0`. The macOS jobs use `macos-15-intel`, because GitHub's arm64 macOS pool
   is often at capacity. The release workflow also caches Cargo per OS.
+- The store prefix is validated against ADR 0017's full rule on every store open: one or more
+  `[a-z0-9]+` segments joined by single dashes, at most 32 characters, and not reserved. Every
+  prefix refusal (grammar, over 32 characters, reserved) is exit 2 with a message naming the
+  rule; previously any `[a-z0-9]+` prefix of any length was accepted, so a long explicit prefix
+  is no longer accepted.
 
 ## [0.2.0] - 2026-12-29
 

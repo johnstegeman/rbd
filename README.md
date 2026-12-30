@@ -53,6 +53,22 @@ worktree of the repository shares it, and exits 0 on a rerun without writing any
 `rbd init --remote <url>`); a repository with no `origin` gets a local-only store. `--local` asks
 for a local-only store outright, and `--local` together with `--remote` is exit 2.
 
+The store prefix is one or more segments of `a-z0-9` joined by single dashes (no leading,
+trailing or doubled dash), at most 32 characters: `rbd`, `pi-rex` and `a-b-c` are valid. The
+whole prefixes `gate` and `cmt`, and any prefix whose last segment is `w`, are reserved (they
+would collide with gate, comment and wisp ids), and every prefix refusal is exit 2. Without
+`--prefix`, the prefix is derived from the store parent directory name, lowercased, ASCII
+letters and digits only, first 8 characters, falling back to `rbd` when that is empty or
+reserved, so a dashed prefix comes only from an explicit `--prefix`:
+
+```sh
+rbd init --prefix pi-rex
+```
+
+The prefix is validated against that rule on every store open, so a store whose `config.yaml`
+holds a prefix over 32 characters, a reserved prefix or a malformed one exits 2 on any command
+(a long explicit prefix is no longer accepted).
+
 ### Work through an issue
 
 ```sh

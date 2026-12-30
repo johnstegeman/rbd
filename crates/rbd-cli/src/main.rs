@@ -60,7 +60,9 @@ enum Command {
     Where,
     /// Create a store for this directory; a rerun writes nothing.
     Init {
-        /// The issue id prefix (lowercase ASCII letters and digits).
+        /// The issue id prefix: segments of lowercase ASCII letters and digits
+        /// joined by single dashes, at most 32 characters; `gate`, `cmt` and
+        /// any prefix whose last segment is `w` are reserved.
         #[arg(long, value_name = "PREFIX")]
         prefix: Option<String>,
         /// The git remote URL for the data branch (default: the project
