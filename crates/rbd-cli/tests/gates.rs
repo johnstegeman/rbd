@@ -3,11 +3,14 @@
 //! and `gate resolve`, driven through the built `rbd` binary against a
 //! temporary store.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread::sleep;
 use std::time::Duration;
+
+use relate::Value;
 
 mod common;
 
@@ -70,6 +73,21 @@ fn has_id(data: &serde_json::Value, id: &str) -> bool {
         .expect("array")
         .iter()
         .any(|entry| entry["id"] == id)
+}
+
+/// Run one raw property assignment on the named node, straight into the graph:
+/// the way a crafted mixed gate (a combination `gate add` would refuse, as a
+/// merged gate can hold after an id collision) gets written.
+fn set_property(f: &Fixture, cypher: &str, id: &str) {
+    let data = f.path("ws/.rbd/data");
+    rbd_core::with_store_write(&data, |conn| {
+        let mut params = BTreeMap::new();
+        params.insert("id".to_string(), Value::String(id.to_string().into()));
+        conn.query_with_params(cypher, params)
+            .map_err(|err| rbd_core::Error::Unexpected(err.to_string()))?;
+        Ok(())
+    })
+    .expect("craft the graph by raw Cypher");
 }
 
 #[test]
@@ -897,4 +915,126 @@ fn gate_resolve_reports_not_ready_for_a_closed_issue() {
         run.stdout.trim(),
         format!("already passed {gate_id}; issue {issue} is not ready")
     );
+}
+
+/// A formula whose one step carries a human gate.
+const GATED_FORMULA: &str = r#"
+formula = "gated"
+
+[[steps]]
+id = "a"
+title = "A"
+
+[steps.gate]
+type = "human"
+"#;
+
+#[test]
+fn a_mixed_gate_is_handled() {
+    // ADR 0020: after an id collision a merged gate can hold `type: human`
+    // with a `timeout` set. It still holds and resolves, and `gate list`,
+    // `export` and `mol show` handle it as it stands.
+    let (f, cwd) = store("gate-mixed");
+    let issue = create_issue(&f, &cwd, "Mixed gate", "ada");
+    let gate = add_gate_json(
+        &f,
+        &cwd,
+        &[
+            &issue,
+            "--type",
+            "timer",
+            "--timeout",
+            "30m",
+            "--reason",
+            "wait",
+        ],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("gate id")
+        .to_string();
+    set_property(&f, "MATCH (g:Gate {name: $id}) SET g.type = 'human'", &gate);
+
+    // `gate list --json` reports the mix as it stands: type human, timeout 30m.
+    let listed = listed_gates(&f, &cwd, &["--all"]);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], gate.as_str(), "{listed:?}");
+    assert_eq!(listed[0]["type"], "human", "{listed:?}");
+    assert_eq!(listed[0]["timeout"], "30m", "{listed:?}");
+    assert!(listed[0]["await_id"].is_null(), "{listed:?}");
+
+    // The text form prints it the same way any gate is printed.
+    let text = run_as(&f, &cwd, &["gate", "list", &issue], "ada");
+    text.ok();
+    assert_eq!(
+        text.stdout,
+        format!("{gate} pending human {issue} timeout=30m: wait\n")
+    );
+
+    // `export` carries both fields.
+    let export = run_as(&f, &cwd, &["export"], "ada");
+    export.ok();
+    let raw_gate = export
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"kind\":\"gate\""))
+        .expect("one gate line");
+    let line: serde_json::Value = serde_json::from_str(raw_gate).expect("json line");
+    assert_eq!(line["id"], gate.as_str(), "{line}");
+    assert_eq!(line["type"], "human", "{line}");
+    assert_eq!(line["timeout"], "30m", "{line}");
+    assert!(line["await_id"].is_null(), "{line}");
+
+    // `gate resolve` works for it like any other gate.
+    let resolved = run_as(&f, &cwd, &["--json", "gate", "resolve", &gate], "ada");
+    resolved.ok();
+    let data = &resolved.json()["data"];
+    assert_eq!(data["state"], "passed", "{data}");
+    assert_eq!(data["type"], "human", "{data}");
+    assert_eq!(data["timeout"], "30m", "{data}");
+    assert!(data["await_id"].is_null(), "{data}");
+
+    // `mol show` lists a mixed gate on a molecule step without complaint: the
+    // formula's human gate, given a timeout straight in the graph.
+    let (f, cwd) = store("gate-mixed-mol");
+    f.write("formulas/gated.formula.toml", GATED_FORMULA)
+        .expect("write the formula");
+    let file = f
+        .path("formulas/gated.formula.toml")
+        .to_str()
+        .expect("the formula path is UTF-8")
+        .to_string();
+    let poured = run_as(
+        &f,
+        &cwd,
+        &["--json", "mol", "pour", "gated", "--file", &file],
+        "ada",
+    );
+    poured.ok();
+    let root = poured.json()["data"]["root"]
+        .as_str()
+        .expect("the poured root id")
+        .to_string();
+    let shown = run_as(&f, &cwd, &["--json", "mol", "show", &root], "ada");
+    shown.ok();
+    let gate_id = shown.json()["data"]["steps"][0]["gate"]["id"]
+        .as_str()
+        .expect("the step's gate id")
+        .to_string();
+    set_property(
+        &f,
+        "MATCH (g:Gate {name: $id}) SET g.timeout = '30m'",
+        &gate_id,
+    );
+    let shown = run_as(&f, &cwd, &["--json", "mol", "show", &root], "ada");
+    shown.ok();
+    assert_eq!(
+        shown.json()["data"]["steps"][0]["gate"],
+        serde_json::json!({"id": gate_id, "state": "pending"}),
+        "mol show lists the mixed gate"
+    );
+    let listed = listed_gates(&f, &cwd, &["--all"]);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["type"], "human", "{listed:?}");
+    assert_eq!(listed[0]["timeout"], "30m", "{listed:?}");
 }

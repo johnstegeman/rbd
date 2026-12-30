@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use common::{fresh, params, text};
 use rbd_core::{
-    doctor, init_store, render_note, validate_store, with_store_read, with_store_write,
-    ConflictRecord, DoctorOptions, Error, InitOptions, Note, Prop,
+    add_gate_fields, doctor, init_store, render_note, validate_store, with_store_read,
+    with_store_write, CheckStatus, ConflictRecord, DoctorOptions, Error, GateFields, InitOptions,
+    Note, Prop,
 };
 use relate::{Connection, Value};
 use serde_json::json;
@@ -667,10 +668,10 @@ fn a_node_created_in_this_transaction_is_not_a_stub() {
     );
 }
 
-/// A fresh store created by `rbd init` with prefix `bd`: `doctor` needs the
+/// A fresh store created by `rbd init` with `prefix`: `doctor` needs the
 /// whole store directory (`config.yaml`, the lock file, the git work tree and
 /// the ontology), not just a seeded `data` directory.
-fn bd_store(tag: &str) -> (PathBuf, PathBuf) {
+fn prefix_store(tag: &str, prefix: &str) -> (PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("rbd-validate-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let project = root.join("project");
@@ -679,30 +680,22 @@ fn bd_store(tag: &str) -> (PathBuf, PathBuf) {
         cwd: project,
         dir_flag: None,
         env_dir: None,
-        prefix: Some("bd".to_string()),
+        prefix: Some(prefix.to_string()),
         remote: None,
         local: true,
     })
-    .expect("init a bd-prefix store");
+    .unwrap_or_else(|err| panic!("init a {prefix}-prefix store: {err}"));
     (outcome.store, outcome.data)
+}
+
+/// A fresh store created by `rbd init` with prefix `bd`.
+fn bd_store(tag: &str) -> (PathBuf, PathBuf) {
+    prefix_store(tag, "bd")
 }
 
 /// A fresh store created by `rbd init` with prefix `pi-rex`.
 fn dashed_store(tag: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("rbd-validate-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let project = root.join("project");
-    std::fs::create_dir_all(&project).expect("create the project directory");
-    let outcome = init_store(&InitOptions {
-        cwd: project,
-        dir_flag: None,
-        env_dir: None,
-        prefix: Some("pi-rex".to_string()),
-        remote: None,
-        local: true,
-    })
-    .expect("init a dashed-prefix store");
-    (outcome.store, outcome.data)
+    prefix_store(tag, "pi-rex")
 }
 
 #[test]
@@ -830,6 +823,80 @@ fn a_dashed_prefix_reports_foreign_and_wrong_shape_ids() {
             .contains("a Gate id"),
         "{:?}",
         records
+    );
+    let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
+}
+
+#[test]
+fn mixed_gate_validates_and_doctors_clean() {
+    // ADR 0020: a merged gate after an id collision can hold a combination
+    // `gate add` would refuse (`type: human` with a `timeout`). Validation and
+    // doctor accept it as it stands; no new check rejects it.
+    let (store, data) = prefix_store("mixed-gate", "rbd");
+    let mut gate_id = String::new();
+    seed(&data, |conn| {
+        create_node(conn, "Issue", "rbd-aaaa", &[]);
+        let gate = add_gate_fields(
+            conn,
+            "rbd-aaaa",
+            Some("wait"),
+            &GateFields {
+                type_: "timer".to_string(),
+                timeout: Some("30m".to_string()),
+                await_id: None,
+            },
+            ACTOR,
+            CREATED,
+        )
+        .expect("add a timer gate");
+        assert_eq!(gate.timeout.as_deref(), Some("30m"));
+        // The mixed gate: a `timer`'s timeout under `type: human`.
+        exec(
+            conn,
+            "MATCH (g:Gate {name: $id}) SET g.type = 'human'",
+            &[("id", text(&gate.id))],
+        );
+        gate_id = gate.id;
+    });
+
+    let records = validate(&data);
+    assert!(
+        records.is_empty(),
+        "a mixed gate produces no validation record: {records:?}"
+    );
+    assert_eq!(
+        query_strings(
+            &data,
+            "MATCH (g:Gate) RETURN g.name, g.type, g.timeout, g.state",
+            &[],
+        ),
+        vec![vec![
+            gate_id,
+            "human".to_string(),
+            "30m".to_string(),
+            "pending".to_string(),
+        ]],
+        "the craft landed: type human with the timeout kept"
+    );
+
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    assert!(
+        report
+            .checks
+            .iter()
+            .all(|check| check.status != CheckStatus::Error),
+        "no doctor check fails on a mixed gate: {report:?}"
+    );
+    let notes = report
+        .checks
+        .iter()
+        .find(|check| check.check == "notes")
+        .expect("the notes check");
+    assert!(
+        notes.message.contains("2 of 2 note(s)"),
+        "the crafted gate note parsed: {}",
+        notes.message
     );
     let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
 }
