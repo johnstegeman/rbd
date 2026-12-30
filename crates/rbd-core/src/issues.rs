@@ -25,17 +25,22 @@ pub const STATUSES: &[&str] = &["open", "in_progress", "blocked", "closed", "def
 /// `blocked` is computed from edges rather than set.
 pub const UPDATABLE_STATUSES: &[&str] = &["open", "in_progress", "deferred"];
 
-/// Every issue type, in the documented order (ADR 0016). The CLI's `--type`
-/// filter, `update`, `wisp create` and the MCP schemas all read this one list.
-/// `convert-from-bd` keeps its own frozen five (`BD_KEPT_TYPES` in
-/// `crates/rbd-core/src/convert/mapping.rs`) so its output does not change
-/// when this list grows.
+/// Every issue type, in the documented order (ADR 0016, then `molecule` from
+/// ADR 0018). The CLI's `--type` filter, `update`, `wisp create` and the MCP
+/// schemas all read this one list. `convert-from-bd` keeps its own frozen
+/// five (`BD_KEPT_TYPES` in `crates/rbd-core/src/convert/mapping.rs`) so its
+/// output does not change when this list grows.
 pub const TYPES: &[&str] = &[
-    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+    "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
 ];
 
+/// The type of a molecule's root (ADR 0018): a container, never in `ready`,
+/// never in `blocked` and never claimable. A step is an ordinary issue whose
+/// parent is an issue of this type.
+pub const MOLECULE_TYPE: &str = "molecule";
+
 /// [`TYPES`] as an English list for `--type` help text: `task, bug, … or
-/// story`. The CLI's help strings are built from this, so a type added to
+/// molecule`. The CLI's help strings are built from this, so a type added to
 /// `TYPES` needs no other front-end change.
 pub fn types_help() -> String {
     match TYPES.split_last() {

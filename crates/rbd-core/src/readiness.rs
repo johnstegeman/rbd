@@ -11,7 +11,7 @@ use relate::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::issues::{list_issues, opt_str, run, Digest, ListFilter};
+use crate::issues::{list_issues, opt_str, run, Digest, ListFilter, MOLECULE_TYPE};
 
 /// The reasons query, copied verbatim from readiness.md 3.1.
 const REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue {status: 'open'}) WHERE b.status <> 'closed'
@@ -64,7 +64,9 @@ pub struct BlockedIssue {
 /// forced to open issues (`blocked_issues` keeps its own open-only listing);
 /// every other field — labels, type, assignee, priority, `include_wisps` —
 /// applies. A wisp never has a reason, so with `include_wisps` an open wisp
-/// stays in and a closed one is dropped by the open status.
+/// stays in and a closed one is dropped by the open status. A molecule root
+/// (type [`MOLECULE_TYPE`]) is a container: it is dropped whatever its
+/// reasons, so it is never ready.
 pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {
     let reasons = reasons_map(conn)?;
     let mut digests = list_issues(
@@ -76,7 +78,7 @@ pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Di
             ..filter.clone()
         },
     )?;
-    digests.retain(|digest| !reasons.contains_key(&digest.id));
+    digests.retain(|digest| digest.type_ != MOLECULE_TYPE && !reasons.contains_key(&digest.id));
     if let Some(limit) = filter.limit {
         digests.truncate(limit);
     }
@@ -84,7 +86,8 @@ pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Di
 }
 
 /// Every open issue with at least one reason, in `list` order, each with its
-/// reasons sorted by (kind, id) and deduplicated.
+/// reasons sorted by (kind, id) and deduplicated. A molecule root (type
+/// [`MOLECULE_TYPE`]) is a container and is never blocked.
 pub fn blocked_issues(conn: &mut Connection) -> Result<Vec<BlockedIssue>> {
     let reasons = reasons_map(conn)?;
     let digests = list_issues(
@@ -96,6 +99,9 @@ pub fn blocked_issues(conn: &mut Connection) -> Result<Vec<BlockedIssue>> {
     )?;
     let mut blocked = Vec::new();
     for digest in digests {
+        if digest.type_ == MOLECULE_TYPE {
+            continue;
+        }
         if let Some(issue_reasons) = reasons.get(&digest.id) {
             blocked.push(BlockedIssue {
                 digest,

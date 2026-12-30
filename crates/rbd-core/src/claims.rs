@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::deps::resolve_endpoint;
 use crate::error::{Error, Result};
-use crate::issues::{opt_str, params, read_digest, run, text, Digest, IdMode};
+use crate::issues::{opt_str, params, read_digest, run, text, Digest, IdMode, MOLECULE_TYPE};
 use crate::readiness::reasons_map;
 
 /// The actor a claim needs: `unknown` (the resolution fallback when neither
@@ -34,17 +34,20 @@ pub struct ClaimResult {
     pub changed: bool,
 }
 
-/// The claim fields of one issue.
+/// The claim fields of one issue, plus its type for the molecule-root refusal.
 struct ClaimState {
     status: String,
     claimed_by: Option<String>,
     claimed_at: Option<String>,
+    type_: String,
 }
 
 /// Claim an issue for `actor`, inside the caller's write transaction.
 ///
 /// The observed states, in this order (design section 4):
-/// no such issue is exit 3; a Wisp is exit 6; an `in_progress` issue claimed
+/// no such issue is exit 3; a Wisp is exit 6; a molecule root is exit 6
+/// (ADR 0018: a molecule is closed, not claimed, before any status rule); an
+/// `in_progress` issue claimed
 /// by this actor is an idempotent success (`changed: false`, nothing written);
 /// an `in_progress` issue claimed by another actor is exit 4 with `details`
 /// `{claimed_by, claimed_at}`; any other status than `open` (closed,
@@ -65,6 +68,12 @@ pub fn claim_issue(conn: &mut Connection, id: &str, actor: &str, now: &str) -> R
     }
     let id = resolve_endpoint(conn, id, IdMode::Write, CLAIM_COMMANDS)?;
     let state = read_claim_state(conn, &id)?;
+    if state.type_ == MOLECULE_TYPE {
+        return Err(Error::Validation(format!(
+            "{id} is a molecule root: a molecule is closed, not claimed; \
+             claim one of its steps"
+        )));
+    }
 
     if state.status == "in_progress" && state.claimed_by.as_deref() == Some(actor) {
         return finish(conn, &id, false);
@@ -184,7 +193,7 @@ fn holder_conflict(id: &str, owner: &str, claimed_at: Option<&str>) -> Error {
 fn read_claim_state(conn: &mut Connection, id: &str) -> Result<ClaimState> {
     let rows = run(
         conn,
-        "MATCH (i:Issue {name: $id}) RETURN i.status, i.claimed_by, i.claimed_at",
+        "MATCH (i:Issue {name: $id}) RETURN i.status, i.claimed_by, i.claimed_at, i.type",
         BTreeMap::from([("id".to_string(), text(id))]),
     )?;
     let row = rows
@@ -195,6 +204,7 @@ fn read_claim_state(conn: &mut Connection, id: &str) -> Result<ClaimState> {
         status: row.first().and_then(opt_str).unwrap_or_default(),
         claimed_by: row.get(1).and_then(opt_str),
         claimed_at: row.get(2).and_then(opt_str),
+        type_: row.get(3).and_then(opt_str).unwrap_or_default(),
     })
 }
 

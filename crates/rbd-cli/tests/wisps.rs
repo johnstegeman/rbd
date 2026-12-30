@@ -804,11 +804,11 @@ fn wisp_create_accepts_each_of_the_eight_types() {
         assert_eq!(show_wisp(&f, &cwd, id, "ada")["type"], type_);
     }
 
-    // `molecule` is not a type on this path either: exit 2.
+    // A type outside the list is exit 2 on this path too.
     let run = run_as(
         &f,
         &cwd,
-        &["--json", "wisp", "create", "Nope", "-t", "molecule"],
+        &["--json", "wisp", "create", "Nope", "-t", "milestone"],
         "ada",
     );
     run.failed(2);
