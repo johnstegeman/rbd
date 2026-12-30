@@ -4,7 +4,9 @@ Bead `rbd-h5g0`, epic `rbd-3df0` (pi-rex adoption, gap R1). The decisions are th
 settled in the design chat of 2026-12-29, recorded in `docs/ADRs/0018-molecules-and-formulas.md`
 and the DESIGN RULINGS comment on the bead, with five clarifications from the owner on
 2026-12-30 (designer rulings 1 to 5, folded into the sections below where they apply and
-listed in "Clarifications" for reference). `docs/ADRs/0022-exclude-molecule-steps.md` is a later
+listed in "Clarifications" for reference) and the rulings addendum of the same day (the nested
+`mol current` frame, `mol_pour` with no confirm field, one permitted ADR 0018 sentence).
+`docs/ADRs/0022-exclude-molecule-steps.md` is a later
 bead that depends on this one; nothing here implements it, but the step definition it relies on
 is fixed here. Where this document adds a detail nobody ruled on it is marked **(builder call)**
 so it can be checked and overridden.
@@ -36,14 +38,15 @@ close guard and metadata (ADR 0016, `rbd-wcly`).
    label) is not open, so it is never in `ready` and `claim` refuses it.
 4. The pour guard (`--unique-label`) refuses a second unfinished molecule carrying that label
    and names the existing root in the message and in `error.details`.
-5. `mol current` and `mol show` emit the field names the pi-rex molecule widget parses,
-   pinned by snapshot tests.
+5. `mol current` emits bd's nested `MoleculeProgress` shape that the pi-rex molecule widget
+   parses, and `mol show` the shape below, both pinned by snapshot tests.
 6. Two clones pouring concurrently produce a defined, validated outcome, covered by a sync test.
 7. MCP exposes `mol_pour`, `mol_show`, `mol_current`, `formula_list` as discoverable tools and
    `ready` gains a `mol` parameter, with the initial `tools/list` still under ADR 0012's
    12,000-character budget.
-8. Docs updated (implementation-spec, remaining-commands, PRD, README, CHANGELOG) without
-   rewriting ADR 0018's decision text or the ruling text; `mise run ci` passes.
+8. Docs updated (implementation-spec, remaining-commands, PRD, README, CHANGELOG) and ADR
+   0018's one permitted sentence corrected, without touching the ruling comments; `mise run ci`
+   passes.
 
 ## Non-goals
 
@@ -64,7 +67,7 @@ close guard and metadata (ADR 0016, `rbd-wcly`).
   are the existing `PARENT_OF` and `BLOCKS` edges. `validate_store`, `sync`, `doctor`, `export`
   and the merge driver see no new node or edge type.
 - A row that grows into a second `show`: the rows in `mol show`, `mol current` and `ready --mol`
-  are the ADR 0015 digest row.
+  are the ADR 0015 digest row (plus `created_at` in the `mol current` issue object).
 - A dry run that hides a refusal the real pour would make, or one that writes anything.
 - A formula loader that silently ignores a key, a misspelt step or a cyclic `needs`.
 
@@ -129,15 +132,19 @@ message:
 - `mol pour --file <path>` reads that one file: no search, and its `formula` must match the
   positional name (exit 6 when it does not).
 - Otherwise the search stops at the first hit by name in: the directories in `RBD_FORMULA_PATH`
-  (split on `:`; on Windows `;`), in the order given; `<store>/formulas/`; `~/.rbd/formulas/`.
-  Empty segments in `RBD_FORMULA_PATH` and directories that do not exist or cannot be read are
-  skipped **(builder call)**. A relative directory is resolved against the working directory.
-- `~` is `HOME` on Unix and `USERPROFILE` on Windows, read from the environment with no new
-  dependency; when neither is set the user directory is skipped **(builder call)**.
+  (split on `:`; on Windows `;`), in the order given; `<store>/formulas/` (the `.rbd`
+  directory, beside `config.yaml` and `data/` — never synced, never walked by `validate` or
+  `doctor`); `~/.rbd/formulas/`. Empty segments in `RBD_FORMULA_PATH` and directories that do not
+  exist or cannot be read are skipped **(builder call)**. A relative directory is resolved
+  against the working directory.
+- `~` comes from the existing account-home lookup in `resolve.rs` (`account_home_dir`:
+  `HOME`, else `USERPROFILE` on Windows, else none — the user directory is then skipped)
+  **(builder call)**. No new dependency.
 - A formula's name is the file base: `superpowers-workflow.formula.toml` is
   `superpowers-workflow`. Files that do not end in `.formula.toml` are ignored.
 - `rbd formula list [--json]` lists every file hit, one row per file: `{name, description,
-  version, source, shadowed}` where `source` is the directory that holds it and `shadowed` is
+  version, source, shadowed}` where `version` is normalised to a string as in
+  `mol.formula_version`, `source` is the directory that holds it, and `shadowed` is
   true for every hit after the first of the same name (the first is the one `mol pour` uses).
   `description` and `version` are null when the file has none or does not parse **(builder
   call: `formula list` never fails on a broken file; the error surfaces when pouring it)**.
@@ -157,7 +164,8 @@ message:
 - **Edges.** `PARENT_OF` from the root to each step (the existing parent edge). Each `needs`
   entry is a `BLOCKS` edge from the needed step to the needing step. No other edge is created.
 - **Gates.** A step with `[steps.gate]` gets a human gate, created through the existing gate
-  model (`gates::add_gate`), with the step id recorded in its metadata as key `step` (value the
+  model (`gates::add_gate`, then `gates::update_gate_metadata` to set the key — `add_gate` takes
+  no metadata at creation), with the step id recorded in its metadata as key `step` (value the
   formula step id).
 - **Metadata.** Root and every step carry `mol.formula` (the formula name) and, when the
   formula states one, `mol.formula_version` (as a string).
@@ -210,8 +218,9 @@ rbd mol pour <name> [--file <path>] [--var K=V]... [--label L]... [--unique-labe
   with the root id** so a script can take the last line.
 - **Labels.** `--label` is applied to the root and to every step, together with `step:<id>` and
   the formula's `labels` on the steps; all labels are normalised as `create`/`update` do
-  (deduplicated, sorted, empty refused). A formula `labels` entry starting with `step:` is
-  refused, exit 6 naming it: that prefix is the caller's step protocol **(builder call)**.
+  (deduplicated, sorted, empty refused). A label starting with `step:`, in a formula's `labels`
+  or in a `--label` value, is refused, exit 6 naming it: that prefix is the caller's step
+  protocol **(builder call)**.
 - **Several pours.** Without `--unique-label` two pours of the same formula both succeed, in one
   store and across clones; ids differ because they are minted per root.
 
@@ -229,23 +238,35 @@ descendants of the named molecule:
   resolves to its root first, as in `mol show`)**. An id that is not a molecule (or a
   descendant of one) is exit 6; a missing id is exit 3.
 - Steps behind an unmet `needs` or a pending gate stay out, closed steps stay out, gates are
-  never listed as work, the root itself is never listed. The rest of the ready filter applies
-  (labels, priority, `--include-wisps`, `--limit`).
+  never listed as work, the root itself is never listed. The rest of the ready filter applies:
+  `--label`, `--label-any`, `--include-wisps` and `--limit` (ready has no `--priority` flag).
 - JSON `data`: `{molecule_id, molecule_title, total_steps, ready_steps, steps}` where
-  `total_steps` counts every step of the molecule (closed included) and `ready_steps` is the
-  number of rows **(builder call)**.
+  `total_steps` counts every step of the molecule (closed included) and `ready_steps` counts
+  every ready step of the molecule, before `--limit` truncates the rows **(builder call)**.
+  The rows are the ADR 0015 digest rows, the shape pi-beads' `fmtMolReady` reads.
 - `--mol` with `--exclude-molecule-steps` is exit 2 (ADR 0022, later bead — the combination is
   reserved, not built here).
 
 **`rbd mol current [<root>] [--json]`** — one frame:
 
-- JSON `data` is a **one-element array**: `[{molecule_id, molecule_title, current_step,
-  next_step, completed, total}]`. A step object is `{id, title, labels, status}`.
+- JSON `data` is a **one-element array** of frames in bd's `MoleculeProgress` shape:
+  `[{molecule_id, molecule_title, current_step, next_step, steps, completed, total}]`.
+- `current_step` and `next_step` are the issue object (below), or null when finished.
+- `steps` is `[{issue, status, is_current}]` in dotted order, closed steps included.
+- `status` is one of `done` (closed), `current` (`in_progress`), `ready` (open and in the ready
+  set), `blocked` (open or deferred with a non-closed blocker or a pending gate), `pending`
+  (anything else). `is_current` is true only for the `in_progress` step.
+- The issue object is the ADR 0015 digest row plus `created_at` (the widget sorts on it), with
+  no `issue_type` alias: the widget defaults it to `task`.
+- Each `steps` entry also carries an additive `gate: {id, state}` or null. rbd keeps gates as
+  Gate nodes and never models a gate as a step issue, so pi-rex's `waitingReviewStep` scan for
+  `issue_type === "gate"` needs a small pi-rex-side change to read this field.
 - Without `<root>`: the one unfinished (root not closed) molecule in the store. None is exit 3;
   two or more is exit 6 with `error.details: {"candidates": [{root, title, status, progress}]}`
   **(builder call on the details key)**. With `<root>` (or a step, which resolves to its root)
   that molecule is used whatever its state: a finished molecule returns a frame with
-  `current_step: null` and `next_step: null`.
+  `current_step: null` and `next_step: null`. A closed root is finished whatever its steps
+  say, so a closed molecule returns nulls too, still counting `completed` and `total`.
 - `current_step`: the `in_progress` step with the lowest dotted number; failing that the
   lowest-numbered ready step; a step whose gate is pending counts as ready for this purpose.
   `next_step`: the lowest-numbered non-closed step that would become ready once the current
@@ -259,11 +280,21 @@ progress: {done, total}}`:
 - The argument may be the root or any step of it, resolved to the root **(builder call: same
   resolution as `mol current`)**; a missing id is exit 3, a non-molecule is exit 6.
 - `steps` are in dotted order and include closed steps. `needs` is the list of step ids this
-  step waits on. `gate` is `{id, state}` for the step's newest gate by `created_at` then id
+  step waits on, as the formula's step keys (the `step:<key>` part), in formula order
+  **(builder call)**. `gate` is `{id, state}` for the step's newest gate by `created_at` then id
   (pending preferred over passed when both exist) **(builder call)**, null when the step has
   none.
 - `progress` is `{done, total}`: closed steps over all steps, the same pair the guard's
   `molecule_exists` details carry.
+
+**Open question for the owner (raised 2026-12-30).** Checked as instructed: bd's real
+`mol show --json` is a subgraph, `{root, issues, dependencies, variables, is_compound,
+bonded_from}` (`beads/cmd/bd/mol_show.go`), with no `steps` and no `progress`. No pi-rex parser
+reads it: pi-beads passes `mol show <id> --json` through verbatim
+(`packages/pi-beads/src/index.ts:2414-2433`) under a loose output schema, and the widget never
+calls it. So the ruled `{root, steps, progress}` conflicts with bd's shape but not with any
+parser, and the addendum's principle does not decide it. The shape above stands unless the
+owner rules otherwise.
 
 ### Sync (ruling 6)
 
@@ -276,10 +307,13 @@ two-clone test covers it.
 
 - `mol_pour`, `mol_show`, `mol_current`, `formula_list` are registered as hidden tools
   (`crates/rbd-mcp/src/tools/hidden.rs`), reached through `discover_tools` / `get_tool_info`, so
-  the initial `tools/list` does not grow by their descriptions. `mol_pour` is a write tool under
-  the normal confirm rule (`confirm: true`); `mol_show`, `mol_current` and `formula_list` are
-  read-only.
-- `ready` gains a `mol` parameter (string, optional) mirroring `--mol`.
+  the initial `tools/list` does not grow by their descriptions. `mol_pour` is an ordinary write
+  tool with no `confirm` field (the confirm rule covers only the destructive tools and
+  `close --force`); `mol_show`, `mol_current` and `formula_list` are read-only.
+- `ready` gains a `mol` parameter (string, optional) mirroring `--mol`. With `mol` set the
+  result is the CLI's `--json` data object (`{molecule_id, molecule_title, total_steps,
+  ready_steps, steps}`), not the `{items, next_cursor}` paging envelope; `limit` (default 50,
+  max 200) still caps the rows.
 - The measured initial `tools/list` size is reported in the ADR 0018 consequences and stays
   under 12,000 characters.
 
@@ -297,9 +331,21 @@ two-clone test covers it.
 - `README.md`: the new commands in the command tour, `RBD_FORMULA_PATH` beside the other
   environment variables, and the `tools/list` note if it names a size.
 - `CHANGELOG.md`: one entry under the unreleased heading.
-- **Do not edit** ADR 0018's decision text or the DESIGN RULINGS comment. The only ADR change
-  permitted is the Consequences line that records the measured `tools/list` size, if the house
-  style records it there.
+- **ADR 0018 edit, in the implementation change and not before** (owner permission 2026-12-30):
+  exactly one sentence of the decision text changes, in the "Reads, with bd's field names"
+  bullet. Replace
+
+  > `mol current [<root>]` returns a one-element array of frames `{molecule_id, molecule_title, current_step, next_step, completed, total}`: current is the `in_progress` step with the lowest number, else the lowest-numbered ready step (a pending-gate step counts as current); next is the lowest-numbered non-closed step that becomes ready once current closes; both are null when finished.
+
+  with
+
+  > `mol current [<root>]` returns a one-element array of frames in bd's `MoleculeProgress` shape, `{molecule_id, molecule_title, current_step, next_step, steps, completed, total}`: `current_step` and `next_step` are issue rows (the ADR 0015 digest plus `created_at`), and `steps` is `[{issue, status, is_current}]` in dotted order with `status` one of `done`, `current`, `ready`, `blocked`, `pending` and `is_current` true only for the `in_progress` step. Each `steps` entry also carries an additive `gate: {id, state}` or null, because rbd keeps gates as Gate nodes and not as step issues. Current is the `in_progress` step with the lowest number, else the lowest-numbered ready step (a pending-gate step counts as current); next is the lowest-numbered non-closed step that becomes ready once current closes; both are null when finished. Where a field shape here differs from bd's, the shape the pi-rex parsers read wins, unless matching it would need a gate step.
+
+  and add one Consequences line: "pi-rex's molecule widget needs one change: its gate-waiting
+  view scans steps for `issue_type === \"gate\"`, which rbd does not emit; it reads the `gate`
+  field on each step instead." The Consequences line that records the measured `tools/list`
+  size (if the house style records it there) is the only other ADR change. No other ADR text
+  and no ruling comment is touched.
 
 ## Clarifications (owner, 2026-12-30)
 
@@ -315,6 +361,15 @@ two-clone test covers it.
    in `mol.formula_version`.
 5. `molecule` is added to the issue-type allowlist so `list --type molecule` works, and
    `create -t molecule` is accepted, but `pour` is the supported way to make one.
+6. (rulings addendum, 2026-12-30) `mol current` uses bd's nested `MoleculeProgress` shape:
+   `steps` entries `{issue, status, is_current}` plus an additive `gate: {id, state}` or null,
+   and `current_step` / `next_step` as issue objects. Where a ruled JSON shape conflicts with
+   what a pi-rex parser actually reads, bd's real shape wins, unless matching it would need a
+   gate step; additive fields are fine.
+7. `mol_pour` is an ordinary write tool with no `confirm` field; confirm covers only the
+   destructive tools and `close --force`.
+8. ADR 0018 gets exactly one decision-text edit (the `mol current` sentence) and one
+   Consequences line, in the implementation change and not before — see Docs.
 
 ## Builder calls
 
@@ -355,7 +410,10 @@ two-clone test covers it.
   gives a reliable message; a test asserts the key appears in it).
 - The formula fixture: a checked-in copy of the pi-superpowers-plus formula at version 3
   (`tests/fixtures/formulas/superpowers-workflow.formula.toml`, 12 steps and 3 human gates —
-  the rulings' "13 steps" predates version 3), never a path into the pi-rex checkout.
+  the rulings' "13 steps" predates version 3), copied from pi-rex
+  `packages/pi-superpowers-plus/formulas/superpowers-workflow.formula.toml` (or
+  `~/.beads/formulas/`), never from the older v1 `~/Projects/_ai/pi-superpowers-plus` copy and
+  never a path into the pi-rex checkout.
 - The docs edits listed above.
 
 ## Test plan
@@ -398,13 +456,16 @@ two-clone test covers it.
   steps warns and closes.
 - **`ready --mol`**: only descendants; `{molecule_id, molecule_title, total_steps, ready_steps,
   steps}`; a step id resolves to its root; a missing id is exit 3; a non-molecule is exit 6;
-  limit after the restriction; label and priority filters apply.
-- **`mol current` / `mol show`**: snapshot tests pinning the exact JSON of one poured molecule's
-  frame and `mol show` output (field names and order); one unfinished molecule with no `<root>`;
+  limit after the restriction; label and label-any filters apply.
+- **`mol current` / `mol show`**: snapshot tests pin the nested frame shape (keys and order),
+  the `steps` entry shape (`issue`, `status`, `is_current`, `gate`), the issue object (digest
+  plus `created_at`, no `issue_type`) and `mol show` output; one unfinished molecule with no
+  `<root>`;
   none is exit 3; two is exit 6 with `candidates`; a closed molecule gives nulls; `current_step`
   prefers `in_progress` over ready; pending-gate step counts as current; `mol show` accepts a
   step id.
-- **Search**: `--file` reads that file instead of searching (a name mismatch is exit 6); precedence across
+- **Search**: `--file` reads that file instead of searching (a name mismatch is exit 6);
+  precedence across
   `RBD_FORMULA_PATH` dirs, `<store>/formulas/` and `~/.rbd/formulas/`; first hit wins; a shadowed
   file is listed with `shadowed: true` and the later one is not used; a missing dir is skipped;
   a broken file is listed with nulls and fails on pour; `RBD_FORMULA_PATH` with several dirs
@@ -412,9 +473,9 @@ two-clone test covers it.
   function taking the separator) rather than only on Windows.
 - **Two-clone sync**: both clones pour the same formula, sync, both molecules exist, `validate`
   passes, `mol current` without a root is exit 6 with two candidates.
-- **MCP**: `discover_tools` lists the four new tools; `mol_pour` requires confirm; `ready` takes
-  `mol`; the initial `tools/list` snapshot stays under 12,000 characters and its size is
-  reported.
+- **MCP**: `discover_tools` lists the four new tools; `mol_pour` is an ordinary write tool
+  with no `confirm` field; `ready` takes `mol`; the initial `tools/list` snapshot stays under
+  12,000 characters and its size is reported.
 - `mise run ci`, and `mise run test-linux` before hand-off.
 
 ## Existing tests that change
@@ -425,7 +486,8 @@ two-clone test covers it.
   `molecule` joins it (the help is built from `TYPES`, so only a snapshot of the list itself
   needs touching).
 - `crates/rbd-cli/tests/mcp_protocol.rs` — the initial `tools/list` character count (the
-  budget assertion stays; the printed measurement moves).
+  budget assertion stays; the printed measurement moves), and its hidden-tool name list and
+  count (33 tools today, 37 with the four new ones).
 - `crates/rbd-dist/tests/notices.rs` — fails until `THIRDPARTY-NOTICES.md` is regenerated after
   the TOML crate is added.
 - No golden-note change: `tests/golden/issue-note.md` pins a `task` issue with no metadata, and
@@ -443,9 +505,11 @@ two-clone test covers it.
    claimable nor ready.
 3. The `--unique-label` guard refuses a second unfinished molecule carrying the label, exit 4
    code `molecule_exists`, naming the existing root and its `{done, total}` progress.
-4. `mol current` and `mol show` JSON match what the pi-rex molecule widget parses, pinned by
-   snapshot tests; the `ready --mol` shape is as above.
+4. `mol current` JSON is bd's nested frame shape the pi-rex widget parses, with the additive
+   `gate` field and the pi-rex-side gate-view change noted; `mol show` and `ready --mol` match
+   the shapes above; all pinned by snapshot tests.
 5. Two clones pouring concurrently both keep a valid molecule, covered by a sync test.
-6. ADR 0018 exists (already accepted, decision text untouched); implementation-spec,
-   remaining-commands, PRD, README and CHANGELOG updated; `THIRDPARTY-NOTICES.md` regenerated;
+6. ADR 0018's `mol current` sentence is corrected and its Consequences carries the widget line,
+   in the implementation change; implementation-spec, remaining-commands, PRD, README and
+   CHANGELOG updated; `THIRDPARTY-NOTICES.md` regenerated;
    `mise run ci` passes.
