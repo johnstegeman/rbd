@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use common::{fresh, params, text};
+use rbd_core::convert::MintedReport;
 use rbd_core::{
     blocked_issues, convert_from_bd, create_issue, dep_add, doctor, export_lines, init_store,
-    list_memories, lock, prime, ready_issues, remember, validate_store, with_store_read,
-    with_store_write, CheckStatus, Config, ConvertInput, ConvertRequest, CreatedReport,
-    DoctorOptions, EdgeCounts, Error, InitOptions, ListFilter, NewIssue, PrimeOptions,
-    PrimeWorkspace, DEFAULT_BRANCH, DEFAULT_PRIME_BUDGET, SCHEMA_VERSION,
+    list_memories, lock, mol_current, mol_ready, mol_show, prime, ready_issues, remember,
+    show_issue, validate_store, with_store_read, with_store_write, CheckStatus, Config,
+    ConvertInput, ConvertRequest, CreatedReport, DoctorOptions, EdgeCounts, Error, InitOptions,
+    ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, DEFAULT_BRANCH, DEFAULT_PRIME_BUDGET,
+    SCHEMA_VERSION,
 };
 use relate::Value;
 use serde_json::{json, Value as Json};
@@ -20,14 +22,19 @@ use serde_json::{json, Value as Json};
 const ACTOR: &str = "tester";
 const NOW: &str = "2026-12-22T17:52:01.123Z";
 
-fn fixture_path() -> PathBuf {
+/// One checked-in conversion fixture, by file name.
+fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/convert-from-bd/bd-export.jsonl")
+        .join("../../tests/fixtures/convert-from-bd")
+        .join(name)
+}
+
+fn fixture_path() -> PathBuf {
+    fixture("bd-export.jsonl")
 }
 
 fn real_fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/convert-from-bd/bd-export-real.jsonl")
+    fixture("bd-export-real.jsonl")
 }
 
 /// A fresh store directory with prefix `bd`: the config, the data directory and
@@ -41,14 +48,14 @@ impl Drop for TempRoot {
     }
 }
 
-/// A fresh store directory with prefix `bd`: the config, the data directory and
-/// the committed ontology, plus the cleanup guard for the test's temp root.
-fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
+/// A fresh store directory with the given prefix: the config and the data
+/// directory, plus the cleanup guard for the test's temp root.
+fn prefix_store(tag: &str, prefix: &str) -> (PathBuf, PathBuf, TempRoot) {
     let data = fresh(tag);
     let store = data.parent().expect("store root").to_path_buf();
     Config {
         schema_version: SCHEMA_VERSION,
-        prefix: "bd".to_string(),
+        prefix: prefix.to_string(),
         remote: String::new(),
         branch: DEFAULT_BRANCH.to_string(),
         unknown: Vec::new(),
@@ -57,6 +64,12 @@ fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
     .expect("write config.yaml");
     let root = TempRoot(store.clone());
     (store, data, root)
+}
+
+/// A fresh store directory with prefix `bd`: the config, the data directory and
+/// the committed ontology, plus the cleanup guard for the test's temp root.
+fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
+    prefix_store(tag, "bd")
 }
 
 /// A store created by `rbd init --prefix bd --local` inside a fresh temp root:
@@ -84,15 +97,26 @@ fn fixture_input() -> ConvertInput {
     ConvertInput::File(fixture_path())
 }
 
-fn request(data: &Path, input: ConvertInput, dry_run: bool, skip_invalid: bool) -> ConvertRequest {
+/// A conversion request for a store with the given prefix.
+fn request_with_prefix(
+    prefix: &str,
+    data: &Path,
+    input: ConvertInput,
+    dry_run: bool,
+    skip_invalid: bool,
+) -> ConvertRequest {
     ConvertRequest {
         data: data.to_path_buf(),
-        prefix: "bd".to_string(),
+        prefix: prefix.to_string(),
         input,
         dry_run,
         skip_invalid,
         actor: ACTOR.to_string(),
     }
+}
+
+fn request(data: &Path, input: ConvertInput, dry_run: bool, skip_invalid: bool) -> ConvertRequest {
+    request_with_prefix("bd", data, input, dry_run, skip_invalid)
 }
 
 /// An export file written under the system temp directory for one test; the
@@ -143,6 +167,18 @@ fn read_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// The store's note files (everything under `dir` except relate's `.relate*`
+/// sidecar files), relative to `dir`, with their bytes.
+fn note_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    read_tree(dir)
+        .into_iter()
+        .filter(|(rel, _)| {
+            !rel.components()
+                .any(|part| part.as_os_str().to_string_lossy().starts_with(".relate"))
+        })
+        .collect()
+}
+
 /// The store's export lines as JSON values.
 fn exported(data: &Path) -> Vec<Json> {
     with_store_read(data, |conn| export_lines(conn, true))
@@ -170,6 +206,21 @@ fn by_key(lines: &[Json]) -> BTreeMap<(String, String), Json> {
 
 fn lines_of_kind<'a>(lines: &'a [Json], kind: &str) -> Vec<&'a Json> {
     lines.iter().filter(|line| line["kind"] == kind).collect()
+}
+
+/// The converted Issue line whose labels carry `bd-id:<bd_id>`.
+fn issue_for_bd_id<'a>(lines: &'a [Json], bd_id: &str) -> &'a Json {
+    let label = format!("bd-id:{bd_id}");
+    lines_of_kind(lines, "issue")
+        .into_iter()
+        .find(|line| {
+            line["labels"].as_array().is_some_and(|labels| {
+                labels
+                    .iter()
+                    .any(|value| value.as_str() == Some(label.as_str()))
+            })
+        })
+        .unwrap_or_else(|| panic!("an issue labelled {label} in the export"))
 }
 
 fn edge_total(counts: &EdgeCounts) -> usize {
@@ -1232,4 +1283,561 @@ fn perf_convert_2000_issues() {
         elapsed < CONVERT_BUDGET,
         "conversion took {elapsed:?}, over the {CONVERT_BUDGET:?} budget"
     );
+}
+
+#[test]
+fn converted_molecule_works_end_to_end() {
+    // The open molecule root `bd-mol-1a2b` (minted) with its steps, a gated
+    // step, a kept plain-id step, deeper descendants, a closed root, a template
+    // root and a skipped swarm molecule.
+    let (store, data, _root) = initialised_store("molecules-e2e");
+    let outcome = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("molecules.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the molecules fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert!(!outcome.blocked);
+    assert_eq!(
+        outcome.report.created.molecules, 2,
+        "{:?}",
+        outcome.report.created
+    );
+    assert_eq!(
+        outcome.report.created.molecule_steps, 4,
+        "{:?}",
+        outcome.report.created
+    );
+    assert_eq!(
+        outcome.report.minted,
+        MintedReport {
+            count: 8,
+            by_reason: BTreeMap::from([
+                ("issue".to_string(), 2),
+                ("molecule_descendant".to_string(), 1),
+                ("molecule_root".to_string(), 2),
+                ("molecule_step".to_string(), 3),
+            ]),
+        },
+        "{:?}",
+        outcome.report.minted
+    );
+
+    let lines = exported(&data);
+    let root_line = issue_for_bd_id(&lines, "bd-mol-1a2b");
+    let root = root_line["id"].as_str().expect("root id").to_string();
+    assert_ne!(root, "bd-mol-1a2b", "the molecule root is minted");
+    assert!(root.starts_with("bd-"), "{root}");
+    assert_eq!(root_line["issue_type"], "molecule");
+    assert_eq!(root_line["status"], "open");
+
+    let (show, frames, ready) = with_store_read(&data, |conn| {
+        let show = mol_show(conn, &root)?;
+        let frames = mol_current(conn, Some(&root))?;
+        let ready = mol_ready(conn, &root, &ListFilter::default())?;
+        Ok((show, frames, ready))
+    })
+    .expect("mol show, mol current and ready --mol run on the converted molecule");
+
+    // Three steps: the two numbered ones and the kept plain id last. The gate
+    // record is a Gate note, not a step.
+    let step_ids: Vec<String> = show.steps.iter().map(|step| step.row.id.clone()).collect();
+    assert_eq!(step_ids.len(), 3, "{step_ids:?}");
+    assert_eq!(
+        step_ids.last().expect("steps").as_str(),
+        "bd-plain",
+        "the kept plain step lists after the numbered steps: {step_ids:?}"
+    );
+    let gated: Vec<_> = show
+        .steps
+        .iter()
+        .filter(|step| step.gate.is_some())
+        .collect();
+    assert_eq!(gated.len(), 1, "{step_ids:?}");
+    let gate = gated[0].gate.as_ref().expect("the gate on the gated step");
+    assert_eq!(gate.state, "pending", "{gate:?}");
+    let gates = lines_of_kind(&lines, "gate");
+    assert_eq!(
+        gates.len(),
+        1,
+        "the gate record became one Gate note, not a step"
+    );
+    assert_eq!(gates[0]["issue"], gated[0].row.id.as_str());
+
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].total, 3);
+    assert_eq!(ready.total_steps, 3);
+    assert_eq!(
+        ready.ready_steps,
+        2,
+        "the pending gate holds its step: {:?}",
+        ready
+            .steps
+            .iter()
+            .map(|step| step.id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(ready.steps.iter().any(|step| step.id == "bd-plain"));
+
+    // The one open molecule root (the closed root stays closed, and the
+    // template molecule is an epic).
+    assert_eq!(
+        count_of(
+            &data,
+            "MATCH (i:Issue) WHERE i.type = 'molecule' AND i.status <> 'closed' RETURN count(i)"
+        ),
+        1
+    );
+
+    // The deeper descendants kept their parents: the dotted one under the
+    // second step, the kept plain one under bd-plain.
+    let descendant = issue_for_bd_id(&lines, "bd-mol-a1b2.1");
+    assert_eq!(
+        descendant["id"],
+        format!("{root}.2.1"),
+        "the dotted descendant keeps its suffix under its mapped parent"
+    );
+    assert!(
+        by_key(&lines).contains_key(&("issue".to_string(), "bd-deep".to_string())),
+        "a kept deeper descendant keeps its id"
+    );
+    // `source_formula` sets mol.formula.
+    let from_formula = by_key(&lines)
+        .get(&("issue".to_string(), "bd-frm1".to_string()))
+        .expect("bd-frm1 keeps its id")
+        .clone();
+    assert_eq!(
+        from_formula["metadata"],
+        json!({"mol.formula": "superpowers-workflow"})
+    );
+
+    // doctor and validate are clean.
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, NOW).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "bd", ACTOR, NOW, &BTreeSet::new())
+    })
+    .expect("validate the converted store");
+    assert!(
+        records.is_empty(),
+        "a converted store validates clean: {records:?}"
+    );
+}
+
+#[test]
+fn two_conversions_of_one_export_are_identical() {
+    let (_store_a, data_a, _root_a) = prefix_store("dashed-a", "pi-rex");
+    let (_store_b, data_b, _root_b) = prefix_store("dashed-b", "pi-rex");
+    let a = convert_from_bd(&request_with_prefix(
+        "pi-rex",
+        &data_a,
+        ConvertInput::File(fixture("dashed-prefix.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert into store a");
+    let b = convert_from_bd(&request_with_prefix(
+        "pi-rex",
+        &data_b,
+        ConvertInput::File(fixture("dashed-prefix.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert into store b");
+    assert!(a.report.problems.is_empty(), "{:?}", a.report.problems);
+    assert!(b.report.problems.is_empty(), "{:?}", b.report.problems);
+    assert_eq!(
+        note_files(&data_a),
+        note_files(&data_b),
+        "two conversions of one export write the same note files"
+    );
+
+    let lines = exported(&data_a);
+    let map = by_key(&lines);
+    // The plain id and its dotted child are kept, with no bd-id label.
+    for kept in ["pi-rex-8qpl", "pi-rex-8qpl.1"] {
+        let line = map
+            .get(&("issue".to_string(), kept.to_string()))
+            .unwrap_or_else(|| panic!("the kept id {kept} exists"));
+        assert_eq!(line["labels"], json!([]), "{kept} gets no bd-id label");
+    }
+    let child = map[&("issue".to_string(), "pi-rex-8qpl.1".to_string())].clone();
+    let deps = child["dependencies"].as_array().expect("dependencies");
+    assert!(
+        deps.iter()
+            .any(|dep| { dep["depends_on_id"] == "pi-rex-8qpl" && dep["type"] == "parent-child" }),
+        "the kept child keeps its parent edge: {deps:?}"
+    );
+
+    // The molecule root is minted under the dashed prefix, with a bd-id label.
+    let root = issue_for_bd_id(&lines, "pi-rex-mol-2j7d");
+    let root_id = root["id"].as_str().expect("minted root id");
+    assert_ne!(root_id, "pi-rex-mol-2j7d");
+    assert!(root_id.starts_with("pi-rex-"), "{root_id}");
+    assert_eq!(root["issue_type"], "molecule");
+    assert_eq!(root["status"], "open");
+
+    // The template molecule root becomes an epic with bd-type:molecule.
+    let proto = issue_for_bd_id(&lines, "pi-rex-proto-3k9x");
+    assert_ne!(proto["id"], "pi-rex-proto-3k9x");
+    assert_eq!(proto["issue_type"], "epic");
+    assert_eq!(proto["status"], "deferred");
+    let labels: Vec<&str> = proto["labels"]
+        .as_array()
+        .expect("labels")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    for expected in ["bd-id:pi-rex-proto-3k9x", "bd-type:molecule", "template"] {
+        assert!(
+            labels.contains(&expected),
+            "{expected} missing from {labels:?}"
+        );
+    }
+
+    assert_eq!(
+        a.report.minted,
+        MintedReport {
+            count: 2,
+            by_reason: BTreeMap::from(
+                [("issue".to_string(), 1), ("molecule_root".to_string(), 1),]
+            ),
+        },
+        "{:?}",
+        a.report.minted
+    );
+}
+
+#[test]
+fn typed_gates_metadata_types_and_dashed_prefix_convert() {
+    // --- typed gates (prefix `bd`) ---
+    let (_store, data, _root) = convert_store("typed-gates");
+    let outcome = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("typed-gates.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the typed-gates fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert_eq!(
+        outcome.report.created.gates, 16,
+        "{:?}",
+        outcome.report.created
+    );
+    assert_eq!(
+        outcome.report.gates.by_rbd_type,
+        BTreeMap::from([
+            ("gh:pr".to_string(), 1),
+            ("gh:run".to_string(), 1),
+            ("human".to_string(), 11),
+            ("timer".to_string(), 3),
+        ]),
+        "{:?}",
+        outcome.report.gates
+    );
+    assert_eq!(outcome.report.gates.degraded, 6);
+    let lines = exported(&data);
+    let mut timeouts: Vec<String> = lines_of_kind(&lines, "gate")
+        .into_iter()
+        .filter(|gate| gate["type"] == "timer")
+        .map(|gate| {
+            gate["timeout"]
+                .as_str()
+                .expect("a timer gate carries a timeout")
+                .to_string()
+        })
+        .collect();
+    timeouts.sort();
+    assert_eq!(timeouts, vec!["1d", "1h30m", "30m"], "{timeouts:?}");
+
+    // --- metadata (prefix `bd`) ---
+    let (_store, data, _root) = convert_store("metadata-fixture");
+    let outcome = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("metadata.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the metadata fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert_eq!(
+        outcome.report.created.issues, 7,
+        "{:?}",
+        outcome.report.created
+    );
+    assert_eq!(outcome.report.created.wisps, 1);
+    assert_eq!(outcome.report.created.gates, 1);
+    assert_eq!(
+        outcome.report.dropped.metadata_keys,
+        BTreeMap::from([
+            ("a.b".to_string(), 1),
+            ("bad key".to_string(), 1),
+            ("big".to_string(), 1),
+            ("k256".to_string(), 1),
+            ("k257".to_string(), 1),
+            ("k258".to_string(), 1),
+            ("k259".to_string(), 1),
+            ("w.k".to_string(), 1),
+        ]),
+        "{:?}",
+        outcome.report.dropped.metadata_keys
+    );
+    let (met1, met2, met5, met6, met7) = with_store_read(&data, |conn| {
+        Ok((
+            show_issue(conn, "bd-met1", false)?,
+            show_issue(conn, "bd-met2", false)?,
+            show_issue(conn, "bd-met5", false)?,
+            show_issue(conn, "bd-met6", false)?,
+            show_issue(conn, "bd-met7", false)?,
+        ))
+    })
+    .expect("show the metadata issues");
+    assert_eq!(
+        met1.metadata,
+        BTreeMap::from([("cost.total".to_string(), "1".to_string())])
+    );
+    assert_eq!(
+        met2.metadata,
+        BTreeMap::from([
+            ("arr".to_string(), "[1,\"a\"]".to_string()),
+            ("b".to_string(), "false".to_string()),
+            ("n".to_string(), "2".to_string()),
+        ]),
+        "null and the empty object produce no key: {:?}",
+        met2.metadata
+    );
+    assert_eq!(
+        met5.metadata,
+        BTreeMap::from([("a.b".to_string(), "1".to_string())]),
+        "a duplicate flattened key keeps the first in sorted order"
+    );
+    assert_eq!(met6.metadata.len(), 256, "the map is capped at 256 keys");
+    assert_eq!(met6.metadata.get("k255").map(String::as_str), Some("255"));
+    assert!(
+        !met6.metadata.contains_key("k256"),
+        "{:?}",
+        met6.metadata.keys()
+    );
+    assert_eq!(
+        met7.metadata,
+        BTreeMap::from([(
+            "mol.formula".to_string(),
+            "superpowers-workflow".to_string()
+        )]),
+        "source_formula replaces a mol.formula metadata entry"
+    );
+    let lines = exported(&data);
+    let wisps = lines_of_kind(&lines, "wisp");
+    assert_eq!(wisps.len(), 1);
+    assert_eq!(
+        wisps[0]["metadata"],
+        json!({}),
+        "a wisp carries no metadata"
+    );
+    // The wisp's own node carries no meta.* property at all.
+    match scalar(&data, "MATCH (w:Wisp) RETURN properties(w)", &[]) {
+        Some(Value::Map(props)) => assert!(
+            props.keys().all(|key| !key.starts_with("meta.")),
+            "the Wisp note carries no meta.* properties: {:?}",
+            props.keys().collect::<Vec<_>>()
+        ),
+        other => panic!("expected the Wisp node's properties, got {other:?}"),
+    }
+    let gates = lines_of_kind(&lines, "gate");
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["issue"], "bd-met2");
+    assert_eq!(
+        gates[0]["metadata"],
+        json!({"g.k": "v"}),
+        "the gate record's metadata is copied to its created gate"
+    );
+
+    // --- types (prefix `bd`) ---
+    let (_store, data, _root) = convert_store("types-fixture");
+    let outcome = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("types.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the types fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    let lines = exported(&data);
+    let map = by_key(&lines);
+    let issue = |id: &str| -> &Json {
+        map.get(&("issue".to_string(), id.to_string()))
+            .unwrap_or_else(|| panic!("issue {id} in the export"))
+    };
+    for (id, type_) in [
+        ("bd-typ1", "decision"),
+        ("bd-typ2", "spike"),
+        ("bd-typ3", "story"),
+    ] {
+        assert_eq!(issue(id)["issue_type"], type_, "{id} keeps its real type");
+        assert_eq!(issue(id)["labels"], json!([]), "{id} gets no bd-type label");
+    }
+    for (id, bd_type) in [("bd-typ4", "milestone"), ("bd-typ5", "plan-doc")] {
+        assert_eq!(issue(id)["issue_type"], "task", "{id} falls back to task");
+        assert_eq!(
+            issue(id)["labels"],
+            json!([format!("bd-type:{bd_type}")]),
+            "{id} carries its bd-type label"
+        );
+    }
+
+    // --- dashed prefix (prefix `pi-rex`) ---
+    let (_store, data, _root) = prefix_store("dashed-typed", "pi-rex");
+    let outcome = convert_from_bd(&request_with_prefix(
+        "pi-rex",
+        &data,
+        ConvertInput::File(fixture("dashed-prefix.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the dashed-prefix fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert_eq!(
+        outcome.report.minted.count, 2,
+        "{:?}",
+        outcome.report.minted
+    );
+    let lines = exported(&data);
+    for line in lines_of_kind(&lines, "issue") {
+        let id = line["id"].as_str().expect("an issue id");
+        assert_eq!(
+            rbd_core::label_shape_reason("Issue", id, "pi-rex"),
+            None,
+            "every converted id is a valid pi-rex Issue id: {id}"
+        );
+    }
+}
+
+#[test]
+fn a_second_run_creates_nothing() {
+    let (_store, data, _root) = convert_store("molecules-second-run");
+    let first = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("molecules.jsonl")),
+        false,
+        false,
+    ))
+    .expect("first run");
+    assert_eq!(
+        first.report.created.issues, 11,
+        "{:?}",
+        first.report.created
+    );
+    assert_eq!(first.report.minted.count, 8, "{:?}", first.report.minted);
+    let before = read_tree(&data);
+
+    let second = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("molecules.jsonl")),
+        false,
+        false,
+    ))
+    .expect("second run");
+    assert_eq!(
+        second.report.created,
+        CreatedReport::default(),
+        "{:?}",
+        second.report.created
+    );
+    assert_eq!(second.report.minted.count, 0, "{:?}", second.report.minted);
+    assert_eq!(
+        second.report.existing_skipped.issues, first.report.created.issues,
+        "every created issue is found again, kept or by its bd-id label"
+    );
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a second run leaves every store file byte-identical"
+    );
+}
+
+#[test]
+fn a_blocked_run_zeroes_the_new_counts() {
+    let (_store, data, _root) = prefix_store("blocked-foreign", "pi-rex");
+    let outcome = convert_from_bd(&request_with_prefix(
+        "pi-rex",
+        &data,
+        ConvertInput::File(fixture("foreign-prefix.jsonl")),
+        false,
+        false,
+    ))
+    .expect("a blocked conversion is not an error");
+    assert!(outcome.blocked);
+    assert!(
+        outcome
+            .report
+            .problems
+            .iter()
+            .any(|problem| problem.code == "bad_id"),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert!(
+        outcome
+            .report
+            .problems
+            .iter()
+            .all(|problem| problem.detail.contains("rbd init --prefix bd")),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert_eq!(outcome.report.created, CreatedReport::default());
+    assert_eq!(outcome.report.minted, MintedReport::default());
+    assert!(outcome.report.gates.by_await_type.is_empty());
+    assert!(outcome.report.gates.by_rbd_type.is_empty());
+    assert_eq!(outcome.report.gates.degraded, 0);
+    assert_eq!(outcome.report.templates, 0);
+}
+
+#[test]
+fn a_dry_run_reports_the_same_counts_as_a_real_run() {
+    let (_store, dry_data, _root) = convert_store("molecules-dry-counts");
+    let (_store, real_data, _root) = convert_store("molecules-real-counts");
+    let dry = convert_from_bd(&request(
+        &dry_data,
+        ConvertInput::File(fixture("molecules.jsonl")),
+        true,
+        false,
+    ))
+    .expect("dry run");
+    assert_eq!(dry.report.mode, "dry_run");
+    let real = convert_from_bd(&request(
+        &real_data,
+        ConvertInput::File(fixture("molecules.jsonl")),
+        false,
+        false,
+    ))
+    .expect("real run");
+    assert_eq!(real.report.mode, "convert");
+    assert_eq!(dry.report.minted, real.report.minted);
+    assert_eq!(dry.report.created, real.report.created);
+    assert_eq!(dry.report.gates, real.report.gates);
+    assert_eq!(dry.report.skipped, real.report.skipped);
 }
