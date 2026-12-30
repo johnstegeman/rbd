@@ -1066,7 +1066,10 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         .first()
         .ok_or_else(|| Error::NotFound(format!("issue {id} not found")))?;
     let current_status = row.first().and_then(opt_str).unwrap_or_default();
-    if current_status == "closed" {
+    // A closed issue accepts metadata flags only: pi-rex's cost tracking writes
+    // `cost.*` after the bead is closed (ADR 0016). Any other field, alone or
+    // alongside metadata, is a conflict.
+    if current_status == "closed" && !metadata_only(update) {
         return Err(Error::Conflict(format!(
             "issue {} is closed; run `rbd reopen {}` first",
             id, id

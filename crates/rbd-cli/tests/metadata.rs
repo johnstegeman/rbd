@@ -396,3 +396,94 @@ fn show_metadata_round_trips_a_yaml_quoted_value() {
     let shown = show(&f, &cwd, &id);
     assert_eq!(shown["metadata"], json!({"note.yaml": value}), "{shown}");
 }
+
+#[test]
+fn metadata_only_update_is_allowed_on_a_closed_issue() {
+    let (f, cwd) = store("metadata-closed-issue");
+    let id = create_issue(&f, &cwd, "Closed and costly", "ada");
+    run_as(&f, &cwd, &["close", &id, "--reason", "finished"], "ada").ok();
+    let closed = show(&f, &cwd, &id);
+    assert_eq!(closed["status"], "closed", "{closed}");
+    let closed_at = closed["closed_at"].clone();
+    let close_reason = closed["close_reason"].clone();
+
+    // Setting metadata on a closed issue succeeds and leaves it closed.
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "update", &id, "--set-metadata", "cost.total=0.12"],
+        "ada",
+    );
+    run.ok();
+    let shown = show(&f, &cwd, &id);
+    assert_eq!(shown["metadata"], json!({"cost.total": "0.12"}), "{shown}");
+    assert_eq!(shown["status"], "closed", "{shown}");
+    assert_eq!(shown["closed_at"], closed_at, "{shown}");
+    assert_eq!(shown["close_reason"], close_reason, "{shown}");
+
+    // Removing it on a closed issue succeeds too.
+    run_as(
+        &f,
+        &cwd,
+        &["--json", "update", &id, "--remove-metadata", "cost.total"],
+        "ada",
+    )
+    .ok();
+    let shown = show(&f, &cwd, &id);
+    assert_eq!(shown["metadata"], json!({}), "{shown}");
+    assert_eq!(shown["status"], "closed", "{shown}");
+    assert_eq!(shown["closed_at"], closed_at, "{shown}");
+
+    // A title on a closed issue is still a conflict.
+    let run = run_as(
+        &f,
+        &cwd,
+        &["--json", "update", &id, "--title", "Nope"],
+        "ada",
+    );
+    run.failed(4);
+    let value = run.json();
+    assert_eq!(value["error"]["code"], "conflict", "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        json!(format!("issue {id} is closed; run `rbd reopen {id}` first")),
+        "{value}"
+    );
+
+    // Metadata plus a title on a closed issue is a conflict and writes nothing.
+    let run = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "update",
+            &id,
+            "--title",
+            "Nope",
+            "--set-metadata",
+            "cost.total=9.99",
+        ],
+        "ada",
+    );
+    run.failed(4);
+    let value = run.json();
+    assert_eq!(value["error"]["code"], "conflict", "{value}");
+    let unchanged = show(&f, &cwd, &id);
+    assert_eq!(unchanged["metadata"], json!({}), "{unchanged}");
+    assert_eq!(unchanged["updated_at"], shown["updated_at"], "{unchanged}");
+
+    // A no-op metadata call on a closed issue writes nothing: updated_at stays.
+    run_as(
+        &f,
+        &cwd,
+        &["--json", "update", &id, "--remove-metadata", "absent.key"],
+        "ada",
+    )
+    .ok();
+    let after_noop = show(&f, &cwd, &id);
+    assert_eq!(
+        after_noop["updated_at"], shown["updated_at"],
+        "removing an absent key on a closed issue does not move updated_at"
+    );
+    assert_eq!(after_noop["status"], "closed", "{after_noop}");
+}

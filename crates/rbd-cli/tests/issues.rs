@@ -796,6 +796,42 @@ fn perf_list_under_500ms_at_2000_issues() {
     );
 }
 
+/// Review note on rbd-wcly: `read_digest` rebuilds the parent and blocked-by
+/// maps per call, so a close of N ids does N store-wide scans. This measures a
+/// 20-id close at the 2,000-issue scale fixture; it has no budget, it records
+/// the number AGENTS.md quotes.
+#[test]
+#[ignore = "slow (2,000 issues); run with `mise run perf-issues`"]
+fn perf_close_20_ids_at_2000_issues() {
+    let project = Project::new("perf-close");
+    let data = project.data_dir();
+    let now = "2026-12-22T17:52:01.123Z";
+    rbd_core::with_store_write(&data, |conn| seed_scale_graph(conn, now))
+        .expect("seed 2,000 issues and 2,500 edges");
+    // The first twenty issues block others, wait for others and parent others:
+    // none of them is blocked or gate-held, so all twenty close.
+    let ids: Vec<String> = (0..20).map(|index| format!("rbd-{index:04x}")).collect();
+
+    let started = std::time::Instant::now();
+    let mut args: Vec<&str> = vec!["--json", "close"];
+    args.extend(ids.iter().map(String::as_str));
+    let out = project.raw(&args);
+    let elapsed = started.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(
+        value["data"]["closed"].as_array().map(Vec::len),
+        Some(20),
+        "{value}"
+    );
+    assert_eq!(value["data"]["refused"], serde_json::json!([]), "{value}");
+    eprintln!("close 20 ids at 2,000 issues took {elapsed:?}");
+}
+
 #[test]
 fn create_reads_the_title_and_body_flags_from_stdin() {
     let project = Project::new("create-stdin");

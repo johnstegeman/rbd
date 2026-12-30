@@ -10,9 +10,9 @@ use std::path::Path;
 use common::{build_graph, fresh, params, temp_data, text, Graph};
 use rbd_core::metadata::{self, MAX_KEYS, MAX_KEY_BYTES, MAX_VALUE_BYTES};
 use rbd_core::{
-    add_gate, create_issue, create_wisp, list_gates, list_issues, resolve_gate, show_issue,
-    update_gate_metadata, update_issue, update_routed, with_store_read, with_store_write, Error,
-    IssueUpdate, ListFilter, NewIssue, UpdateOutcome,
+    add_gate, close_issue, create_issue, create_wisp, list_gates, list_issues, resolve_gate,
+    show_issue, update_gate_metadata, update_issue, update_routed, with_store_read,
+    with_store_write, Error, IssueUpdate, ListFilter, NewIssue, UpdateOutcome,
 };
 
 const AT: &str = "2026-12-29T12:00:00.000Z";
@@ -911,6 +911,151 @@ fn a_yaml_quoted_value_round_trips_through_the_note_and_show() {
             .get("note.yaml")
             .map(String::as_str),
         Some(value)
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Close an issue through the guarded close, so the test exercises the real
+/// closed state (status, closed_at and close_reason all set).
+fn closed_issue(data: &Path, at: &str, reason: &str) -> String {
+    with_store_write(data, |conn| {
+        let id = create_issue(conn, &new_issue("closed one"), "rbd", "tester", AT)?.id;
+        close_issue(conn, &id, Some(reason), false, at)?;
+        Ok(id)
+    })
+    .expect("create and close an issue")
+}
+
+#[test]
+fn metadata_only_updates_are_allowed_on_a_closed_issue() {
+    let data = fresh("metadata-closed");
+    let id = closed_issue(&data, LATER, "finished");
+    let note = issue_note(&data, &id);
+    let closed = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
+    assert_eq!(closed.status, "closed");
+    let closed_at = closed.closed_at.clone().expect("closed_at");
+    let close_reason = closed.close_reason.clone().expect("close_reason");
+
+    // Setting metadata on a closed issue succeeds: the issue stays closed and
+    // its close fields are untouched.
+    let digest = with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                set_metadata: set(&[("cost.total", "0.12")]),
+                ..IssueUpdate::default()
+            },
+            "2026-12-29T12:10:00.000Z",
+        )
+    })
+    .expect("set metadata on a closed issue");
+    assert_eq!(digest.status, "closed");
+    assert_eq!(digest.updated_at, "2026-12-29T12:10:00.000Z");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
+    assert_eq!(shown.status, "closed", "the issue stays closed");
+    assert_eq!(shown.closed_at.as_deref(), Some(closed_at.as_str()));
+    assert_eq!(shown.close_reason.as_deref(), Some(close_reason.as_str()));
+    assert_eq!(
+        shown.metadata,
+        BTreeMap::from([("cost.total".to_string(), "0.12".to_string())])
+    );
+
+    // Removing it on a closed issue succeeds too.
+    with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                remove_metadata: keys(&["cost.total"]),
+                ..IssueUpdate::default()
+            },
+            "2026-12-29T12:15:00.000Z",
+        )
+    })
+    .expect("remove metadata on a closed issue");
+    assert!(shown_metadata(&data, &id).is_empty());
+    let shown = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
+    assert_eq!(shown.status, "closed");
+    assert_eq!(shown.closed_at.as_deref(), Some(closed_at.as_str()));
+    assert_eq!(shown.close_reason.as_deref(), Some(close_reason.as_str()));
+
+    // Every other field on a closed issue is still a conflict.
+    let err = with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                title: Some("nope".to_string()),
+                ..IssueUpdate::default()
+            },
+            "2026-12-29T12:20:00.000Z",
+        )
+    })
+    .expect_err("a title on a closed issue is a conflict");
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 4);
+    assert_eq!(
+        err.message(),
+        format!("issue {id} is closed; run `rbd reopen {id}` first")
+    );
+
+    // Metadata plus another field on a closed issue is a conflict and writes
+    // nothing at all, not even the metadata.
+    let before_combined = std::fs::read(&note).expect("read the note");
+    let err = with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                title: Some("nope".to_string()),
+                set_metadata: set(&[("cost.total", "9.99")]),
+                ..IssueUpdate::default()
+            },
+            "2026-12-29T12:25:00.000Z",
+        )
+    })
+    .expect_err("metadata plus a title on a closed issue is a conflict");
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        shown_metadata(&data, &id).is_empty(),
+        "the metadata was not written"
+    );
+    assert_eq!(
+        std::fs::read(&note).expect("read the note"),
+        before_combined,
+        "the note bytes are unchanged"
+    );
+
+    // A no-op metadata call on a closed issue writes nothing either: no
+    // updated_at bump and identical note bytes.
+    let before_updated = with_store_read(&data, |conn| show_issue(conn, &id, false))
+        .expect("show")
+        .updated_at;
+    with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                remove_metadata: keys(&["absent.key"]),
+                ..IssueUpdate::default()
+            },
+            "2026-12-29T12:30:00.000Z",
+        )
+    })
+    .expect("removing an absent key on a closed issue is a no-op");
+    assert_eq!(
+        with_store_read(&data, |conn| show_issue(conn, &id, false))
+            .expect("show")
+            .updated_at,
+        before_updated,
+        "updated_at must not move"
+    );
+    assert_eq!(
+        std::fs::read(&note).expect("read the note"),
+        before_combined,
+        "the note bytes must be identical"
     );
     let _ = std::fs::remove_dir_all(&data);
 }

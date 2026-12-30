@@ -1088,6 +1088,43 @@ async fn update_on_a_wisp_id_refuses_metadata() {
 }
 
 #[tokio::test]
+async fn metadata_only_update_is_allowed_on_a_closed_issue() {
+    let f = Fixture::new("mcp-closed-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Closed and costly", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    data(&call(&client, "close", json!({"ids": [id], "reason": "finished"})).await);
+
+    // Metadata on a closed issue succeeds and the issue stays closed.
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": id, "set_metadata": {"cost.total": "0.12"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"], json!({"cost.total": "0.12"}), "{shown}");
+    assert_eq!(shown["status"], json!("closed"), "{shown}");
+    assert_eq!(shown["close_reason"], json!("finished"), "{shown}");
+
+    // Any other field on a closed issue is still a conflict.
+    let refused = call(&client, "update", json!({"id": id, "title": "Nope"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("conflict"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("issue {id} is closed; run `rbd reopen {id}` first")),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn gate_wisp_and_memory_tools_work_over_mcp() {
     let f = Fixture::new("mcp-hidden-tools").expect("fixture");
     let cwd = store(&f);

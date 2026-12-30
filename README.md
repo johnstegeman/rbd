@@ -177,7 +177,7 @@ rbd close "$ISSUE" --force                            # close anyway when blocke
 
 Issue types are `task`, `bug`, `feature`, `epic`, `chore`, `decision`, `spike` and `story` (default `task`); an unknown type is exit 2. `rbd close` refuses an issue held by an open `BLOCKS` blocker or a pending gate: exit 4 with `error.code` `blocked` and `details` naming `closed` and `refused` (`blockers`, `gates`); `--force` skips the check and leaves the gates alone. Open children get an entry in `warnings`, and a `warning:` line on stderr in text mode; `WAITS_FOR` and ancestors do not refuse. `close` and `reopen` take several ids in one transaction and one checkpoint; their `--json` data is `{"closed": [digest...], "refused": [], "warnings": [{"id", "children"}]}` and `{"reopened": [digest...], "refused": []}`.
 
-Metadata is a flat string map on issues and gates, stored as one `meta.<key>` property per key. `--set-metadata k=v` is repeatable on `create` and `update` and splits at the first `=`; `--remove-metadata k` is repeatable on `update`. Keys match `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$` and are at most 128 bytes; values are UTF-8 strings at most 1,024 bytes; a node holds at most 256 keys (bad keys or values and the limit are exit 6; a value without `=` is exit 2). `show` and `export` carry `metadata` (`{}` when empty), after `labels` on issue and wisp lines. `update <gate-id>` with metadata flags writes a gate's metadata and accepts no other field on a gate id; wisps have no metadata (exit 2). A metadata call that changes nothing writes nothing.
+Metadata is a flat string map on issues and gates, stored as one `meta.<key>` property per key. `--set-metadata k=v` is repeatable on `create` and `update` and splits at the first `=`; `--remove-metadata k` is repeatable on `update`. Keys match `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$` and are at most 128 bytes; values are UTF-8 strings at most 1,024 bytes; a node holds at most 256 keys (bad keys or values and the limit are exit 6; a value without `=` is exit 2). `show` and `export` carry `metadata` (`{}` when empty), after `labels` on issue and wisp lines. `update <gate-id>` with metadata flags writes a gate's metadata and accepts no other field on a gate id; wisps have no metadata (exit 2). A metadata call that changes nothing writes nothing. `update` with metadata flags only also succeeds on a closed issue, which stays closed with its `closed_at` and `close_reason` untouched (a no-op metadata call still moves nothing); any other field on a closed issue is exit 4 with `run rbd reopen first`, and metadata given alongside another field writes nothing at all.
 
 ### Comments
 
@@ -370,6 +370,8 @@ and `mise run test` skips those tests.
 | `rbd sync`, 2,000 issues after one remote change | about 1.2 s | measured |
 | Release binary, macOS arm64 | 41,497,072 bytes (about 39.6 MiB) | measured |
 | Host archive `rbd-0.1.0-aarch64-apple-darwin.tar.gz` | 14,137,207 bytes (about 14.1 MB) | measured |
+| `rbd list`, 2,000 issues | 176–180 ms | measured |
+| `rbd close`, 20 ids at 2,000 issues | 0.8–1.0 s | measured |
 | `rbd list`, 2,000 issues | under 500 ms | budget |
 | `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
 | `rbd sync`, 2,000 issues | under 10 s | budget |

@@ -67,8 +67,8 @@ docker run --rm \
 
 
 [tasks.perf-issues]
-description = "Step 3 acceptance: `rbd list` cold at 2,000 issues (release build) stays under 500 ms. Seeds 2,000 issues in one transaction and prints the measured time."
-run = "cargo test --release -p rbd-cli --test issues -- --ignored --nocapture perf_list"
+description = "Step 3 acceptance plus rbd-wcly's close measurement: seeds the 2,000-issue, 2,500-edge graph (release build) and runs every `perf_` test in `crates/rbd-cli/tests/issues.rs` — cold `rbd list` (stays under 500 ms) and closing 20 open issues in one `rbd close` call (no budget; prints the measured time)."
+run = "cargo test --release -p rbd-cli --test issues -- --ignored --nocapture perf_"
 
 
 [tasks.perf-ready]

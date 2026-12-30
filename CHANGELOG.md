@@ -17,6 +17,9 @@ All notable changes to rbd are recorded in this file. The format is based on
   on `create`/`update`, stored as `meta.<key>` properties and returned as `metadata` in
   `show`, `export` and the gate rows (`gate add`, `gate list` and `gate resolve`); `doctor`
   gains a non-fixable `metadata` check warning over 256 keys.
+  An `update` carrying only metadata flags succeeds on a closed issue (status, `closed_at` and
+  `close_reason` stay as they are; a no-op metadata call still moves nothing); any other field on
+  a closed issue is still exit 4, and metadata given alongside one writes nothing.
   The MCP `close` and `reopen` tools take `ids[]`, `close` takes `force` and `confirm`, and
   `create` takes `set_metadata` and `update` takes `set_metadata` and `remove_metadata`.
 - `rbd list` and `rbd ready` take repeatable `--label` (every value required; a comma
