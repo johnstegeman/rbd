@@ -12,15 +12,16 @@ use rbd_core::{
     add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
-    list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
-    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions,
-    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
-    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace,
-    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
-    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    list_formulas, list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis,
+    parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
+    reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
+    show_wisp, stats, sync_dry_run, sync_store, update_routed, wisp_gc, with_store_read,
+    with_store_write, CloseWarning, Comment, ConflictRecord, ConversionReport, ConvertInput,
+    ConvertRequest, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
+    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue,
+    PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome,
+    UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
+    DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -236,6 +237,11 @@ enum Command {
     Wisp {
         #[command(subcommand)]
         command: WispCommand,
+    },
+    /// Formula files: list the formulas found on the search path.
+    Formula {
+        #[command(subcommand)]
+        command: FormulaCommand,
     },
     /// List the open issues that are ready to pick up.
     Ready {
@@ -516,6 +522,12 @@ enum WispCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum FormulaCommand {
+    /// List every formula file on the search path, one line per file.
+    List,
+}
+
 fn run() -> Result<u8, Error> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -678,6 +690,9 @@ fn run() -> Result<u8, Error> {
                 abandoned,
                 force,
             } => cmd_wisp_gc(&cli, age, *abandoned, *force),
+        },
+        Some(Command::Formula { command }) => match command {
+            FormulaCommand::List => cmd_formula_list(&cli),
         },
         Some(Command::Ready {
             label_filter,
@@ -1173,6 +1188,24 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
         println!("{}", Envelope::success(&edges).to_json());
     } else {
         print_edges(&edges);
+    }
+    Ok(0)
+}
+
+/// `rbd formula list`: every formula file on the search path, one line per
+/// hit: `name<TAB>version<TAB>source`, `--` for a missing version, with
+/// ` (shadowed)` appended to a hit an earlier file of the same name shadows.
+fn cmd_formula_list(cli: &Cli) -> Result<u8, Error> {
+    let where_out = resolved(cli)?;
+    let hits = list_formulas(&where_out.store)?;
+    if cli.json {
+        println!("{}", Envelope::success(&hits).to_json());
+    } else {
+        for hit in &hits {
+            let version = hit.version.as_deref().unwrap_or("--");
+            let shadowed = if hit.shadowed { " (shadowed)" } else { "" };
+            println!("{}\t{version}\t{}{shadowed}", hit.name, hit.source);
+        }
     }
     Ok(0)
 }

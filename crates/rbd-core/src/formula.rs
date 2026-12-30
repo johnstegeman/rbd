@@ -1,4 +1,5 @@
-//! Formula files (ADR 0018; spec "Formula files" and "Pour -> Variables").
+//! Formula files (ADR 0018; spec "Formula files", "Pour -> Variables" and
+//! "Search and `formula list`").
 //!
 //! A formula is a TOML file in bd's formula format, read in a strict subset:
 //! unknown keys at any level, a `type` other than `workflow`, a non-human gate
@@ -6,14 +7,21 @@
 //! type, a priority outside 0..=4, an undeclared `{{var}}`, a `step:` label and
 //! a name that does not match the file base are all [`Error::Validation`]
 //! (exit 6) naming the offender.
+//!
+//! The file is found by name on the formula search path ([`formula_dirs`]) or
+//! named directly; [`list_formulas`] lists every file on that path.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::gates::GATE_TYPES;
 use crate::issues::{DEFAULT_PRIORITY, DEFAULT_TYPE, TYPES};
+
+/// The suffix a formula file's name carries; the name is the base before it.
+const FORMULA_SUFFIX: &str = ".formula.toml";
 
 /// One formula file: its name (the file base before `.formula.toml`), optional
 /// description, version as a string (an integer `3` becomes `"3"`), declared
@@ -449,4 +457,168 @@ pub fn resolve(formula: &Formula, given: &[(String, String)]) -> Result<Resolved
             })
             .collect(),
     })
+}
+
+// --- search and listing ------------------------------------------------
+
+/// One row of `rbd formula list`: one file found on the search path, with its
+/// description and version (`None` when the file has none or does not parse),
+/// the directory that holds it and whether an earlier hit of the same name
+/// shadows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormulaHit {
+    pub name: String,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    pub source: String,
+    pub shadowed: bool,
+}
+
+/// Split a `RBD_FORMULA_PATH` value on `sep` (`:` on Unix, `;` on Windows);
+/// empty segments are dropped.
+pub fn split_formula_path(value: &str, sep: char) -> Vec<PathBuf> {
+    value
+        .split(sep)
+        .filter(|segment| !segment.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The directories searched for a formula, in order: each `RBD_FORMULA_PATH`
+/// entry (a relative entry resolves against the working directory), then
+/// `<store>/formulas/`, then `~/.rbd/formulas/` (skipped when the account home
+/// cannot be found). `store` is the `.rbd` directory. The list is the whole
+/// search path; a directory that does not exist or is not a directory is
+/// skipped while searching, not here.
+pub fn formula_dirs(store: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    if let Some(value) = std::env::var_os("RBD_FORMULA_PATH") {
+        let value = value.to_string_lossy();
+        let cwd = std::env::current_dir().ok();
+        for entry in split_formula_path(&value, sep) {
+            let dir = match &cwd {
+                Some(cwd) if entry.is_relative() => cwd.join(entry),
+                _ => entry,
+            };
+            dirs.push(dir);
+        }
+    }
+    dirs.push(store.join("formulas"));
+    if let Some(home) = crate::resolve::account_home_dir() {
+        dirs.push(home.join(".rbd").join("formulas"));
+    }
+    dirs
+}
+
+/// Whether the search can read `dir`: a missing path, a regular file and a
+/// directory that cannot be read are all skipped.
+fn searchable(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok()
+}
+
+/// The directories on [`formula_dirs`] that are readable directories, in
+/// search order.
+fn searched_dirs(store: &Path) -> Vec<PathBuf> {
+    formula_dirs(store)
+        .into_iter()
+        .filter(|dir| searchable(dir))
+        .collect()
+}
+
+/// Search [`formula_dirs`] for `<name>.formula.toml`; the first hit wins. No
+/// hit anywhere is [`Error::NotFound`] (exit 3) naming every directory that
+/// was searched.
+pub fn find_formula(store: &Path, name: &str) -> Result<PathBuf> {
+    let file = format!("{name}{FORMULA_SUFFIX}");
+    let searched = searched_dirs(store);
+    for dir in &searched {
+        let candidate = dir.join(&file);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::NotFound(not_found_message(name, &searched)))
+}
+
+fn not_found_message(name: &str, searched: &[PathBuf]) -> String {
+    if searched.is_empty() {
+        return format!("formula \"{name}\" not found: no formula directory exists");
+    }
+    let dirs: Vec<String> = searched
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
+    format!("formula \"{name}\" not found in: {}", dirs.join(", "))
+}
+
+/// Read and validate the formula file at `path` under `name`. A missing file
+/// is [`Error::NotFound`] (exit 3); any other read failure is
+/// [`Error::Unexpected`] (exit 1); a file outside the strict subset is
+/// [`Error::Validation`] (exit 6).
+pub fn read_formula_file(path: &Path, name: &str) -> Result<Formula> {
+    let text = std::fs::read_to_string(path).map_err(|err| match err.kind() {
+        // Only a file that is really gone is exit 3. Windows reports a
+        // directory read as NotFound too, so check that the path does not
+        // exist: a directory, or any other existing path that cannot be read,
+        // is exit 1.
+        std::io::ErrorKind::NotFound if !path.exists() => {
+            Error::NotFound(format!("{} not found", path.display()))
+        }
+        _ => Error::Unexpected(format!("cannot read {}: {err}", path.display())),
+    })?;
+    parse_formula(name, &text)
+}
+
+/// Every `<name>.formula.toml` file on [`formula_dirs`], one row per file:
+/// ordered by name, then by search order, the first hit of a name not
+/// shadowed and every later hit shadowed. A file that does not parse is listed
+/// with a null description and version: this function never fails on a broken
+/// file (the error surfaces when pouring it).
+pub fn list_formulas(store: &Path) -> Result<Vec<FormulaHit>> {
+    // name -> (search position, path) for every file found, one per file.
+    let mut found: BTreeMap<String, Vec<(usize, PathBuf)>> = BTreeMap::new();
+    for (position, dir) in formula_dirs(store).into_iter().enumerate() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(name) = file.strip_suffix(FORMULA_SUFFIX) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            found
+                .entry(name.to_string())
+                .or_default()
+                .push((position, path));
+        }
+    }
+
+    let mut hits = Vec::new();
+    for (name, mut files) in found {
+        files.sort_by_key(|(position, _)| *position);
+        for (hit_index, (_, path)) in files.into_iter().enumerate() {
+            let parsed = read_formula_file(&path, &name).ok();
+            hits.push(FormulaHit {
+                name: name.clone(),
+                description: parsed.as_ref().and_then(|f| f.description.clone()),
+                version: parsed.as_ref().and_then(|f| f.version.clone()),
+                source: path
+                    .parent()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                shadowed: hit_index > 0,
+            });
+        }
+    }
+    Ok(hits)
 }

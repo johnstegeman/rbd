@@ -296,8 +296,21 @@ impl Run {
 
 /// Run `rbd` in `cwd` as `actor`.
 pub fn run_as(f: &Fixture, cwd: &Path, args: &[&str], actor: &str) -> Run {
+    run_as_env(f, cwd, args, actor, &[])
+}
+
+/// Run `rbd` in `cwd` as `actor` with extra environment `pairs` (for example
+/// `RBD_FORMULA_PATH`).
+pub fn run_as_env(
+    f: &Fixture,
+    cwd: &Path,
+    args: &[&str],
+    actor: &str,
+    extra: &[(String, String)],
+) -> Run {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
+    let mut env = vec![("RBD_ACTOR".to_string(), actor.to_string())];
+    env.extend_from_slice(extra);
     let output = f.rbd(&args, cwd, &f.home, &env).expect("run rbd");
     Run::from_output(output)
 }

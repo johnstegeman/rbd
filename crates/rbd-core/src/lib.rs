@@ -64,7 +64,8 @@ pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use export::export_lines;
 pub use formula::{
-    parse_formula, resolve, Formula, GateSpec, ResolvedFormula, ResolvedStep, Step, VarDef,
+    find_formula, formula_dirs, list_formulas, parse_formula, read_formula_file, resolve,
+    split_formula_path, Formula, FormulaHit, GateSpec, ResolvedFormula, ResolvedStep, Step, VarDef,
 };
 pub use gates::{
     add_gate, list_gates, resolve_gate, update_gate_metadata, Gate, GateResolution, GATE_TYPES,
