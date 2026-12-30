@@ -85,7 +85,7 @@ this constant, so this edit alone admits the new types in a formula.
 |---|---|---|
 | `type` | string | one of `GATE_TYPES`; required, default `human` in `gate add`; required in `[steps.gate]` |
 | `timeout` | string | duration (grammar below), stored exactly as typed; required on `timer`; refused on the other three |
-| `await_id` | string | free text, 1 to 256 bytes, no control characters, stored exactly as typed; required on `gh:run` and `gh:pr`; refused on `human` and `timer` |
+| `await_id` | string | free text, 1 to 256 bytes, no control characters (C0, DEL, C1), stored exactly as typed; required on `gh:run` and `gh:pr`; refused on `human` and `timer` |
 | `state` | string | `pending` or `passed` — unchanged |
 | `failed`, `repo`, `target` | — | reserved, never written (unchanged) |
 
@@ -119,13 +119,14 @@ await_id: Option<&str>)` and returns the refusal message; `add_gate` maps it to 
 
 **`await_id`**:
 
-- Refused when empty after trimming, or when it contains any control character (`U+0000` to
-  `U+001F`, `U+007F`).
+- Refused when empty after trimming, or when it contains any control character: C0 `U+0000` to
+  `U+001F`, DEL `U+007F` and C1 `U+0080` to `U+009F` (`char::is_control` refuses both control
+  blocks).
 - At most 256 bytes (measured on the typed text) and at least 1. It is stored exactly as typed —
   not trimmed **(builder call: the length is measured on the typed text, and leading or trailing
   spaces that leaves non-empty are kept)**.
 
-**Per-type rules** (applied after the two grammars):
+**Per-type rules** (applied first, then the duration and `await_id` grammars):
 
 | `type` | `--timeout` | `--await-id` |
 |---|---|---|

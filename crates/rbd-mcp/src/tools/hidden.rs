@@ -227,11 +227,12 @@ pub fn release(state: &ServerState, value: Value) -> Result<Value> {
 
 pub fn gate_add(state: &ServerState, value: Value) -> Result<Value> {
     let args: GateAddArgs = args::parse(value.as_object())?;
-    let fields = GateFields {
-        type_: args.r#type.unwrap_or_else(|| "human".to_string()),
-        timeout: args.timeout,
-        await_id: args.await_id,
-    };
+    let mut fields = GateFields::human();
+    if let Some(type_) = args.r#type {
+        fields.type_ = type_;
+    }
+    fields.timeout = args.timeout;
+    fields.await_id = args.await_id;
     let now = rbd_core::now_rfc3339_millis();
     let gate = rbd_core::with_store_write(&state.workspace.data, |conn| {
         rbd_core::add_gate_fields(

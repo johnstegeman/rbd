@@ -4,10 +4,13 @@
 //! written only when set.
 mod common;
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use common::fresh;
 use rbd_core::{
-    add_gate, add_gate_fields, create_issue, list_gates, validate_fields, with_store_read,
-    with_store_write, GateFields, NewIssue,
+    add_gate, add_gate_fields, create_issue, list_gates, read_note, validate_fields,
+    with_store_read, with_store_write, GateFields, NewIssue, Prop,
 };
 
 const AT: &str = "2026-12-30T12:00:00.000Z";
@@ -64,7 +67,14 @@ fn validate_await_id_table() {
             "await_id {accepted:?} should be accepted"
         );
     }
-    for refused in ["", "   ", "a\u{0007}b", "a\nb", long_bad.as_str()] {
+    for refused in [
+        "",
+        "   ",
+        "a\u{0007}b",
+        "a\u{000A}b",
+        "a\u{0085}b",
+        long_bad.as_str(),
+    ] {
         let err = validate_fields(&fields("gh:run", None, Some(refused)))
             .expect_err(&format!("await_id {refused:?} should be refused"));
         assert!(!err.to_string().is_empty(), "{err:?}");
@@ -106,7 +116,7 @@ fn validate_refuses_timeout_or_await_id_on_the_wrong_type() {
 #[test]
 fn human_gate_note_has_no_timeout_or_await_id_property() {
     let data = fresh("gate-types-human-note");
-    let gate_id = with_store_write(&data, |conn| {
+    let (gate_id, issue_id) = with_store_write(&data, |conn| {
         let issue = create_issue(
             conn,
             &new_issue("held by a human gate"),
@@ -117,14 +127,62 @@ fn human_gate_note_has_no_timeout_or_await_id_property() {
         let gate = add_gate(conn, &issue.id, Some("review"), "human", "tester", AT)?;
         assert_eq!(gate.timeout, None);
         assert_eq!(gate.await_id, None);
-        Ok(gate.id)
+        Ok((gate.id, issue.id))
     })
     .expect("add a human gate");
-    let note = std::fs::read_to_string(data.join("Gate").join(format!("{gate_id}.md")))
-        .expect("read the gate note");
+    let path = data.join("Gate").join(format!("{gate_id}.md"));
+    let note = std::fs::read_to_string(&path).expect("read the gate note");
     assert!(note.contains(&gate_id), "{note:?}");
     assert!(!note.contains("timeout"), "{note:?}");
     assert!(!note.contains("await_id"), "{note:?}");
+
+    // The note's exact property set, read back the way the merge driver reads
+    // it: a human gate carries no other property than the ones gates had
+    // before the types existed (`type` is `type_property` on disk, and `name`
+    // is the note's identity), and its one edge is the bare `GATES` edge.
+    let rel = format!("Gate/{gate_id}.md");
+    let parsed = read_note(&path, Path::new(&rel)).expect("read the gate note through relate");
+    assert_eq!(parsed.label, "Gate");
+    assert_eq!(parsed.name, gate_id);
+    let keys: BTreeSet<&str> = parsed.props.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "created_at",
+            "created_by",
+            "reason",
+            "state",
+            "type",
+            "updated_at",
+        ]),
+        "{parsed:?}"
+    );
+    assert_eq!(
+        parsed.props.get("type"),
+        Some(&Prop::Text("human".to_string())),
+        "{parsed:?}"
+    );
+    assert_eq!(
+        parsed.props.get("state"),
+        Some(&Prop::Text("pending".to_string())),
+        "{parsed:?}"
+    );
+    assert_eq!(
+        parsed.props.get("reason"),
+        Some(&Prop::Text("review".to_string())),
+        "{parsed:?}"
+    );
+    let edges: Vec<(&str, &String)> = parsed
+        .edges
+        .keys()
+        .map(|(kind, target)| (kind.as_str(), target))
+        .collect();
+    let expected_target = format!("Issue/{issue_id}");
+    assert_eq!(edges, vec![("GATES", &expected_target)], "{parsed:?}");
+    assert!(
+        parsed.edges.values().next().expect("one edge").is_empty(),
+        "the GATES edge carries no properties: {parsed:?}"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 

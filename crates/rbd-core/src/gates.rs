@@ -179,8 +179,7 @@ pub fn add_gate(
         reason,
         &GateFields {
             type_: type_.to_string(),
-            timeout: None,
-            await_id: None,
+            ..GateFields::human()
         },
         actor,
         now,
@@ -536,7 +535,8 @@ fn parse_duration(text: &str) -> std::result::Result<u64, GateFieldError> {
 }
 
 /// The `await_id` rules: non-empty after trimming (but stored as typed, spaces
-/// and all), no control character, 1 to 256 bytes of the typed text.
+/// and all), no control character (C0, DEL, C1: `char::is_control` refuses
+/// both control blocks), 1 to 256 bytes of the typed text.
 fn check_await_id(value: &str) -> std::result::Result<(), GateFieldError> {
     if value.trim().is_empty() {
         return Err(GateFieldError(

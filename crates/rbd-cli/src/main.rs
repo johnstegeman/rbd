@@ -23,7 +23,7 @@ use rbd_core::{
     GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
     MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
     ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions, SyncOutcome, UpdateOutcome,
-    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
     STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
 
@@ -748,11 +748,9 @@ fn run() -> Result<u8, Error> {
                 &cli,
                 issue,
                 reason.as_deref(),
-                GateFields {
-                    type_: type_.clone().unwrap_or_else(|| GATE_TYPES[0].to_string()),
-                    timeout: timeout.clone(),
-                    await_id: await_id.clone(),
-                },
+                type_.as_deref(),
+                timeout.as_deref(),
+                await_id.as_deref(),
             ),
             GateCommand::List { issue, all } => cmd_gate_list(&cli, issue.as_deref(), *all),
             GateCommand::Resolve { gate_id } => cmd_gate_resolve(&cli, gate_id),
@@ -1054,12 +1052,27 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
 
 /// `rbd gate add`: one transaction under the exclusive lock; the text form
 /// prints the gate id, `--json` the full gate object.
+///
+/// The fields start as a plain human gate ([`GateFields::human`]) and each of
+/// `--type`, `--timeout` and `--await-id` overrides what was set.
 fn cmd_gate_add(
     cli: &Cli,
     issue: &str,
     reason: Option<&str>,
-    fields: GateFields,
+    type_: Option<&str>,
+    timeout: Option<&str>,
+    await_id: Option<&str>,
 ) -> Result<u8, Error> {
+    let mut fields = GateFields::human();
+    if let Some(type_) = type_ {
+        fields.type_ = type_.to_string();
+    }
+    if let Some(timeout) = timeout {
+        fields.timeout = Some(timeout.to_string());
+    }
+    if let Some(await_id) = await_id {
+        fields.await_id = Some(await_id.to_string());
+    }
     let where_out = resolved(cli)?;
     let reason = match reason {
         Some(text) => Some(read_text(text)?),

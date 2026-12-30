@@ -75,6 +75,30 @@ fn has_id(data: &serde_json::Value, id: &str) -> bool {
         .any(|entry| entry["id"] == id)
 }
 
+/// The `(kind, id)` reasons `blocked --json` gives the named issue.
+fn blocked_reasons(f: &Fixture, cwd: &Path, id: &str) -> Vec<(String, String)> {
+    let blocked = run_as(f, cwd, &["--json", "blocked"], "ada");
+    blocked.ok();
+    let data = blocked.json()["data"].clone();
+    let entry = data
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is blocked: {data:?}"));
+    entry["reasons"]
+        .as_array()
+        .expect("reasons")
+        .iter()
+        .map(|reason| {
+            (
+                reason["kind"].as_str().expect("kind").to_string(),
+                reason["id"].as_str().expect("id").to_string(),
+            )
+        })
+        .collect()
+}
+
 /// Run one raw property assignment on the named node, straight into the graph:
 /// the way a crafted mixed gate (a combination `gate add` would refuse, as a
 /// merged gate can hold after an id collision) gets written.
@@ -218,6 +242,99 @@ fn a_pending_gate_blocks_the_issue_and_resolving_releases_it() {
         assert!(edge["created_at"].is_null(), "{edge}");
         assert!(edge["created_by"].is_null(), "{edge}");
         assert!(edge["metadata"].is_null(), "{edge}");
+    }
+}
+
+/// The spec's "Readiness with each type": a pending gate of any type holds
+/// its issue in `blocked` with the `gate` reason and keeps it out of `ready`,
+/// and `gate resolve` releases it. Nothing reads the clock: a `timer` whose
+/// `created_at` is far in the past holds just the same (ADR 0020).
+#[test]
+fn pending_gates_of_every_type_hold_until_resolved() {
+    let (f, cwd) = store("gate-types-readiness");
+    // One issue per typed gate; `gh:run` and `gh:pr` differ only in their
+    // `await_id`'s meaning, so both are exercised.
+    let timer_issue = create_issue(&f, &cwd, "Held by a timer", "ada");
+    let run_issue = create_issue(&f, &cwd, "Held by a gh:run", "ada");
+    let pr_issue = create_issue(&f, &cwd, "Held by a gh:pr", "ada");
+
+    let timer = add_gate_json(
+        &f,
+        &cwd,
+        &[&timer_issue, "--type", "timer", "--timeout", "30m"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let run_gate = add_gate_json(
+        &f,
+        &cwd,
+        &[&run_issue, "--type", "gh:run", "--await-id", "1700000"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let pr_gate = add_gate_json(
+        &f,
+        &cwd,
+        &[&pr_issue, "--type", "gh:pr", "--await-id", "42"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // An expired `timeout` changes nothing: a timer gate created long ago
+    // still holds its issue, because nothing reads the clock.
+    set_property(
+        &f,
+        "MATCH (g:Gate {name: $id}) SET g.created_at = '2000-01-01T00:00:00.000Z'",
+        &timer,
+    );
+
+    let cases = [
+        (&timer_issue, &timer),
+        (&run_issue, &run_gate),
+        (&pr_issue, &pr_gate),
+    ];
+    for (issue, gate) in cases {
+        assert!(
+            blocked_reasons(&f, &cwd, issue).contains(&("gate".to_string(), gate.clone())),
+            "{issue} is held by {gate} in `blocked`"
+        );
+        let ready = run_as(&f, &cwd, &["--json", "ready"], "ada");
+        ready.ok();
+        assert!(
+            !has_id(&ready.json()["data"], issue),
+            "{issue} must not be ready while its gate is pending"
+        );
+    }
+
+    // `gate resolve` releases each one: `issue_ready` true, the issue back in
+    // `ready` and no longer in `blocked`.
+    for (issue, gate) in cases {
+        let resolved = run_as(&f, &cwd, &["--json", "gate", "resolve", gate], "ada");
+        resolved.ok();
+        let data = resolved.json()["data"].clone();
+        assert_eq!(data["state"], "passed", "{data}");
+        assert_eq!(data["changed"], true, "{data}");
+        assert_eq!(data["issue_ready"], true, "{data}");
+        let ready = run_as(&f, &cwd, &["--json", "ready"], "ada");
+        ready.ok();
+        assert!(
+            has_id(&ready.json()["data"], issue),
+            "{issue} is ready once its gate passed"
+        );
+        let blocked = run_as(&f, &cwd, &["--json", "blocked"], "ada");
+        blocked.ok();
+        assert!(
+            !has_id(&blocked.json()["data"], issue),
+            "{issue} is no longer blocked once its gate passed"
+        );
     }
 }
 
@@ -382,48 +499,129 @@ fn gate_add_refuses_each_bad_combination() {
     let issue = create_issue(&f, &cwd, "Refused gates", "ada");
 
     // (args after the issue, a substring the refusal message must name)
-    let cases: Vec<(Vec<&str>, &str)> = vec![
-        (vec!["--type", "gh:merge"], "gh:merge"),
-        (vec!["--type", "human", "--timeout", "30m"], "timeout"),
-        (vec!["--type", "human", "--await-id", "x"], "await_id"),
-        (vec!["--type", "timer"], "timeout"),
+    let mut cases: Vec<(Vec<String>, String)> = vec![
+        (vec!["--type".into(), "gh:merge".into()], "gh:merge".into()),
         (
-            vec!["--type", "timer", "--timeout", "30m", "--await-id", "x"],
-            "await_id",
+            vec![
+                "--type".into(),
+                "human".into(),
+                "--timeout".into(),
+                "30m".into(),
+            ],
+            "timeout".into(),
         ),
         (
-            vec!["--type", "gh:run", "--timeout", "30m", "--await-id", "x"],
-            "timeout",
+            vec![
+                "--type".into(),
+                "human".into(),
+                "--await-id".into(),
+                "x".into(),
+            ],
+            "await_id".into(),
+        ),
+        (vec!["--type".into(), "timer".into()], "timeout".into()),
+        (
+            vec![
+                "--type".into(),
+                "timer".into(),
+                "--timeout".into(),
+                "30m".into(),
+                "--await-id".into(),
+                "x".into(),
+            ],
+            "await_id".into(),
         ),
         (
-            vec!["--type", "gh:pr", "--timeout", "30m", "--await-id", "x"],
-            "timeout",
+            vec![
+                "--type".into(),
+                "gh:run".into(),
+                "--timeout".into(),
+                "30m".into(),
+                "--await-id".into(),
+                "x".into(),
+            ],
+            "timeout".into(),
         ),
-        (vec!["--type", "gh:run"], "await_id"),
-        (vec!["--type", "gh:pr"], "await_id"),
-        (vec!["--type", "timer", "--timeout", "0s"], "0s"),
-        (vec!["--type", "timer", "--timeout", "1h1h"], "1h1h"),
-        (vec!["--type", "gh:run", "--await-id", ""], "await_id"),
+        (
+            vec![
+                "--type".into(),
+                "gh:pr".into(),
+                "--timeout".into(),
+                "30m".into(),
+                "--await-id".into(),
+                "x".into(),
+            ],
+            "timeout".into(),
+        ),
+        (vec!["--type".into(), "gh:run".into()], "await_id".into()),
+        (vec!["--type".into(), "gh:pr".into()], "await_id".into()),
     ];
-    for (extra, needle) in cases {
+    // The whole refused duration grammar table (the same list the core
+    // `gate_types` test drives): each refusal names the value as typed. The
+    // `--flag=value` form keeps a leading hyphen or a space a value, not a
+    // flag or two arguments.
+    for value in [
+        "",
+        "90",
+        "1H",
+        "1h1h",
+        "-5s",
+        "1.5h",
+        "0s",
+        "0m",
+        "1 h",
+        "1000000000d",
+        "1234567890s",
+    ] {
+        cases.push((
+            vec![
+                "--type".into(),
+                "timer".into(),
+                format!("--timeout={value}"),
+            ],
+            format!("{value:?}"),
+        ));
+    }
+    // The whole refused `await_id` table: empty, whitespace only, a C0
+    // control, a C1 control and 257 bytes. The empty and blank refusals name
+    // `await_id`; the control refusals name the code point.
+    let long_bad = "a".repeat(257);
+    for (value, needle) in [
+        (String::new(), "await_id"),
+        ("   ".to_string(), "await_id"),
+        ("a\u{0007}b".to_string(), "U+0007"),
+        ("a\nb".to_string(), "U+000A"),
+        ("a\u{0085}b".to_string(), "U+0085"),
+        (long_bad, "257"),
+    ] {
+        cases.push((
+            vec![
+                "--type".into(),
+                "gh:run".into(),
+                format!("--await-id={value}"),
+            ],
+            needle.to_string(),
+        ));
+    }
+    for (extra, needle) in &cases {
         let mut full = vec!["--json", "gate", "add", &issue];
-        full.extend_from_slice(&extra);
+        full.extend(extra.iter().map(String::as_str));
         let run = run_as(&f, &cwd, &full, "ada");
         run.failed(2);
         let envelope = run.json();
         assert_eq!(envelope["error"]["code"], "usage", "{extra:?}: {envelope}");
         let message = envelope["error"]["message"].as_str().expect("message");
         assert!(
-            message.contains(needle),
+            message.contains(needle.as_str()),
             "{extra:?}: {message:?} must name {needle:?}"
         );
         // The text form reports the same refusal, also exit 2.
         let mut full = vec!["gate", "add", &issue];
-        full.extend_from_slice(&extra);
+        full.extend(extra.iter().map(String::as_str));
         let run = run_as(&f, &cwd, &full, "ada");
         run.failed(2);
         assert!(
-            run.error_message().contains(needle),
+            run.error_message().contains(needle.as_str()),
             "{extra:?}: {}",
             run.error_message()
         );
@@ -431,6 +629,69 @@ fn gate_add_refuses_each_bad_combination() {
     assert!(
         listed_gates(&f, &cwd, &["--all"]).is_empty(),
         "no refused gate was written"
+    );
+}
+
+/// The same refusal kinds through a formula: `mol pour` parses the formula
+/// before writing anything and exits 6 naming the formula and the step id,
+/// because `formula.rs` calls the one shared gate validator (spec ruling 2).
+#[test]
+fn formula_gate_refusals_are_exit_6_naming_the_step() {
+    let (f, cwd) = store("gate-formula-refusals");
+    // (the `[steps.gate]` body, a substring the message must name)
+    let cases: [(&str, &str); 5] = [
+        ("type = \"timer\"", "timeout"),
+        ("type = \"human\"\ntimeout = \"30m\"", "timeout"),
+        ("type = \"timer\"\ntimeout = \"1h1h\"", "1h1h"),
+        ("type = \"gh:run\"", "await_id"),
+        (
+            "type = \"timer\"\ntimeout = \"30m\"\nawait_id = \"x\"",
+            "await_id",
+        ),
+    ];
+    for (gate, needle) in cases {
+        let text = format!(
+            "formula = \"demo\"\n\n[[steps]]\nid = \"a\"\ntitle = \"A\"\n\n[steps.gate]\n{gate}\n"
+        );
+        f.write("formulas/demo.formula.toml", &text)
+            .expect("write the formula");
+        let file = f
+            .path("formulas/demo.formula.toml")
+            .to_str()
+            .expect("the formula path is UTF-8")
+            .to_string();
+        let run = run_as(
+            &f,
+            &cwd,
+            &["--json", "mol", "pour", "demo", "--file", &file],
+            "ada",
+        );
+        run.failed(6);
+        let envelope = run.json();
+        assert_eq!(
+            envelope["error"]["code"], "validation",
+            "{gate}: {envelope}"
+        );
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains("\"a\""),
+            "{gate}: {message:?} must name the step id"
+        );
+        assert!(
+            message.contains(needle),
+            "{gate}: {message:?} must name {needle:?}"
+        );
+    }
+    assert!(
+        listed_gates(&f, &cwd, &["--all"]).is_empty(),
+        "no refused formula wrote a gate"
+    );
+    assert!(
+        common::list_all(&f, &cwd)
+            .as_array()
+            .expect("array")
+            .is_empty(),
+        "no refused formula wrote an issue"
     );
 }
 
