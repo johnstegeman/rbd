@@ -91,7 +91,7 @@ Core flows: find what is ready, claim it, work, close it with a reason; discover
 | Claims | Claim is a conditional write and is safe under concurrent local processes. No double claim. | Must |
 | Threads | comment, comments. | Must |
 | Gates | gate create (type human, gh:pr or gh:run, with the issue it blocks), gate resolve, gate list, gate check (polls GitHub through the gh CLI and resolves when the PR is merged or the run succeeds). Resolution unblocks the gated issue. | Must |
-| Molecules | mol pour from a formula (refuses when an unfinished molecule of that formula exists), mol show, mol current, ready scoped to a molecule, formula list. Templates are excluded from ready. | Must |
+| Molecules | mol pour from a formula (with the opt-in `--unique-label L` guard of ADR 0018, which refuses with `molecule_exists` (exit 4) when an unfinished molecule already carries `L` and also labels the new molecule with `L`; without the flag there is no guard), mol show (its `{root, steps, progress}` differs from bd's subgraph), mol current, ready scoped to a molecule, formula list. Formulas come from `--file` or the search path `RBD_FORMULA_PATH`, `<store>/formulas/`, `~/.rbd/formulas/`; a name no directory holds is `not_found` (exit 3). Templates are excluded from ready. | Must |
 | Wisps | Ephemeral tier excluded from sync. promote converts a wisp to a durable issue. Wisp delete and garbage collection. | Must |
 | Memories | remember, recall, memories, forget. Synced. Injected in the prime block. | Must |
 | Hygiene | stale (by updated\\_at cutoff) and lint (required template sections such as Acceptance Criteria). | Should |

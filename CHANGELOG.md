@@ -8,6 +8,22 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Added
 
+- Molecules and formulas (ADR 0018): `rbd mol pour <name> [--file p] [--var k=v]...
+  [--label l]... [--unique-label l] [--dry-run]`, `rbd mol show <id>`,
+  `rbd mol current [<root>]`, `rbd ready --mol <id>` and `rbd formula list`; issue type
+  `molecule`. Formulas are strict-subset TOML files (`<name>.formula.toml`) found through
+  `--file`, `RBD_FORMULA_PATH` (`:` on Unix, `;` on Windows), `<store>/formulas/` and
+  `~/.rbd/formulas/`; a name no directory holds is exit 3 (`not_found`) naming every
+  directory searched. `mol pour` builds a root of type `molecule` with dotted step children
+  (`<root>.1`, `.2` in formula order), `step:<key>` labels, `BLOCKS` edges and human gates;
+  `--unique-label L` also labels the new molecule with `L` and refuses with exit 4
+  (`molecule_exists`, details `existing`) when an unfinished molecule already carries it,
+  and the guard is per store only (without the flag there is no guard). `mol current`
+  returns bd's `MoleculeProgress` frame array with an additive `gate` field on each step;
+  `mol show` returns `{root, steps, progress}`, which differs from bd's `{root, issues,
+  dependencies, ...}` subgraph. The MCP server adds hidden tools `mol_pour`, `mol_show`,
+  `mol_current` and `formula_list` and a `mol` parameter on `ready`.
+
 - The issue write path (ADR 0016): `rbd close` refuses an issue held by an open `BLOCKS`
   blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and
   `refused`), and `--force` skips the check and leaves the gates pending; `close` and
@@ -48,7 +64,7 @@ All notable changes to rbd are recorded in this file. The format is based on
 - `rbd close --json` data changes from a bare digest to
   `{"closed": [...], "refused": [...], "warnings": [...]}` (and `rbd reopen --json` to
   `{"reopened": [...], "refused": [...]}`); a refused batch exits 4 with `details`. The
-  initial MCP `tools/list` is 8,940 characters (8,171 before).
+  initial MCP `tools/list` is 9,129 characters (8,940 before).
 - `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
   so test binaries run in parallel; the full suite takes about 2m20s locally instead of 4m.
 - The dev/test Cargo profile carries line-table debug info only, cutting compile, link and
