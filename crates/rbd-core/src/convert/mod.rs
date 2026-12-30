@@ -31,7 +31,9 @@ pub use edges::{
     EdgeOutcome, ExistingGate, PlannedEdge, StoreState,
 };
 
-pub use gates::{gate_id, gate_reason, plan_gates, GateOutcome, PlannedGate};
+pub use gates::{
+    convert_timeout, gate_id, gate_reason, plan_gates, translate_gate, GateOutcome, PlannedGate,
+};
 
 pub use metadata::convert_metadata;
 

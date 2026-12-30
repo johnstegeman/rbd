@@ -394,7 +394,7 @@ fn convert_the_fixture_and_read_it_back() {
     assert_eq!(wisp["created_at"], "2026-12-28T18:56:24.000Z");
     assert_eq!(wisp["labels"], json!(["bd-id:bd-wisp-abc1"]));
 
-    // Gates: one per (gate, gated issue), all human, one passed.
+    // Gates: one per (gate, gated issue), typed by the bd await_type, one passed.
     let gates = lines_of_kind(&lines, "gate");
     let gate_issues: BTreeSet<String> = gates
         .iter()
@@ -413,9 +413,30 @@ fn convert_the_fixture_and_read_it_back() {
         ])
     );
     for gate in &gates {
-        assert_eq!(gate["type"], "human");
         assert!(gate["id"].as_str().expect("gate id").starts_with("gate-"));
     }
+    let gate_of = |issue: &str| -> &Json {
+        gates
+            .iter()
+            .find(|gate| gate["issue"] == issue)
+            .unwrap_or_else(|| panic!("the gate on {issue}"))
+    };
+    assert_eq!(gate_of("bd-gat1")["type"], "human");
+    assert_eq!(gate_of("bd-gat1")["timeout"], Json::Null);
+    assert_eq!(gate_of("bd-gat1")["await_id"], Json::Null);
+    assert_eq!(gate_of("bd-gat2")["type"], "gh:pr");
+    assert_eq!(gate_of("bd-gat2")["await_id"], "42");
+    assert_eq!(gate_of("bd-gat2")["timeout"], Json::Null);
+    assert_eq!(gate_of("bd-gat3")["type"], "gh:pr");
+    assert_eq!(gate_of("bd-gat4")["type"], "gh:run");
+    assert_eq!(gate_of("bd-gat4")["await_id"], "run-7");
+    assert_eq!(gate_of("bd-gat5")["type"], "timer");
+    assert_eq!(gate_of("bd-gat5")["timeout"], "1h");
+    // The mail gate has no rbd type: it degrades to a human gate.
+    assert_eq!(gate_of("bd-gat6")["type"], "human");
+    assert_eq!(gate_of("bd-gat6")["timeout"], Json::Null);
+    assert_eq!(gate_of("bd-gat6")["await_id"], Json::Null);
+    assert_eq!(gate_of("bd-gat7")["type"], "human");
     let passed: Vec<&&Json> = gates
         .iter()
         .filter(|gate| gate["state"] == "passed")
@@ -877,6 +898,8 @@ fn a_blocked_real_conversion_zeroes_the_created_counts_and_writes_nothing() {
     assert_eq!(outcome.report.problems[0].code, "bad_priority");
     assert_eq!(outcome.report.created, CreatedReport::default());
     assert!(outcome.report.gates.by_await_type.is_empty());
+    assert!(outcome.report.gates.by_rbd_type.is_empty());
+    assert_eq!(outcome.report.gates.degraded, 0);
     assert_eq!(outcome.report.templates, 0);
     assert_eq!(
         read_tree(&data),
@@ -907,6 +930,11 @@ fn a_blocked_dry_run_keeps_the_planned_created_counts() {
         dry.report.gates.by_await_type,
         BTreeMap::from([("human".to_string(), 1)])
     );
+    assert_eq!(
+        dry.report.gates.by_rbd_type,
+        BTreeMap::from([("human".to_string(), 1)])
+    );
+    assert_eq!(dry.report.gates.degraded, 0);
     assert_eq!(dry.report.templates, 1);
     assert_eq!(
         read_tree(&data),

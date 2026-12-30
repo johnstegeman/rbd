@@ -247,6 +247,11 @@ pub struct GatesReport {
     /// Created gates, counted by the bd gate's `await_type` (`none` for a bare
     /// gate).
     pub by_await_type: BTreeMap<String, usize>,
+    /// Created gates, counted by the rbd gate type written on the note
+    /// (`human`, `timer`, `gh:run`, `gh:pr`).
+    pub by_rbd_type: BTreeMap<String, usize>,
+    /// Created gates whose type degraded to `human`.
+    pub degraded: usize,
 }
 
 /// The `dropped.edges` block of the conversion report (contract section 8).
@@ -333,12 +338,15 @@ pub struct ConversionReport {
 
 impl ConversionReport {
     /// Zero the counts of what a blocked real conversion would have created:
-    /// the `created` block, the created gates by await type and the template
-    /// count. A blocked dry run keeps them, since it reports what it would
-    /// have made.
+    /// Zero the counts of what a blocked real conversion would have created:
+    /// the `created` block, the created gates (by await type, by rbd type and
+    /// degraded) and the template count. A blocked dry run keeps them, since
+    /// it reports what it would have made.
     pub fn zero_blocked_counts(&mut self) {
         self.created = CreatedReport::default();
         self.gates.by_await_type.clear();
+        self.gates.by_rbd_type.clear();
+        self.gates.degraded = 0;
         self.templates = 0;
     }
 }
@@ -687,15 +695,16 @@ impl Planner<'_> {
         self.report.created.wisps += 1;
     }
 
-    /// A gate record: preflight, then handed to [`plan_gates`]. Its comments
-    /// and labels are counted there (or dropped here when the record cannot
-    /// convert), and an empty title counts under `notes.empty_title`.
+    /// A gate record: preflight, then handed to [`plan_gates`]. Its comments,
+    /// labels and metadata are counted there (or dropped here when the record
+    /// cannot convert), and an empty title counts under `notes.empty_title`.
     fn gate(&mut self, issue: &BdIssue) {
         let mut problems = Vec::new();
         let _ = self.checked_created_at(issue, &mut problems);
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue);
             self.gather_candidates(issue);
             return;
         }
@@ -1059,8 +1068,11 @@ impl Planner<'_> {
             existing_skipped: gates_existing_skipped,
             orphans,
             by_await_type,
+            by_rbd_type,
+            degraded,
             dropped_labels,
             dropped_comments,
+            dropped_metadata_keys,
         } = plan_gates(
             &self.gate_records,
             &self.candidates,
@@ -1073,8 +1085,13 @@ impl Planner<'_> {
         orphans.sort();
         self.report.skipped.orphan_gates = orphans;
         self.report.gates.by_await_type = by_await_type;
+        self.report.gates.by_rbd_type = by_rbd_type;
+        self.report.gates.degraded = degraded;
         self.report.dropped.labels += dropped_labels;
         self.report.dropped.comments += dropped_comments;
+        for (key, count) in dropped_metadata_keys {
+            *self.report.dropped.metadata_keys.entry(key).or_insert(0) += count;
+        }
 
         self.report
             .problems
@@ -2110,7 +2127,7 @@ mod tests {
                 r#""edges":{"BLOCKS":0,"WAITS_FOR":0,"PARENT_OF":0,"RELATED":0,"DISCOVERED_FROM":0}},"#,
                 r#""existing_skipped":{"issues":0,"wisps":0,"gates":0,"comments":0,"memories":0,"edges":0},"#,
                 r#""skipped":{"infra":{"total":0,"by_type":{}},"orphan_gates":[],"unknown_type":0},"#,
-                r#""gates":{"by_await_type":{}},"#,
+                r#""gates":{"by_await_type":{},"by_rbd_type":{},"degraded":0},"#,
                 r#""dropped":{"edges":{"dangling":0,"wisp":0,"identity":0,"self":0,"duplicate":0},"#,
                 r#""fields":{},"labels":0,"comments":0,"metadata_keys":{}},"#,
                 r#""notes":{"blocked_to_open":0,"in_progress_unclaimed":0,"extra_parent":0,"#,
@@ -2206,6 +2223,17 @@ mod tests {
                 ("timer".to_string(), 1),
             ])
         );
+
+        assert_eq!(
+            outcome.report.gates.by_rbd_type,
+            BTreeMap::from([
+                ("gh:pr".to_string(), 2),
+                ("gh:run".to_string(), 1),
+                ("human".to_string(), 3),
+                ("timer".to_string(), 1),
+            ])
+        );
+        assert_eq!(outcome.report.gates.degraded, 1);
 
         assert_eq!(outcome.report.dropped.edges.dangling, 1);
         assert_eq!(outcome.report.dropped.edges.wisp, 0);
@@ -2728,6 +2756,78 @@ mod tests {
         assert_eq!(
             outcome.report.dropped.metadata_keys,
             BTreeMap::from([("m.k".to_string(), 1), ("p.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_gate_record_that_fails_preflight_counts_its_metadata_keys_once() {
+        let gate = [record(
+            "bd-gate1",
+            &[
+                ("title", s("G")),
+                ("issue_type", s("gate")),
+                ("await_type", s("human")),
+                ("created_at", s("nope")),
+                ("metadata", json!({"gm.k": "v"})),
+            ],
+        )];
+        let outcome = plan_of(&gate, &StoreState::default(), false);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_timestamp");
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("gm.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_converted_gate_carries_its_typed_fields_and_metadata() {
+        let records = [
+            record(
+                "bd-gt1",
+                &[
+                    ("title", s("Timer")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("timer")),
+                    ("timeout", s("30m")),
+                    ("metadata", json!({"gm.k": "v", "bad key": "x"})),
+                ],
+            ),
+            record(
+                "bd-aaa",
+                &[
+                    ("title", s("Gated")),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-aaa",
+                            "depends_on_id": "bd-gt1",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.report.created.gates, 1);
+        assert_eq!(
+            outcome.report.gates.by_rbd_type,
+            BTreeMap::from([("timer".to_string(), 1)])
+        );
+        assert_eq!(outcome.report.gates.degraded, 0);
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1)])
+        );
+        let planned = &outcome.gates[0];
+        assert_eq!(planned.fields.type_, "timer");
+        assert_eq!(planned.fields.timeout.as_deref(), Some("30m"));
+        assert_eq!(
+            planned.metadata,
+            BTreeMap::from([("gm.k".to_string(), "v".to_string())])
         );
     }
 }

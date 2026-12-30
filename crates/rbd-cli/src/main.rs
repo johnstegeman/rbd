@@ -2510,8 +2510,10 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         report.skipped.unknown_type
     );
     println!(
-        "gates: await_type={}",
-        pairs_or_none(&report.gates.by_await_type)
+        "gates: await_type={} rbd_type={} degraded={}",
+        pairs_or_none(&report.gates.by_await_type),
+        pairs_or_none(&report.gates.by_rbd_type),
+        report.gates.degraded
     );
     println!(
         "dropped: edges=dangling={} wisp={} identity={} self={} duplicate={} fields={} labels={} comments={} metadata_keys={}",

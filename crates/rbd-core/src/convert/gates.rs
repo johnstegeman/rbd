@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::gates::{validate_fields, GateFields};
 use crate::ids::{domain_digest_suffix, SHORT_ID_LEN};
 
 use super::edges::{DependencyCandidate, StoreState};
 use super::mapping::{normalise_ts, title_of};
+use super::metadata::convert_metadata;
 use super::reader::{string_items, BdIssue, CONVERSION_TAG};
 
 /// The derived rbd Gate id for one `(gate, gated issue)` pair: `gate-` plus
@@ -53,10 +55,130 @@ pub fn gate_reason(issue: &BdIssue) -> String {
     paragraphs.join("\n\n")
 }
 
+/// Convert a bd gate's raw `timeout` to rbd's canonical duration form, or
+/// `None` when it cannot be typed (the gate degrades to a human gate).
+///
+/// Accepts the two shapes a bd export carries: an integer number of
+/// nanoseconds (Go's `time.Duration` with no custom marshaller) or a Go
+/// duration string (`"1h"`, `"24h0m0s"`, `"90m"`). The value must be a
+/// whole number of seconds, strictly positive, and is rendered with units
+/// `d`, `h`, `m` and `s`, largest first, zero parts omitted (`1d` = 24h:
+/// `1800000000000` ns -> `30m`, `"24h0m0s"` -> `1d`, `"90m"` -> `1h30m`).
+pub fn convert_timeout(value: Option<&serde_json::Value>) -> Option<String> {
+    const NANOS_PER_SECOND: u128 = 1_000_000_000;
+    let nanos: u128 = match value? {
+        serde_json::Value::Number(number) => {
+            let signed = number
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| number.as_u64().map(i128::from))?;
+            if signed <= 0 {
+                return None;
+            }
+            signed as u128
+        }
+        serde_json::Value::String(text) => parse_go_duration(text)?,
+        _ => return None,
+    };
+    if !nanos.is_multiple_of(NANOS_PER_SECOND) {
+        return None;
+    }
+    let seconds = nanos / NANOS_PER_SECOND;
+    let mut out = String::new();
+    for (part, unit) in [
+        (seconds / 86_400, 'd'),
+        ((seconds % 86_400) / 3_600, 'h'),
+        ((seconds % 3_600) / 60, 'm'),
+        (seconds % 60, 's'),
+    ] {
+        if part > 0 {
+            out.push_str(&format!("{part}{unit}"));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Sum a Go duration string (`"24h0m0s"`, `"90m"`) into nanoseconds.
+///
+/// One or more `<digits><unit>` segments back to back, no separators, with
+/// units `ns`, `us`, `µs`, `ms`, `s`, `m` and `h` (longest match first).
+/// `None` for anything else, including decimal or signed forms.
+fn parse_go_duration(text: &str) -> Option<u128> {
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut total: u128 = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+        let digits: u128 = text[start..index].parse().ok()?;
+        let rest = &text[index..];
+        let (unit_nanos, consumed) = if rest.starts_with("ns") {
+            (1u128, 2)
+        } else if rest.starts_with("us") {
+            (1_000u128, 2)
+        } else if rest.starts_with("\u{b5}s") {
+            (1_000u128, "\u{b5}s".len())
+        } else if rest.starts_with("ms") {
+            (1_000_000u128, 2)
+        } else if rest.starts_with('s') {
+            (1_000_000_000u128, 1)
+        } else if rest.starts_with('m') {
+            (60_000_000_000u128, 1)
+        } else if rest.starts_with('h') {
+            (3_600_000_000_000u128, 1)
+        } else {
+            return None;
+        };
+        index += consumed;
+        total = total.checked_add(digits.checked_mul(unit_nanos)?)?;
+    }
+    Some(total)
+}
+
+/// Translate a bd gate record's `await_type` into the rbd gate fields to
+/// create, or `None` when the gate degrades to a human gate.
+///
+/// `human` (or no `await_type`) is a plain human gate; `timer` takes its
+/// `timeout` from [`convert_timeout`]; `gh:run` and `gh:pr` take their
+/// `await_id` from the record. Any other `await_type`, or whatever
+/// [`validate_fields`] refuses (a timer with no usable timeout, a gh gate
+/// with no usable `await_id`), is `None`: the caller writes a human gate
+/// with the full condition in its reason and counts the gate as degraded.
+pub fn translate_gate(issue: &BdIssue) -> Option<GateFields> {
+    let fields = match issue.str("await_type").as_deref() {
+        None | Some("human") => GateFields::human(),
+        Some("timer") => GateFields {
+            type_: "timer".to_string(),
+            timeout: convert_timeout(issue.timeout_raw()),
+            await_id: None,
+        },
+        Some(kind @ ("gh:run" | "gh:pr")) => GateFields {
+            type_: kind.to_string(),
+            timeout: None,
+            await_id: issue.await_id(),
+        },
+        Some(_) => return None,
+    };
+    validate_fields(&fields).ok()?;
+    Some(fields)
+}
+
 /// One rbd Gate the conversion will create (contract section 6): the derived
-/// id, the converted issue it holds, its state and reason text, and the
-/// timestamps and actor taken from the bd gate record. A converted gate is
-/// always of type `human`, whatever the bd gate awaited.
+/// id, the converted issue it holds, its state, the typed gate fields and
+/// metadata, the reason text, and the timestamps and actor taken from the bd
+/// gate record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedGate {
     /// The derived gate id from [`gate_id`].
@@ -67,6 +189,12 @@ pub struct PlannedGate {
     pub state: &'static str,
     /// The built reason text from [`gate_reason`].
     pub reason: String,
+    /// The typed gate fields written on the Gate note: the type, and the
+    /// `timeout` or `await_id` the type carries (a degraded gate is
+    /// [`GateFields::human`]).
+    pub fields: GateFields,
+    /// The gate record's converted metadata, copied to every created gate.
+    pub metadata: BTreeMap<String, String>,
     /// The bd gate's `closed_at` (else `updated_at`) for a passed gate, in
     /// rbd's stored timestamp form; `None` for a pending gate.
     pub checked_at: Option<String>,
@@ -95,10 +223,19 @@ pub struct GateOutcome {
     /// (`gates.by_await_type`); `none` for a gate classified by
     /// `issue_type: gate` alone.
     pub by_await_type: BTreeMap<String, usize>,
+    /// The created gates counted by the rbd type written on the Gate note
+    /// (`gates.by_rbd_type`): `human`, `timer`, `gh:run` or `gh:pr`.
+    pub by_rbd_type: BTreeMap<String, usize>,
+    /// Created gates whose type degraded to `human` (`gates.degraded`).
+    pub degraded: usize,
     /// Labels on gate records, dropped and counted (`dropped.labels`).
     pub dropped_labels: usize,
     /// Comments on gate records, dropped and counted (`dropped.comments`).
     pub dropped_comments: usize,
+    /// Metadata keys dropped from gate records, counted by key name
+    /// (`dropped.metadata_keys`): an invalid entry once per record, and every
+    /// key of a record that creates no gate (a repeat or an orphan).
+    pub dropped_metadata_keys: BTreeMap<String, usize>,
 }
 
 /// Plan the rbd gates for one conversion (contract section 6).
@@ -111,10 +248,13 @@ pub struct GateOutcome {
 /// and retries with the next attempt. A gate with no converted gated issue is
 /// an orphan, listed in `orphans`. A gate record's own labels and comments
 /// are dropped and counted, and each created gate bumps `by_await_type` under
-/// the gate's `await_type` or `none`. A repeated gate record for the same bd
-/// id in one export is skipped and counted under `existing_skipped`; the
-/// first record wins, and the repeat's own labels and comments are dropped and
-/// counted like any other record's.
+/// the gate's `await_type` or `none`, `by_rbd_type` under the rbd type it is
+/// written as, and `degraded` when its type had to become `human`. The gate
+/// record's metadata is converted once per record considered, and a record
+/// that creates no gate has every key counted as dropped. A repeated gate
+/// record for the same bd id in one export is skipped and counted under
+/// `existing_skipped`; the first record wins, and the repeat's own labels,
+/// comments and metadata are dropped and counted like any other record's.
 pub fn plan_gates(
     gate_records: &[BdIssue],
     candidates: &[DependencyCandidate],
@@ -126,12 +266,16 @@ pub fn plan_gates(
     for gate in gate_records {
         // A gate record's own labels and comments are dropped whatever
         // happens to the record, including a repeat of a bd id this export
-        // already holds.
+        // already holds. Its metadata is converted once per record considered:
+        // invalid entries are counted here, and a record that creates no gate
+        // (a repeat or an orphan) has every kept key counted below.
         outcome.dropped_labels += gate.labels().len();
         outcome.dropped_comments += gate.comments().len();
+        let metadata = convert_metadata(gate.metadata(), None, &mut outcome.dropped_metadata_keys);
         if !seen_gate_ids.insert(gate.id.clone()) {
             // A second record for the same bd gate in one export: the first
             // wins and the repeat is skipped.
+            count_metadata_dropped(&mut outcome.dropped_metadata_keys, &metadata);
             outcome.existing_skipped += 1;
             continue;
         }
@@ -148,6 +292,7 @@ pub fn plan_gates(
             }
         }
         if gated.is_empty() {
+            count_metadata_dropped(&mut outcome.dropped_metadata_keys, &metadata);
             outcome.orphans.push(gate.id.clone());
             continue;
         }
@@ -172,6 +317,10 @@ pub fn plan_gates(
         };
         let created_by = gate.str("created_by");
         let await_type = gate.str("await_type").unwrap_or_else(|| "none".to_string());
+        let (fields, degraded) = match translate_gate(gate) {
+            Some(fields) => (fields, false),
+            None => (GateFields::human(), true),
+        };
         for issue in gated {
             let mut attempt = 0;
             let id = loop {
@@ -193,11 +342,17 @@ pub fn plan_gates(
             };
             outcome.created += 1;
             *outcome.by_await_type.entry(await_type.clone()).or_insert(0) += 1;
+            *outcome.by_rbd_type.entry(fields.type_.clone()).or_insert(0) += 1;
+            if degraded {
+                outcome.degraded += 1;
+            }
             outcome.gates.push(PlannedGate {
                 id,
                 issue,
                 state: if closed { "passed" } else { "pending" },
                 reason: reason.clone(),
+                fields: fields.clone(),
+                metadata: metadata.clone(),
                 checked_at: checked_at.clone(),
                 created_at: created_at.clone(),
                 updated_at: updated_at.clone(),
@@ -206,6 +361,17 @@ pub fn plan_gates(
         }
     }
     outcome
+}
+
+/// Count every kept key of a converted gate metadata map as dropped: the
+/// record creates no gate, so nothing carries the map.
+fn count_metadata_dropped(
+    dropped: &mut BTreeMap<String, usize>,
+    metadata: &BTreeMap<String, String>,
+) {
+    for key in metadata.keys() {
+        *dropped.entry(key.clone()).or_insert(0) += 1;
+    }
 }
 
 #[cfg(test)]
@@ -653,5 +819,262 @@ mod tests {
             .collect();
         assert_eq!(reasons["bd-1"], "(untitled)\n\nbd gate bd-g1:");
         assert_eq!(reasons["bd-2"], "Review\n\nbd gate bd-g2:");
+    }
+
+    #[test]
+    fn timeout_conversion_takes_whole_seconds_in_canonical_form() {
+        assert_eq!(
+            convert_timeout(Some(&json!(1800000000000i64))),
+            Some("30m".to_string())
+        );
+        assert_eq!(
+            convert_timeout(Some(&json!(86400000000000i64))),
+            Some("1d".to_string())
+        );
+        assert_eq!(convert_timeout(Some(&s("24h0m0s"))), Some("1d".to_string()));
+        assert_eq!(convert_timeout(Some(&s("90m"))), Some("1h30m".to_string()));
+        assert_eq!(convert_timeout(Some(&s("30s"))), Some("30s".to_string()));
+        assert_eq!(
+            convert_timeout(Some(&s("1h30m10s"))),
+            Some("1h30m10s".to_string())
+        );
+        assert_eq!(convert_timeout(Some(&s("48h"))), Some("2d".to_string()));
+        assert_eq!(convert_timeout(Some(&s("2d"))), None);
+        assert_eq!(convert_timeout(Some(&s("0s"))), None);
+        assert_eq!(convert_timeout(Some(&s("500ms"))), None);
+        assert_eq!(convert_timeout(Some(&s("1us"))), None);
+        assert_eq!(convert_timeout(Some(&s("1.5s"))), None);
+        assert_eq!(convert_timeout(Some(&s("bogus"))), None);
+        assert_eq!(convert_timeout(Some(&s(""))), None);
+        assert_eq!(convert_timeout(Some(&s("30"))), None);
+        assert_eq!(convert_timeout(Some(&json!(0))), None);
+        assert_eq!(convert_timeout(Some(&json!(-1000000000))), None);
+        assert_eq!(convert_timeout(Some(&json!(1500000000))), None);
+        assert_eq!(convert_timeout(Some(&json!(1.5))), None);
+        assert_eq!(convert_timeout(Some(&json!(true))), None);
+        assert_eq!(convert_timeout(None), None);
+    }
+
+    #[test]
+    fn translate_gate_maps_the_await_types_and_degrades_the_rest() {
+        let human = gate_record("bd-g", &[("await_type", s("human"))]);
+        assert_eq!(translate_gate(&human), Some(GateFields::human()));
+        let absent = gate_record("bd-g", &[("title", s("T"))]);
+        assert_eq!(translate_gate(&absent), Some(GateFields::human()));
+
+        let timer = gate_record("bd-g", &[("await_type", s("timer")), ("timeout", s("90m"))]);
+        assert_eq!(
+            translate_gate(&timer),
+            Some(GateFields {
+                type_: "timer".to_string(),
+                timeout: Some("1h30m".to_string()),
+                await_id: None,
+            })
+        );
+        let timer_nanos = gate_record(
+            "bd-g",
+            &[
+                ("await_type", s("timer")),
+                ("timeout", json!(1800000000000i64)),
+            ],
+        );
+        assert_eq!(
+            translate_gate(&timer_nanos)
+                .and_then(|fields| fields.timeout)
+                .as_deref(),
+            Some("30m")
+        );
+        // Missing, sub-second, fractional and unparseable timeouts degrade.
+        for timeout in [
+            None,
+            Some(s("500ms")),
+            Some(s("1.5s")),
+            Some(s("bogus")),
+            Some(json!(1500000000)),
+            Some(json!(0)),
+        ] {
+            let mut fields: Vec<(&str, serde_json::Value)> = vec![("await_type", s("timer"))];
+            if let Some(timeout) = timeout {
+                fields.push(("timeout", timeout));
+            }
+            assert_eq!(
+                translate_gate(&gate_record("bd-g", &fields)),
+                None,
+                "{fields:?}"
+            );
+        }
+
+        let pr = gate_record(
+            "bd-g",
+            &[("await_type", s("gh:pr")), ("await_id", s("123"))],
+        );
+        assert_eq!(
+            translate_gate(&pr),
+            Some(GateFields {
+                type_: "gh:pr".to_string(),
+                timeout: None,
+                await_id: Some("123".to_string()),
+            })
+        );
+        let run = gate_record(
+            "bd-g",
+            &[("await_type", s("gh:run")), ("await_id", s("run-1"))],
+        );
+        assert_eq!(
+            translate_gate(&run),
+            Some(GateFields {
+                type_: "gh:run".to_string(),
+                timeout: None,
+                await_id: Some("run-1".to_string()),
+            })
+        );
+        // A gh gate with no await_id, one over 256 bytes and one with a
+        // control character all degrade.
+        let pr_without = gate_record("bd-g", &[("await_type", s("gh:pr"))]);
+        assert_eq!(translate_gate(&pr_without), None);
+        let long = gate_record(
+            "bd-g",
+            &[
+                ("await_type", s("gh:pr")),
+                ("await_id", s(&"x".repeat(257))),
+            ],
+        );
+        assert_eq!(translate_gate(&long), None);
+        let control = gate_record(
+            "bd-g",
+            &[("await_type", s("gh:run")), ("await_id", s("a\nb"))],
+        );
+        assert_eq!(translate_gate(&control), None);
+
+        // Any other await_type degrades to a human gate.
+        let bead = gate_record("bd-g", &[("await_type", s("bead")), ("await_id", s("x"))]);
+        assert_eq!(translate_gate(&bead), None);
+        let mail = gate_record(
+            "bd-g",
+            &[("await_type", s("mail")), ("await_id", s("msg-1"))],
+        );
+        assert_eq!(translate_gate(&mail), None);
+    }
+
+    #[test]
+    fn plan_gates_counts_degraded_gates_and_by_rbd_type() {
+        let timer = gate_record(
+            "bd-gt",
+            &[
+                ("title", s("Timer")),
+                ("await_type", s("timer")),
+                ("timeout", s("30m")),
+            ],
+        );
+        let pr = gate_record("bd-gp", &[("title", s("PR")), ("await_type", s("gh:pr"))]);
+        let human = gate_record(
+            "bd-gh",
+            &[("title", s("Human")), ("await_type", s("human"))],
+        );
+        let orphan = gate_record(
+            "bd-go",
+            &[
+                ("title", s("Orphan")),
+                ("await_type", s("timer")),
+                ("timeout", s("30m")),
+            ],
+        );
+        let outcome = plan_gates(
+            &[timer, pr, human, orphan],
+            &[
+                blocks("bd-a", "bd-gt"),
+                blocks("bd-b", "bd-gp"),
+                blocks("bd-c", "bd-gh"),
+                blocks("bd-d", "bd-go"),
+            ],
+            &id_set(&["bd-a", "bd-b", "bd-c"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.created, 3);
+        assert_eq!(
+            outcome.by_rbd_type,
+            BTreeMap::from([("human".to_string(), 2), ("timer".to_string(), 1)])
+        );
+        assert_eq!(outcome.degraded, 1);
+        assert_eq!(
+            outcome.by_await_type,
+            BTreeMap::from([
+                ("gh:pr".to_string(), 1),
+                ("human".to_string(), 1),
+                ("timer".to_string(), 1),
+            ])
+        );
+        let planned_timer = outcome
+            .gates
+            .iter()
+            .find(|gate| gate.issue == "bd-a")
+            .expect("the timer gate");
+        assert_eq!(planned_timer.fields.type_, "timer");
+        assert_eq!(planned_timer.fields.timeout.as_deref(), Some("30m"));
+        assert_eq!(planned_timer.fields.await_id, None);
+        let degraded = outcome
+            .gates
+            .iter()
+            .find(|gate| gate.issue == "bd-b")
+            .expect("the degraded gate");
+        assert_eq!(degraded.fields, GateFields::human());
+        assert!(
+            degraded.reason.contains("await_type=gh:pr"),
+            "{}",
+            degraded.reason
+        );
+    }
+
+    #[test]
+    fn gate_metadata_is_copied_and_counted_once_per_record() {
+        let gate = gate_record(
+            "bd-g",
+            &[
+                ("title", s("Review")),
+                ("await_type", s("human")),
+                ("metadata", json!({"a": "1", "bad key": "2"})),
+            ],
+        );
+        let outcome = plan_gates(
+            &[gate.clone(), gate],
+            &[blocks("bd-1", "bd-g")],
+            &id_set(&["bd-1"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.created, 1);
+        assert_eq!(
+            outcome.gates[0].metadata,
+            BTreeMap::from([("a".to_string(), "1".to_string())])
+        );
+        // The invalid key is counted for both records considered; the repeat
+        // record's kept key goes nowhere and is counted as dropped too.
+        assert_eq!(
+            outcome.dropped_metadata_keys,
+            BTreeMap::from([("a".to_string(), 1), ("bad key".to_string(), 2)])
+        );
+    }
+
+    #[test]
+    fn an_orphan_gate_counts_all_its_metadata_keys_as_dropped() {
+        let gate = gate_record(
+            "bd-g",
+            &[
+                ("title", s("Review")),
+                ("await_type", s("human")),
+                ("metadata", json!({"a": "1", "bad key": "2"})),
+            ],
+        );
+        let outcome = plan_gates(
+            &[gate],
+            &[blocks("bd-1", "bd-g")],
+            &id_set(&["bd-skip"]),
+            &StoreState::default(),
+        );
+        assert!(outcome.gates.is_empty());
+        assert_eq!(outcome.orphans, vec!["bd-g".to_string()]);
+        assert_eq!(
+            outcome.dropped_metadata_keys,
+            BTreeMap::from([("a".to_string(), 1), ("bad key".to_string(), 1)])
+        );
     }
 }

@@ -151,7 +151,22 @@ fn converts_the_fixture_and_exports_it_back() {
 
     let gates = of_kind("gate");
     assert_eq!(gates.len(), 7, "one gate per (gate, gated issue) pair");
-    assert!(gates.iter().all(|gate| gate["type"] == "human"));
+    let gate_type = |issue: &str| -> &str {
+        gates
+            .iter()
+            .find(|gate| gate["issue"] == issue)
+            .unwrap_or_else(|| panic!("the gate on {issue}"))["type"]
+            .as_str()
+            .expect("gate type")
+    };
+    assert_eq!(gate_type("bd-gat1"), "human");
+    assert_eq!(gate_type("bd-gat2"), "gh:pr");
+    assert_eq!(gate_type("bd-gat3"), "gh:pr");
+    assert_eq!(gate_type("bd-gat4"), "gh:run");
+    assert_eq!(gate_type("bd-gat5"), "timer");
+    // The mail gate has no rbd type: it degrades to a human gate.
+    assert_eq!(gate_type("bd-gat6"), "human");
+    assert_eq!(gate_type("bd-gat7"), "human");
     let passed: Vec<&&Value> = gates
         .iter()
         .filter(|gate| gate["state"] == "passed")
