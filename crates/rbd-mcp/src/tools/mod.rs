@@ -191,7 +191,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "gate_add",
-        summary: "Add a pending human gate to an open issue and return the gate.",
+        summary: "Add a pending gate to an open issue and return the gate.",
         hidden: true,
         read_only: false,
         destructive: false,

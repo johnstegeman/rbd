@@ -1212,6 +1212,75 @@ async fn gate_wisp_and_memory_tools_work_over_mcp() {
 }
 
 #[tokio::test]
+async fn gate_add_takes_type_timeout_and_await_id() {
+    let f = Fixture::new("mcp-gate-add-types").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Typed gates", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let timer = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "type": "timer", "timeout": "30m"}),
+        )
+        .await,
+    );
+    assert_eq!(timer["type"], json!("timer"), "{timer}");
+    assert_eq!(timer["timeout"], json!("30m"), "{timer}");
+    assert!(timer["await_id"].is_null(), "{timer}");
+    assert_eq!(timer["issue"], json!(id), "{timer}");
+    assert!(timer.get("blocks").is_none(), "{timer}");
+
+    // The schema advertises the two new optional fields.
+    let info = data(&call(&client, "get_tool_info", json!({"name": "gate_add"})).await);
+    for key in ["type", "timeout", "await_id"] {
+        assert!(
+            info["input_schema"]["properties"][key].is_object(),
+            "{info}"
+        );
+    }
+
+    let run = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "type": "gh:run", "await_id": "1700000"}),
+        )
+        .await,
+    );
+    assert_eq!(run["type"], json!("gh:run"), "{run}");
+    assert_eq!(run["await_id"], json!("1700000"), "{run}");
+    assert!(run["timeout"].is_null(), "{run}");
+    assert_eq!(run["issue"], json!(id), "{run}");
+    assert!(run.get("blocks").is_none(), "{run}");
+
+    // A bad combination is the CLI's usage error, and nothing is written.
+    let refused = call(&client, "gate_add", json!({"issue": id, "type": "timer"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("timeout"),
+        "{body}"
+    );
+    let cli = common::run_as(&f, &cwd, &["gate", "add", &id, "--type", "timer"], ACTOR_A);
+    cli.failed(2);
+    assert_eq!(body["message"], json!(cli.error_message()), "{body}");
+
+    let listed = data(&call(&client, "gate_list", json!({"issue": id, "all": true})).await);
+    assert_eq!(
+        listed["value"].as_array().expect("value").len(),
+        2,
+        "the refused gate was not written: {listed}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn destructive_tools_require_confirm() {
     let f = Fixture::new("mcp-confirm").expect("fixture");
     let cwd = store(&f);

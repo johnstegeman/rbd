@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 
 use rbd_core::{
-    DoctorOptions, Error, NewIssue, PourRequest, Result, SyncOptions, DEFAULT_STALE_DAYS,
-    DEFAULT_WISP_GC_AGE,
+    DoctorOptions, Error, GateFields, NewIssue, PourRequest, Result, SyncOptions,
+    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
 };
 use rmcp::schemars;
 use schemars::JsonSchema;
@@ -44,6 +44,9 @@ pub struct GateAddArgs {
     pub reason: Option<String>,
     #[serde(rename = "type")]
     pub r#type: Option<String>,
+    pub timeout: Option<String>,
+    #[serde(rename = "await_id")]
+    pub await_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -224,13 +227,18 @@ pub fn release(state: &ServerState, value: Value) -> Result<Value> {
 
 pub fn gate_add(state: &ServerState, value: Value) -> Result<Value> {
     let args: GateAddArgs = args::parse(value.as_object())?;
+    let fields = GateFields {
+        type_: args.r#type.unwrap_or_else(|| "human".to_string()),
+        timeout: args.timeout,
+        await_id: args.await_id,
+    };
     let now = rbd_core::now_rfc3339_millis();
     let gate = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::add_gate(
+        rbd_core::add_gate_fields(
             conn,
             &args.issue,
             args.reason.as_deref(),
-            args.r#type.as_deref().unwrap_or("human"),
+            &fields,
             &state.actor,
             &now,
         )
