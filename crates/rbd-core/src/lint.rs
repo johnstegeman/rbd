@@ -9,16 +9,12 @@ use std::collections::BTreeMap;
 use relate::{Connection, Value};
 use serde::Serialize;
 
-use crate::config::{lint_sections, Config};
+use crate::config::{lint_sections, Config, LINT_SECTIONS};
 use crate::error::{Error, Result};
 use crate::issues::{
     check_type, opt_i64, opt_str, resolve_issue_id_refusing_wisp, run, text, IdMode,
     DEFAULT_PRIORITY, STATUSES,
 };
-
-/// The sections a rule may require, in the order the built-in rule names
-/// them.
-pub const LINT_SECTIONS: &[&str] = &["description", "design", "acceptance", "notes"];
 
 /// The built-in rule: `acceptance` must be non-empty on these types.
 pub const LINTED_TYPES: &[&str] = &[
@@ -219,16 +215,19 @@ fn set_candidates(conn: &mut Connection, filter: &LintFilter) -> Result<Vec<Cand
 fn id_candidates(conn: &mut Connection, inputs: &[String]) -> Result<Vec<Candidate>> {
     let mut ids: Vec<String> = Vec::with_capacity(inputs.len());
     for input in inputs {
+        // A wisp id is refused (exit 6) and the message names it, so a caller
+        // with several ids learns which one is not an issue.
+        let refusal = format!("lint is for issues: {input} is a wisp");
         ids.push(resolve_issue_id_refusing_wisp(
             conn,
             input,
             IdMode::Read,
-            "lint is for issues",
+            &refusal,
         )?);
     }
     let rows = run(
         conn,
-        &format!("MATCH (i:Issue) WHERE i.name IN $ids {CANDIDATE_RETURN}",),
+        &format!("MATCH (i:Issue) WHERE i.name IN $ids {CANDIDATE_RETURN}"),
         BTreeMap::from([(
             "ids".to_string(),
             Value::List(std::sync::Arc::new(ids.iter().map(|id| text(id)).collect())),

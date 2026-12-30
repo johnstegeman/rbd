@@ -94,6 +94,9 @@ run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture pe
 [tasks.perf-mol]
 description = "Budget for molecules (ADR 0018): at the 2,000-issue, 2,500-edge graph (release build) `rbd mol pour` of the 12-step superpowers formula stays under 1 s (a write: one per workflow run, linear in notes written), while the reads `rbd mol current` and `rbd mol show` stay under 500 ms. Prints `pour_ms`, `mol_current_ms` and `mol_show_ms`."
 run = "cargo test --release -p rbd-cli --test mol_perf -- --ignored --nocapture perf_mol"
+[tasks.perf-hygiene]
+description = "Budget for the hygiene reads (ADR 0019): at the 2,000-issue, 2,500-edge graph (release build) `rbd stale` and `rbd lint` each stay under the 500 ms read budget. Seeds the graph and prints the measured times."
+run = "cargo test --release -p rbd-cli --test hygiene_perf -- --ignored --nocapture perf_"
 
 [tasks.notices]
 description = "Regenerate THIRDPARTY-NOTICES.md from the dependency tree (offline and locked)."

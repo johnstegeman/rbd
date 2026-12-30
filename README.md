@@ -435,6 +435,8 @@ and `mise run test` skips those tests.
 | `rbd mol pour` (12-step formula), 2,000 issues | 476–509 ms | measured |
 | `rbd mol current`, 2,000 issues | 136–154 ms | measured |
 | `rbd mol show`, 2,000 issues | 128–137 ms | measured |
+| `rbd stale`, 2,000 issues | 149–170 ms | measured |
+| `rbd lint`, 2,000 issues | 154–171 ms | measured |
 | `rbd list`, 2,000 issues | under 500 ms | budget |
 | `rbd list --exclude-molecule-steps`, 2,000 issues | under 500 ms | budget |
 | `rbd ready`, 2,000 issues and 2,500 edges | under 500 ms | budget |
@@ -443,6 +445,7 @@ and `mise run test` skips those tests.
 | `rbd doctor`, 2,000 issues | under 2 s | budget |
 | `rbd mol pour`, 2,000 issues | under 1 s (a write: one per workflow run, linear in notes written) | budget |
 | `rbd mol current`, `rbd mol show`, 2,000 issues | under 500 ms each | budget |
+| `rbd stale`, `rbd lint`, 2,000 issues | under 500 ms each | budget |
 
 ## Documentation
 

@@ -338,3 +338,34 @@ fn lint_sections_config_reaches_lint_only_and_a_bad_key_is_exit_6_from_lint() {
     passed(run_as(&f, &cwd, &["ready"], "ada"));
     passed(run_as(&f, &cwd, &["close", &id], "ada"));
 }
+
+#[test]
+fn lint_id_mode_refuses_a_wisp_id_naming_it_and_treats_a_gate_id_as_unknown() {
+    let (f, cwd) = store("lint-wisp-gate");
+    let issue = create(&f, &cwd, &["a task"]);
+
+    // A wisp id is exit 6 and the message names it.
+    let wisp = passed(run_as(&f, &cwd, &["wisp", "create", "scratch"], "ada"));
+    let wisp_id = wisp.stdout.trim().to_string();
+    let refused = run_as(&f, &cwd, &["lint", &wisp_id], "ada");
+    assert_eq!(refused.code, 6, "{}", refused.error_message());
+    assert!(
+        refused.error_message().contains(&wisp_id),
+        "{}",
+        refused.error_message()
+    );
+
+    // A gate id is not an issue id: exit 3 with the same message `show` gives.
+    let gate = passed(run_as(&f, &cwd, &["gate", "add", &issue], "ada"));
+    let gate_id = gate.stdout.trim().to_string();
+    let lint_gate = run_as(&f, &cwd, &["lint", &gate_id], "ada");
+    assert_eq!(lint_gate.code, 3, "{}", lint_gate.error_message());
+    let show_gate = run_as(&f, &cwd, &["show", &gate_id], "ada");
+    assert_eq!(show_gate.code, 3, "{}", show_gate.error_message());
+    assert_eq!(lint_gate.error_message(), show_gate.error_message());
+    assert!(
+        lint_gate.error_message().contains(&gate_id),
+        "{}",
+        lint_gate.error_message()
+    );
+}

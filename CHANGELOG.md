@@ -8,6 +8,29 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ### Added
 
+- `rbd stale [--days/-d n] [--status/-s s] [--limit/-n n] [--label l]... [--label-any l]...`
+  and `rbd lint [ids...] [--status s] [--type t]` (ADR 0019): read-only hygiene queries
+  under the shared lock, both exiting 0 on findings. `stale` lists issues whose stored
+  `updated_at` is at least N days old (default 30, boundary inclusive; `--days` or `--limit`
+  below 1 is exit 2) with a default limit of 50: `open`, `in_progress` and `blocked` by
+  default, `deferred` only with `--status deferred`, closed issues, wisps and gates never
+  (`--status closed` is exit 2); rows are the `list` digest plus `days_stale`, oldest first
+  with the id as tie-break, and an untimed row sorts first with `days_stale` null; `--json`
+  data `{days, status, limit, total, issues}` (`status` null on the default set, `total`
+  before the limit). `lint` reports issues missing a required section: with ids, exactly
+  those (unknown id exit 3, wisp id exit 6 naming it, in the given order); without ids, open
+  issues in `list` order (`--status all` for every status, or one status; `--type`). The
+  built-in rule requires a non-empty `acceptance` on `task`, `bug`, `feature`, `epic`,
+  `story`, `spike` and `decision` (none on `chore` and `molecule`); `config.yaml` adds
+  sections per type with flat keys `lint_sections_<type>` holding a comma list of
+  `description`, `design`, `acceptance` and `notes`, additive only and read by `lint` alone
+  (CLI and MCP), so a bad key is exit 6
+  naming the key from `lint` only and every other command ignores it; `--json` data
+  `{total, issues, checked, results: [{id, title, type, missing, warnings}]}`.
+  The MCP server adds hidden tools `stale` and `lint` behind `discover_tools`; the initial
+  `tools/list` still measures 9,425 serialized characters, within the 12,000-character budget
+  of ADR 0012.
+
 - Molecules and formulas (ADR 0018): `rbd mol pour <name> [--file p] [--var k=v]...
   [--label l]... [--unique-label l] [--dry-run]`, `rbd mol show <id>`,
   `rbd mol current [<root>]`, `rbd ready --mol <id>` and `rbd formula list`; issue type

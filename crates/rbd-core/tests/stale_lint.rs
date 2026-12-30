@@ -581,12 +581,42 @@ fn id_mode_lints_exactly_the_ids_given_in_that_order_and_an_unknown_id_is_exit_3
     let err = lint_err(
         &data,
         &LintFilter {
-            ids: vec![wisp],
+            ids: vec![a.clone(), wisp.clone()],
             ..LintFilter::default()
         },
     );
     assert_eq!(err.exit_code(), 6, "{err:?}");
     assert!(matches!(err, Error::Validation(_)), "{err:?}");
+    assert!(
+        err.message().contains(&wisp),
+        "the wisp refusal names the id: {}",
+        err.message()
+    );
+
+    // A gate id is not an issue id either: exit 3 with the same message
+    // show gives it.
+    let gate = with_store_write(&data, |conn| {
+        rbd_core::add_gate(conn, &a, Some("owner review"), "human", "tester", AT)
+    })
+    .expect("add a gate")
+    .id;
+    let lint_err_gate = lint_err(
+        &data,
+        &LintFilter {
+            ids: vec![gate.clone()],
+            ..LintFilter::default()
+        },
+    );
+    assert_eq!(lint_err_gate.exit_code(), 3, "{lint_err_gate:?}");
+    assert!(
+        matches!(lint_err_gate, Error::NotFound(_)),
+        "{lint_err_gate:?}"
+    );
+    let show_err = with_store_read(&data, |conn| rbd_core::show_issue(conn, &gate, false))
+        .expect_err("show refuses a gate id the same way");
+    assert_eq!(show_err.exit_code(), 3, "{show_err:?}");
+    assert_eq!(lint_err_gate.message(), show_err.message());
+    assert!(lint_err_gate.message().contains(&gate), "{lint_err_gate:?}");
 }
 
 fn stale_result_ids(report: &rbd_core::LintReport) -> Vec<String> {
