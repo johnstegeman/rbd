@@ -73,7 +73,8 @@ pub use formula::{
     ResolvedStep, Step, VarDef,
 };
 pub use gates::{
-    add_gate, list_gates, resolve_gate, update_gate_metadata, Gate, GateResolution, GATE_TYPES,
+    add_gate, add_gate_fields, list_gates, resolve_gate, update_gate_metadata, validate_fields,
+    Gate, GateFieldError, GateFields, GateResolution, GATE_TYPES,
 };
 pub use git::git_user_name;
 pub use ids::{

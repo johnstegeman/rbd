@@ -1,10 +1,15 @@
 //! Gates (`docs/design/remaining-commands.md` section 3): a `Gate` note
-//! `Gate/gate-<8>.md` carrying `name`, `type`, `state`, `reason`,
-//! `checked_at`, `created_at`, `updated_at` and `created_by`, with a
-//! `GATES` edge (no edge properties) to the issue it holds. Readiness
+//! `Gate/gate-<8>.md` carrying `name`, `type`, `state`, `reason`, `timeout`,
+//! `await_id`, `checked_at`, `created_at`, `updated_at` and `created_by`, with
+//! a `GATES` edge (no edge properties) to the issue it holds. Readiness
 //! already treats a gate whose state is not `passed` as a `gate` reason.
-
+//!
+//! `timeout` and `await_id` (`docs/superpowers/specs/2026-12-30-gate-types-design.md`)
+//! are written only when set and validated by one shared function,
+//! [`validate_fields`], which `gate add` and the formula validator both call.
+//! Nothing evaluates a gate: no clock read, no `gh` call.
 use std::collections::BTreeMap;
+use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use relate::{Connection, Value};
@@ -16,8 +21,11 @@ use crate::issues::{
     opt_str, params, resolve_issue_id_refusing_wisp, run, text as str_value, IdMode, ListFilter,
 };
 
-/// The gate types v0.1 offers: only a person (`human`).
-pub const GATE_TYPES: &[&str] = &["human"];
+/// The gate types one may create: a person (`human`), a duration (`timer`),
+/// a GitHub Actions run (`gh:run`) and a GitHub pull request (`gh:pr`). This
+/// is the one list: `formula.rs` reads it too. `GATE_TYPES[0]` is the default
+/// `gate add` uses.
+pub const GATE_TYPES: &[&str] = &["human", "timer", "gh:run", "gh:pr"];
 
 /// The id kind of a Gate id: `gate-<8>` (section 1).
 const GATE_KIND: &str = "gate";
@@ -28,14 +36,17 @@ const ID_ATTEMPTS: u32 = 8;
 
 /// The gate columns every read returns, in this order: the gate's id, the
 /// gated issue, the type (`type_property` in the note), the state, the
-/// reason, the pass time, the creation fields and `properties(g)`, whose
-/// `meta.` properties carry the metadata.
-const COLUMNS: &str = "g.name, i.name, g.type, g.state, g.reason, g.checked_at, \
-                       g.created_at, g.created_by, properties(g)";
+/// reason, the timeout and await_id, the pass time, the creation fields and
+/// `properties(g)`, whose `meta.` properties carry the metadata.
+const COLUMNS: &str = "g.name, i.name, g.type, g.state, g.reason, g.timeout, g.await_id, \
+                       g.checked_at, g.created_at, g.created_by, properties(g)";
 
 /// One gate as `gate add`, `gate list` and `gate resolve` return it: the
-/// gate's id, the issue it holds, its type, state, reason, pass time,
-/// creation fields and metadata.
+/// gate's id, the issue it holds, its type, state, reason, timeout and
+/// await_id, pass time, creation fields and metadata.
+///
+/// `timeout` and `await_id` are `null` when unset
+/// (`docs/superpowers/specs/2026-12-30-gate-types-design.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gate {
     pub id: String,
@@ -44,6 +55,9 @@ pub struct Gate {
     pub type_: String,
     pub state: String,
     pub reason: Option<String>,
+    pub timeout: Option<String>,
+    #[serde(rename = "await_id")]
+    pub await_id: Option<String>,
     pub checked_at: Option<String>,
     pub created_at: Option<String>,
     pub created_by: Option<String>,
@@ -60,24 +74,28 @@ pub struct GateResolution {
     pub issue_ready: bool,
 }
 
-/// Create a pending human gate on an open issue inside the caller's write
-/// transaction.
+/// Create a pending gate on an open issue inside the caller's write
+/// transaction, with the fields [`validate_fields`] accepts.
 ///
-/// `type_` other than `human` is a usage error (exit 2). The issue resolves
-/// with the write rules (the full id or an exact bare hash); a Wisp id is
-/// exit 6 (`gates are for issues`) and a missing issue exit 3. A closed issue
-/// is exit 6. The issue itself is left untouched (its `updated_at` does not
-/// move, so adding a gate never causes an issue merge). A colliding id retries
-/// with a fresh nonce up to [`ID_ATTEMPTS`] times, then exit 6.
-pub fn add_gate(
+/// The fields are checked first, so a bad type, a refused or missing
+/// `timeout` / `await_id` or a bad duration is a usage error (exit 2) whatever
+/// the issue is. The issue resolves with the write rules (the full id or an
+/// exact bare hash); a Wisp id is exit 6 (`gates are for issues`) and a
+/// missing issue exit 3. A closed issue is exit 6. `timeout` and `await_id`
+/// are written on the `Gate` note only when set (never as null). The issue
+/// itself is left untouched (its `updated_at` does not move, so adding a gate
+/// never causes an issue merge). A colliding id retries with a fresh nonce up
+/// to [`ID_ATTEMPTS`] times, then exit 6.
+pub fn add_gate_fields(
     conn: &mut Connection,
     issue: &str,
     reason: Option<&str>,
-    type_: &str,
+    fields: &GateFields,
     actor: &str,
     now: &str,
 ) -> Result<Gate> {
-    check_type(type_)?;
+    validate_fields(fields).map_err(|err| Error::Usage(err.to_string()))?;
+    let type_ = fields.type_.as_str();
     let reason = reason.filter(|reason| !reason.trim().is_empty());
     let issue_id =
         resolve_issue_id_refusing_wisp(conn, issue, IdMode::Write, "gates are for issues")?;
@@ -107,6 +125,14 @@ pub fn add_gate(
             props.push("reason: $reason");
             bound.insert("reason".to_string(), str_value(reason));
         }
+        if let Some(timeout) = &fields.timeout {
+            props.push("timeout: $timeout");
+            bound.insert("timeout".to_string(), str_value(timeout));
+        }
+        if let Some(await_id) = &fields.await_id {
+            props.push("await_id: $await_id");
+            bound.insert("await_id".to_string(), str_value(await_id));
+        }
         let cypher = format!(
             "MATCH (i:Issue {{name: $issue}}) \
              CREATE (g:Gate {{{}}})-[:GATES]->(i)",
@@ -116,9 +142,11 @@ pub fn add_gate(
         return Ok(Gate {
             id,
             issue: issue_id,
-            type_: type_.to_string(),
+            type_: fields.type_.clone(),
             state: "pending".to_string(),
             reason: reason.map(str::to_string),
+            timeout: fields.timeout.clone(),
+            await_id: fields.await_id.clone(),
             checked_at: None,
             created_at: Some(now.to_string()),
             created_by: Some(actor.to_string()),
@@ -128,6 +156,35 @@ pub fn add_gate(
     Err(Error::Validation(format!(
         "could not mint a gate id for {issue_id}: {ID_ATTEMPTS} attempts collided"
     )))
+}
+
+/// Create a pending gate with no `timeout` and no `await_id`: [`add_gate_fields`]
+/// with the two fields unset.
+///
+/// `type_` still goes through the shared validator, so it must be one of
+/// [`GATE_TYPES`], and a `timer` (which requires a `timeout`) or a `gh:run` /
+/// `gh:pr` (which requires an `await_id`) is a usage error (exit 2): send
+/// those with [`add_gate_fields`].
+pub fn add_gate(
+    conn: &mut Connection,
+    issue: &str,
+    reason: Option<&str>,
+    type_: &str,
+    actor: &str,
+    now: &str,
+) -> Result<Gate> {
+    add_gate_fields(
+        conn,
+        issue,
+        reason,
+        &GateFields {
+            type_: type_.to_string(),
+            timeout: None,
+            await_id: None,
+        },
+        actor,
+        now,
+    )
 }
 
 /// The gates, ordered by `created_at` then id.
@@ -317,26 +374,188 @@ fn gate_from_row(row: &[Value]) -> Option<Gate> {
         type_: row.get(2).and_then(opt_str).unwrap_or_default(),
         state: row.get(3).and_then(opt_str).unwrap_or_default(),
         reason: row.get(4).and_then(opt_str),
-        checked_at: row.get(5).and_then(opt_str),
-        created_at: row.get(6).and_then(opt_str),
-        created_by: row.get(7).and_then(opt_str),
+        timeout: row.get(5).and_then(opt_str),
+        await_id: row.get(6).and_then(opt_str),
+        checked_at: row.get(7).and_then(opt_str),
+        created_at: row.get(8).and_then(opt_str),
+        created_by: row.get(9).and_then(opt_str),
         metadata: row
-            .get(8)
+            .get(10)
             .map(crate::metadata::from_properties)
             .unwrap_or_default(),
     })
 }
 
-/// `type_` must be one of [`GATE_TYPES`]; anything else (`gh:pr`, `timer`,
-/// ...) is a usage error (exit 2).
-fn check_type(type_: &str) -> Result<()> {
-    if GATE_TYPES.contains(&type_) {
-        Ok(())
-    } else {
-        Err(Error::Usage(format!(
-            "gate type {type_:?} is not available in v0.1"
-        )))
+/// The fields of a gate to create: its `type` (one of [`GATE_TYPES`]), an
+/// optional `timeout` duration and an optional `await_id`.
+///
+/// [`validate_fields`] is the one place that decides whether a combination is
+/// allowed: `gate add` maps its refusal to a usage error, the formula
+/// validator to a validation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFields {
+    pub type_: String,
+    pub timeout: Option<String>,
+    pub await_id: Option<String>,
+}
+
+impl GateFields {
+    /// A plain human gate: type `human`, neither `timeout` nor `await_id`.
+    pub fn human() -> Self {
+        Self {
+            type_: GATE_TYPES[0].to_string(),
+            timeout: None,
+            await_id: None,
+        }
     }
+}
+
+/// Why a [`GateFields`] combination is refused: the message [`Display`]
+/// prints names the offending value or flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFieldError(String);
+
+impl Display for GateFieldError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GateFieldError {}
+
+/// Check a gate's `type`, `timeout` and `await_id`: the one shared validator
+/// (`docs/superpowers/specs/2026-12-30-gate-types-design.md`).
+///
+/// The per-type rules come first: `human` refuses both fields, `timer`
+/// requires `timeout` and refuses `await_id`, `gh:run` and `gh:pr` require
+/// `await_id` and refuse `timeout`. Then the duration grammar over `timeout`
+/// and the `await_id` rules. `gate add` turns a refusal into `Error::Usage`
+/// (exit 2) and the formula validator into `Error::Validation` (exit 6).
+pub fn validate_fields(fields: &GateFields) -> std::result::Result<(), GateFieldError> {
+    let type_ = fields.type_.as_str();
+    if !GATE_TYPES.contains(&type_) {
+        return Err(GateFieldError(format!(
+            "gate type {type_:?} is not one of: {}",
+            GATE_TYPES.join(", ")
+        )));
+    }
+    match type_ {
+        "human" => {
+            if fields.timeout.is_some() {
+                return Err(GateFieldError("a human gate takes no timeout".to_string()));
+            }
+            if fields.await_id.is_some() {
+                return Err(GateFieldError("a human gate takes no await_id".to_string()));
+            }
+        }
+        "timer" => {
+            if fields.timeout.is_none() {
+                return Err(GateFieldError(
+                    "a timer gate needs a timeout (like 30m)".to_string(),
+                ));
+            }
+            if fields.await_id.is_some() {
+                return Err(GateFieldError("a timer gate takes no await_id".to_string()));
+            }
+        }
+        _ => {
+            if fields.timeout.is_some() {
+                return Err(GateFieldError(format!("a {type_} gate takes no timeout")));
+            }
+            if fields.await_id.is_none() {
+                return Err(GateFieldError(format!("a {type_} gate needs an await_id")));
+            }
+        }
+    }
+    if let Some(timeout) = &fields.timeout {
+        parse_duration(timeout)?;
+    }
+    if let Some(await_id) = &fields.await_id {
+        check_await_id(await_id)?;
+    }
+    Ok(())
+}
+
+/// The `timeout` duration grammar, checked and summed into seconds (the value
+/// is stored as typed, never as this sum).
+///
+/// One or more `<digits><unit>` segments back to back, no separators or
+/// whitespace; unit `s`, `m`, `h` or `d`, lowercase, each at most once in any
+/// order; 1 to 9 ASCII digits per segment; the whole string consumed; the
+/// total strictly greater than zero.
+fn parse_duration(text: &str) -> std::result::Result<u64, GateFieldError> {
+    let refuse = |why: &str| {
+        GateFieldError(format!(
+            "timeout {text:?} {why}; use segments like 90s, 30m, 2h, 1h30m or 1d"
+        ))
+    };
+    if text.is_empty() {
+        return Err(refuse("is empty"));
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut total: u64 = 0;
+    let mut seen_units: u8 = 0;
+    while index < bytes.len() {
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let digits = &text[start..index];
+        if digits.is_empty() {
+            return Err(refuse("is not a duration"));
+        }
+        if digits.len() > 9 {
+            return Err(refuse("has a segment longer than 9 digits"));
+        }
+        let Some(&unit) = bytes.get(index) else {
+            return Err(refuse("has digits with no unit"));
+        };
+        let (bit, factor) = match unit {
+            b's' => (1u8, 1u64),
+            b'm' => (2, 60),
+            b'h' => (4, 3600),
+            b'd' => (8, 86400),
+            _ => return Err(refuse("has an unknown unit; use s, m, h or d")),
+        };
+        if seen_units & bit != 0 {
+            return Err(refuse("repeats a unit"));
+        }
+        seen_units |= bit;
+        index += 1;
+        let value: u64 = digits.parse().map_err(|_| refuse("is not a duration"))?;
+        total = value
+            .checked_mul(factor)
+            .and_then(|seconds| total.checked_add(seconds))
+            .ok_or_else(|| refuse("is too large"))?;
+    }
+    if total == 0 {
+        return Err(refuse("must be longer than zero"));
+    }
+    Ok(total)
+}
+
+/// The `await_id` rules: non-empty after trimming (but stored as typed, spaces
+/// and all), no control character, 1 to 256 bytes of the typed text.
+fn check_await_id(value: &str) -> std::result::Result<(), GateFieldError> {
+    if value.trim().is_empty() {
+        return Err(GateFieldError(
+            "await_id must not be empty or all spaces".to_string(),
+        ));
+    }
+    if let Some(control) = value.chars().find(|c| c.is_control()) {
+        return Err(GateFieldError(format!(
+            "await_id {value:?} contains the control character U+{:04X}",
+            control as u32
+        )));
+    }
+    if value.len() > 256 {
+        return Err(GateFieldError(format!(
+            "await_id is {} bytes; the limit is 256",
+            value.len()
+        )));
+    }
+    Ok(())
 }
 
 /// The issue must not be closed: a closed issue is never held by a gate.
