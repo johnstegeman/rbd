@@ -214,26 +214,65 @@ pub fn wisp_suffix(input: &str) -> Option<(&str, &str)> {
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
 pub const MAX_MEMORY_KEY_LEN: usize = 60;
 
-/// The structural shape of `name` for `label`, with a Wisp's hash checked
-/// against `hash_floor`: `None` when `name` has the right form.
+/// Why `name` is not an id of `label` with the structural shape it requires,
+/// with a Wisp's hash checked at `hash_floor`: `None` when `name` has the
+/// right form.
 ///
-/// - `Issue`: any well-formed id ([`id_shape_reason`]).
-/// - `Wisp`: `<prefix>-w-<hash>`, exactly two dashes so a wisp id can never
-///   read as an issue id, the middle part `w` and a hash of at least
-///   `hash_floor` base-36 characters.
-/// - `Gate`: `gate-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
-/// - `Comment`: `cmt-` plus [`SHORT_ID_LEN`] lowercase base-36 characters.
+/// - `Issue`, `Wisp`, `Gate` and `Comment`: [`parse_id`] must succeed and its
+///   kind must be the label's, otherwise the reason names the kind `name`
+///   actually parsed as (`an Issue id`, `a Wisp id`, `a Gate id`,
+///   `a Comment id`). The prefix part is checked by [`parse_id`]'s per-kind
+///   grammar only; the store's prefix is [`label_shape_reason`]'s job.
+/// - `Wisp`: a hash of at least `hash_floor` characters. The Wisp floor is
+///   structural; an `Issue`'s is the validation rule [`label_shape_reason`]
+///   applies, because a converted bd store's 3-character Issue hash (ADR 0014)
+///   stays valid forever and the merge driver accepts it.
 /// - `Memory`: a slug key, `^[a-z0-9]+(-[a-z0-9]+)*$`, of at most 60
 ///   characters.
 /// - any other label: `Some("unknown label")`.
 fn shape_reason(label: &str, name: &str, hash_floor: usize) -> Option<&'static str> {
-    match label {
-        "Issue" => id_shape_reason(name),
-        "Wisp" => wisp_shape_reason(name, hash_floor),
-        "Gate" => short_id_shape_reason(name, "gate", "a Gate id is gate-<8>"),
-        "Comment" => short_id_shape_reason(name, "cmt", "a Comment id is cmt-<8>"),
-        "Memory" => memory_key_shape_reason(name),
-        _ => Some("unknown label"),
+    if label == "Memory" {
+        return memory_key_shape_reason(name);
+    }
+    let shape = match parsed_for_label(label, name) {
+        Ok(shape) => shape,
+        Err(reason) => return Some(reason),
+    };
+    if shape.kind == IdKind::Wisp && shape.hash.chars().count() < hash_floor {
+        return Some("the hash is too short");
+    }
+    None
+}
+
+/// Parse `name` as a `label` id: [`parse_id`] supplies the kind verdict and
+/// the prefix grammar, and the label must name that kind. `Memory` is not an
+/// id shape and comes back as `unknown label`.
+fn parsed_for_label<'a>(
+    label: &str,
+    name: &'a str,
+) -> std::result::Result<IdShape<'a>, &'static str> {
+    let kind = match label {
+        "Issue" => IdKind::Issue,
+        "Wisp" => IdKind::Wisp,
+        "Gate" => IdKind::Gate,
+        "Comment" => IdKind::Comment,
+        _ => return Err("unknown label"),
+    };
+    let shape = parse_id(name)?;
+    if shape.kind != kind {
+        return Err(kind_reason(shape.kind));
+    }
+    Ok(shape)
+}
+
+/// How a label check names the kind `name` parsed as when the note's label is
+/// another one.
+fn kind_reason(kind: IdKind) -> &'static str {
+    match kind {
+        IdKind::Issue => "an Issue id",
+        IdKind::Wisp => "a Wisp id",
+        IdKind::Gate => "a Gate id",
+        IdKind::Comment => "a Comment id",
     }
 }
 
@@ -249,9 +288,10 @@ pub fn structural_shape_reason(label: &str, name: &str) -> Option<&'static str> 
 
 /// Why `name` is not a valid id for `label` in a store whose prefix is
 /// `prefix`, or `None` when the id is valid: the structural shape of
-/// [`shape_reason`] with a Wisp's hash checked at the validation floor
-/// [`MIN_VALID_HASH_LEN`] (not the minting floor [`MIN_HASH_LEN`]), then for
-/// `Issue` and `Wisp` the part before the hash must be the store's prefix.
+/// [`shape_reason`] with an `Issue` or `Wisp` hash checked at the validation
+/// floor [`MIN_VALID_HASH_LEN`] (not the minting floor [`MIN_HASH_LEN`]), then
+/// for `Issue` and `Wisp` the parsed prefix ([`parse_id`]) must be the store's
+/// prefix.
 /// ADR 0005 mints an id at the length the store needed when it was created
 /// and never lengthens one, and ADR 0014 accepts a
 /// converted bd id's 3-character hash, so a shorter pre-existing hash stays
@@ -262,88 +302,27 @@ pub fn label_shape_reason(label: &str, name: &str, prefix: &str) -> Option<&'sta
         return Some(reason);
     }
     match label {
-        "Issue" => {
-            if id_prefix(name) != prefix {
-                return Some("the prefix is not the store's prefix");
+        "Issue" | "Wisp" => match parsed_for_label(label, name) {
+            Ok(shape) => {
+                if shape.prefix != prefix {
+                    return Some("the prefix is not the store's prefix");
+                }
+                // A child id's `.n` suffix is not part of the hash: the floor
+                // counts the hash itself (`parse_id` stripped the suffix).
+                if shape.hash.chars().count() < MIN_VALID_HASH_LEN {
+                    return Some("the hash is too short");
+                }
+                None
             }
-            // A child id's hash part carries its `.n` suffix: the floor
-            // counts the hash itself, the part before the first `.`.
-            let hash = hash_part(name);
-            let hash = hash.split_once('.').map_or(hash, |(before, _)| before);
-            if hash.chars().count() < MIN_VALID_HASH_LEN {
-                return Some("the hash is too short");
-            }
-            None
-        }
-        "Wisp" => {
-            // The Wisp check above already checked `<prefix>-w-<hash>` with
-            // two dashes, so the prefix is what remains and `split_once('-')`
-            // cannot fail.
-            let (wisp_prefix, _) = name
-                .split_once('-')
-                .expect("wisp_shape_reason checked the two dashes");
-            if wisp_prefix != prefix {
-                return Some("the prefix is not the store's prefix");
-            }
-            None
-        }
+            Err(reason) => Some(reason),
+        },
         _ => None,
-    }
-}
-
-/// The prefix part of `<prefix>-...`: everything before the first `-`, or the
-/// whole name when there is none.
-fn id_prefix(name: &str) -> &str {
-    match name.split_once('-') {
-        Some((prefix, _)) => prefix,
-        None => name,
     }
 }
 
 /// True for a lowercase base-36 character: an ASCII digit or lowercase letter.
 fn is_base36(ch: char) -> bool {
     ch.is_ascii_lowercase() || ch.is_ascii_digit()
-}
-
-/// Why `name` is not `<prefix>-w-<hash>`: exactly two dashes, a non-empty
-/// dash-free prefix, the middle part `w` and a hash of at least `hash_floor`
-/// base-36 characters. [`structural_shape_reason`] passes [`MIN_HASH_LEN`]
-/// (the minting floor); [`label_shape_reason`] passes [`MIN_VALID_HASH_LEN`]
-/// (the validation floor).
-fn wisp_shape_reason(name: &str, hash_floor: usize) -> Option<&'static str> {
-    let parts: Vec<&str> = name.split('-').collect();
-    if parts.len() != 3 || parts[0].is_empty() {
-        return Some("a Wisp id is <prefix>-w-<hash> with exactly two dashes");
-    }
-    if parts[1] != "w" {
-        return Some("the middle part of a Wisp id is `w`");
-    }
-    let hash = parts[2];
-    if hash.chars().count() < hash_floor {
-        return Some("the hash is too short");
-    }
-    if !hash.chars().all(is_base36) {
-        return Some("the hash is not lowercase base 36");
-    }
-    None
-}
-
-/// Why `name` is not `<kind>-` plus [`SHORT_ID_LEN`] base-36 characters;
-/// `shape` is the reason returned when the name is not of that form at all.
-fn short_id_shape_reason(name: &str, kind: &str, shape: &'static str) -> Option<&'static str> {
-    let Some(hash) = name
-        .strip_prefix(kind)
-        .and_then(|rest| rest.strip_prefix('-'))
-    else {
-        return Some(shape);
-    };
-    if hash.chars().count() != SHORT_ID_LEN {
-        return Some(shape);
-    }
-    if !hash.chars().all(is_base36) {
-        return Some("the hash is not lowercase base 36");
-    }
-    None
 }
 
 /// True when `key` is a valid Memory key: `^[a-z0-9]+(-[a-z0-9]+)*$` and at
@@ -381,10 +360,19 @@ fn memory_key_shape_reason(name: &str) -> Option<&'static str> {
     }
     None
 }
-/// The hash part of an id: everything after the first `-` (the prefix has no
-/// `-`), or the whole string when there is no `-`. A child id's hash part
-/// carries its `.n` suffix.
+/// The hash part of an id: for a parsed `Issue` or `Wisp`, the hash and any
+/// child suffix ([`parse_id`]) — `pi-rex-8qpl.1` gives `8qpl.1` and
+/// `pi-rex-w-8qpl` gives `8qpl`; for anything else, everything after the first
+/// `-`, or the whole string when there is no `-`.
 pub fn hash_part(id: &str) -> &str {
+    if let Ok(shape) = parse_id(id) {
+        if matches!(shape.kind, IdKind::Issue | IdKind::Wisp) {
+            // `shape.hash` is a slice of `id` and an id parses from the right,
+            // so the hash and its child suffix end the string.
+            let tail = shape.hash.len() + shape.child.map_or(0, str::len);
+            return &id[id.len() - tail..];
+        }
+    }
     match id.split_once('-') {
         Some((_, hash)) => hash,
         None => id,
@@ -1078,6 +1066,51 @@ mod tests {
             .rsplit_once("-w-")
             .expect("a wisp id has the wisp infix");
         assert!(wisp_hash.len() >= MIN_HASH_LEN);
+    }
+
+    #[test]
+    fn dashed_prefix_label_checks() {
+        assert_eq!(label_shape_reason("Issue", "pi-rex-8qpl", "pi-rex"), None);
+        assert_eq!(label_shape_reason("Issue", "pi-rex-8qpl.1", "pi-rex"), None);
+        assert_eq!(
+            label_shape_reason("Issue", "pi-8qpl", "pi-rex"),
+            Some("the prefix is not the store's prefix")
+        );
+        assert_eq!(
+            label_shape_reason("Issue", "pi-rex-w-8qpl", "pi-rex"),
+            Some("a Wisp id")
+        );
+        assert_eq!(label_shape_reason("Wisp", "pi-rex-w-8qpl", "pi-rex"), None);
+        assert_eq!(
+            label_shape_reason("Wisp", "pi-rex-8qpl", "pi-rex"),
+            Some("an Issue id")
+        );
+        assert_eq!(
+            structural_shape_reason("Wisp", "rbd-8qpl"),
+            Some("an Issue id")
+        );
+        assert_eq!(
+            structural_shape_reason("Issue", "gate-12345678"),
+            Some("a Gate id")
+        );
+        assert_eq!(label_shape_reason("Gate", "gate-12345678", "pi-rex"), None);
+        assert_eq!(
+            label_shape_reason("Comment", "cmt-12345678", "pi-rex"),
+            None
+        );
+        assert_eq!(
+            label_shape_reason("Issue", "guard-9", "guard"),
+            Some("the hash is too short")
+        );
+        assert_eq!(label_shape_reason("Issue", "guard-999", "guard"), None);
+        assert_eq!(
+            label_shape_reason("Wisp", "pi-rex-w-8q", "pi-rex"),
+            Some("the hash is too short")
+        );
+        assert_eq!(hash_part("pi-rex-8qpl.1"), "8qpl.1");
+        assert_eq!(hash_part("pi-rex-w-8qpl"), "8qpl");
+        assert_eq!(hash_part("rbd-8qpl"), "8qpl");
+        assert_eq!(hash_part("8qpl"), "8qpl");
     }
 
     #[test]
