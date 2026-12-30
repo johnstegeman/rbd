@@ -9,21 +9,22 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
-    convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
-    doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, lint_issues,
-    list_comments, list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current,
-    mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis, parse_wisp_age, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
-    resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stale_issues, stats,
-    sync_dry_run, sync_store, update_routed, wisp_gc, with_store_read, with_store_write,
-    CloseWarning, Comment, Config, ConflictRecord, ConversionReport, ConvertInput, ConvertRequest,
-    CurrentFrame, Digest, DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope,
-    Error, FullIssue, Gate, GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter,
-    LintRules, ListFilter, MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions,
-    PrimeWorkspace, PromoteOutcome, ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions,
-    SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS,
-    DEFAULT_WISP_GC_AGE, GATE_TYPES, STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
+    add_comment, add_gate_fields, blocked_issues, claim_issue, clear_conflicts, close_issues,
+    close_wisp, convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list,
+    dep_remove, doctor, doctor_conflicts, doctor_timed, export_lines, forget, git_user_name,
+    init_store, lint_issues, list_comments, list_formulas, list_gates, list_issues, list_memories,
+    list_wisps, mol_current, mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis,
+    parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
+    reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
+    show_wisp, stale_issues, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
+    with_store_read, with_store_write, CloseWarning, Comment, Config, ConflictRecord,
+    ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GateFields,
+    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
+    MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
+    ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions, SyncOutcome, UpdateOutcome,
+    WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
 
 #[derive(Parser)]
@@ -230,7 +231,7 @@ enum Command {
         #[command(subcommand)]
         command: CommentCommand,
     },
-    /// Add a human gate to an issue, list gates or pass a gate.
+    /// Add a gate to an issue, list gates or pass a gate.
     Gate {
         #[command(subcommand)]
         command: GateCommand,
@@ -467,16 +468,22 @@ enum DoctorCommand {
 
 #[derive(Subcommand)]
 enum GateCommand {
-    /// Add a pending human gate to an issue; the text form prints the gate's id.
+    /// Add a pending gate to an issue; the text form prints the gate's id.
     Add {
         /// The issue id.
         issue: String,
         /// Why the gate holds the issue; `-` reads it from stdin.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
-        /// The gate type; only `human` is available in v0.1.
+        /// The gate type: human, timer, gh:run or gh:pr (default human).
         #[arg(long = "type", value_name = "TYPE")]
         type_: Option<String>,
+        /// How long the gate runs, like 90s, 30m, 1h30m or 1d (required for `timer`).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        /// The GitHub run or pull request the gate waits on (required for `gh:run` and `gh:pr`).
+        #[arg(long = "await-id", value_name = "TEXT")]
+        await_id: Option<String>,
     },
     /// List pending gates, oldest `created_at` first.
     List {
@@ -735,7 +742,18 @@ fn run() -> Result<u8, Error> {
                 issue,
                 reason,
                 type_,
-            } => cmd_gate_add(&cli, issue, reason.as_deref(), type_.as_deref()),
+                timeout,
+                await_id,
+            } => cmd_gate_add(
+                &cli,
+                issue,
+                reason.as_deref(),
+                GateFields {
+                    type_: type_.clone().unwrap_or_else(|| GATE_TYPES[0].to_string()),
+                    timeout: timeout.clone(),
+                    await_id: await_id.clone(),
+                },
+            ),
             GateCommand::List { issue, all } => cmd_gate_list(&cli, issue.as_deref(), *all),
             GateCommand::Resolve { gate_id } => cmd_gate_resolve(&cli, gate_id),
         },
@@ -1040,7 +1058,7 @@ fn cmd_gate_add(
     cli: &Cli,
     issue: &str,
     reason: Option<&str>,
-    type_: Option<&str>,
+    fields: GateFields,
 ) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let reason = match reason {
@@ -1049,9 +1067,8 @@ fn cmd_gate_add(
     };
     let actor = actor(cli);
     let now = now_rfc3339_millis();
-    let type_ = type_.unwrap_or(GATE_TYPES[0]);
     let gate = with_store_write(&where_out.data, |conn| {
-        add_gate(conn, issue, reason.as_deref(), type_, &actor, &now)
+        add_gate_fields(conn, issue, reason.as_deref(), &fields, &actor, &now)
     })?;
     if cli.json {
         println!("{}", Envelope::success(&gate).to_json());
@@ -2293,10 +2310,19 @@ fn print_full(issue: &FullIssue) {
     }
 }
 
-/// The text form of one gate: `<id> <state> <type> <issue>`, then `: <first
-/// line of the reason>` when the gate carries one (section 3).
+/// The text form of one gate: `<id> <state> <type> <issue>`, then
+/// ` timeout=<duration>` and ` await_id=<json-quoted>` when the gate carries
+/// them (`await_id` last), then `: <first line of the reason>` when the gate
+/// has one (section 3).
 fn print_gate(gate: &Gate) {
     let mut line = format!("{} {} {} {}", gate.id, gate.state, gate.type_, gate.issue);
+    if let Some(timeout) = &gate.timeout {
+        line.push_str(&format!(" timeout={timeout}"));
+    }
+    if let Some(await_id) = &gate.await_id {
+        let quoted = serde_json::to_string(await_id).unwrap_or_else(|_| format!("{await_id:?}"));
+        line.push_str(&format!(" await_id={quoted}"));
+    }
     if let Some(reason) = &gate.reason {
         line.push_str(&format!(": {}", first_line(reason, 80)));
     }

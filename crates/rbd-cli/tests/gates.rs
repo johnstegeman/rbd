@@ -245,11 +245,10 @@ fn gate_add_refuses_a_closed_issue_and_a_wisp_id() {
 }
 
 #[test]
-fn a_gate_type_other_than_human_is_exit_2() {
+fn gate_add_a_gh_pr_without_await_id_is_exit_2() {
     let (f, cwd) = store("gate-type");
     let issue = create_issue(&f, &cwd, "Typed gate", "ada");
 
-    let message = "gate type \"gh:pr\" is not available in v0.1";
     let run = run_as(
         &f,
         &cwd,
@@ -259,22 +258,270 @@ fn a_gate_type_other_than_human_is_exit_2() {
     run.failed(2);
     let envelope = run.json();
     assert_eq!(envelope["error"]["code"], "usage", "{envelope}");
-    assert_eq!(envelope["error"]["message"], message);
+    let message = envelope["error"]["message"].as_str().expect("message");
+    assert!(message.contains("await_id"), "{message}");
     let run = run_as(&f, &cwd, &["gate", "add", &issue, "--type", "gh:pr"], "ada");
     run.failed(2);
-    assert_eq!(run.error_message(), message);
+    assert!(
+        run.error_message().contains("await_id"),
+        "{}",
+        run.error_message()
+    );
     assert!(
         listed_gates(&f, &cwd, &["--all"]).is_empty(),
         "the refused gate was not written"
     );
+}
 
-    // `--type human` is accepted; without one the gate is human too.
-    let data = add_gate_json(&f, &cwd, &[&issue, "--type", "human"], "ada");
-    assert_eq!(data["type"], "human");
-    assert_eq!(data["state"], "pending");
-    assert!(data["reason"].is_null(), "{data}");
+#[test]
+fn gate_add_accepts_each_type() {
+    let (f, cwd) = store("gate-each-type");
+    let issue = create_issue(&f, &cwd, "Every gate type", "ada");
+
+    // The flags after the issue, then the type and the two fields expected.
+    struct Case {
+        extra: &'static [&'static str],
+        type_: &'static str,
+        timeout: Option<&'static str>,
+        await_id: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            extra: &[],
+            type_: "human",
+            timeout: None,
+            await_id: None,
+        },
+        Case {
+            extra: &["--timeout", "30m"],
+            type_: "timer",
+            timeout: Some("30m"),
+            await_id: None,
+        },
+        Case {
+            extra: &["--await-id", "1700000"],
+            type_: "gh:run",
+            timeout: None,
+            await_id: Some("1700000"),
+        },
+        Case {
+            extra: &["--await-id", "42"],
+            type_: "gh:pr",
+            timeout: None,
+            await_id: Some("42"),
+        },
+    ];
+    for Case {
+        extra,
+        type_,
+        timeout,
+        await_id,
+    } in cases
+    {
+        let mut args: Vec<&str> = vec![&issue, "--type", type_];
+        args.extend_from_slice(extra);
+        let mut full = vec!["--json", "gate", "add"];
+        full.extend_from_slice(&args);
+        let run = run_as(&f, &cwd, &full, "ada");
+        run.ok();
+        let data = run.json()["data"].clone();
+        assert_eq!(data["type"], type_, "{data}");
+        assert_eq!(data["state"], "pending", "{data}");
+        assert_eq!(data["issue"], issue.as_str(), "{data}");
+        assert_eq!(data["timeout"].as_str(), timeout, "{data}");
+        assert_eq!(data["await_id"].as_str(), await_id, "{data}");
+        assert!(data.get("blocks").is_none(), "no blocks field: {data}");
+    }
+
+    // The default `--type` is `human`, with both new fields null.
     let data = add_gate_json(&f, &cwd, &[&issue], "ada");
-    assert_eq!(data["type"], "human");
+    assert_eq!(data["type"], "human", "{data}");
+    assert!(data["timeout"].is_null(), "{data}");
+    assert!(data["await_id"].is_null(), "{data}");
+
+    // `--type`'s help names all four types and both flags are listed.
+    let run = run_as(&f, &cwd, &["gate", "add", "--help"], "ada");
+    run.ok();
+    for expected in [
+        "human",
+        "timer",
+        "gh:run",
+        "gh:pr",
+        "--timeout",
+        "--await-id",
+    ] {
+        assert!(
+            run.stdout.contains(expected),
+            "{expected:?} missing from `gate add --help`:\n{}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn gate_add_refuses_each_bad_combination() {
+    let (f, cwd) = store("gate-refusals");
+    let issue = create_issue(&f, &cwd, "Refused gates", "ada");
+
+    // (args after the issue, a substring the refusal message must name)
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["--type", "gh:merge"], "gh:merge"),
+        (vec!["--type", "human", "--timeout", "30m"], "timeout"),
+        (vec!["--type", "human", "--await-id", "x"], "await_id"),
+        (vec!["--type", "timer"], "timeout"),
+        (
+            vec!["--type", "timer", "--timeout", "30m", "--await-id", "x"],
+            "await_id",
+        ),
+        (
+            vec!["--type", "gh:run", "--timeout", "30m", "--await-id", "x"],
+            "timeout",
+        ),
+        (
+            vec!["--type", "gh:pr", "--timeout", "30m", "--await-id", "x"],
+            "timeout",
+        ),
+        (vec!["--type", "gh:run"], "await_id"),
+        (vec!["--type", "gh:pr"], "await_id"),
+        (vec!["--type", "timer", "--timeout", "0s"], "0s"),
+        (vec!["--type", "timer", "--timeout", "1h1h"], "1h1h"),
+        (vec!["--type", "gh:run", "--await-id", ""], "await_id"),
+    ];
+    for (extra, needle) in cases {
+        let mut full = vec!["--json", "gate", "add", &issue];
+        full.extend_from_slice(&extra);
+        let run = run_as(&f, &cwd, &full, "ada");
+        run.failed(2);
+        let envelope = run.json();
+        assert_eq!(envelope["error"]["code"], "usage", "{extra:?}: {envelope}");
+        let message = envelope["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains(needle),
+            "{extra:?}: {message:?} must name {needle:?}"
+        );
+        // The text form reports the same refusal, also exit 2.
+        let mut full = vec!["gate", "add", &issue];
+        full.extend_from_slice(&extra);
+        let run = run_as(&f, &cwd, &full, "ada");
+        run.failed(2);
+        assert!(
+            run.error_message().contains(needle),
+            "{extra:?}: {}",
+            run.error_message()
+        );
+    }
+    assert!(
+        listed_gates(&f, &cwd, &["--all"]).is_empty(),
+        "no refused gate was written"
+    );
+}
+
+#[test]
+fn gate_list_text_prints_timeout_and_quoted_await_id() {
+    let (f, cwd) = store("gate-list-text");
+    let issue = create_issue(&f, &cwd, "Typed text gates", "ada");
+
+    let human = add_gate_json(&f, &cwd, &[&issue], "ada")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let timer = add_gate_json(
+        &f,
+        &cwd,
+        &[&issue, "--type", "timer", "--timeout", "30m"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let run_gate = add_gate_json(
+        &f,
+        &cwd,
+        &[&issue, "--type", "gh:run", "--await-id", "a \"b\" c"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let run = run_as(&f, &cwd, &["gate", "list", &issue], "ada");
+    run.ok();
+    let expected = format!(
+        "{human} pending human {issue}\n\
+         {timer} pending timer {issue} timeout=30m\n\
+         {run_gate} pending gh:run {issue} await_id=\"a \\\"b\\\" c\"\n"
+    );
+    assert_eq!(run.stdout, expected);
+
+    // With reasons the `await_id` sits last, right before `: <reason>`.
+    let (f, cwd) = store("gate-list-reason");
+    let issue = create_issue(&f, &cwd, "Typed reasoned gates", "ada");
+    let timer = add_gate_json(
+        &f,
+        &cwd,
+        &[
+            &issue,
+            "--type",
+            "timer",
+            "--timeout",
+            "30m",
+            "--reason",
+            "wait",
+        ],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    sleep(Duration::from_millis(5));
+    let run_gate = add_gate_json(
+        &f,
+        &cwd,
+        &[
+            &issue,
+            "--type",
+            "gh:run",
+            "--await-id",
+            "a \"b\" c",
+            "--reason",
+            "check the run",
+        ],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let run = run_as(&f, &cwd, &["gate", "list", &issue], "ada");
+    run.ok();
+    let expected = format!(
+        "{timer} pending timer {issue} timeout=30m: wait\n\
+         {run_gate} pending gh:run {issue} await_id=\"a \\\"b\\\" c\": check the run\n"
+    );
+    assert_eq!(run.stdout, expected);
+}
+
+#[test]
+fn gate_resolve_text_form_is_unchanged() {
+    let (f, cwd) = store("gate-resolve-text");
+    let issue = create_issue(&f, &cwd, "Resolved typed gate", "ada");
+    let gate = add_gate_json(
+        &f,
+        &cwd,
+        &[&issue, "--type", "timer", "--timeout", "30m"],
+        "ada",
+    )["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let run = run_as(&f, &cwd, &["gate", "resolve", &gate], "ada");
+    run.ok();
+    assert_eq!(
+        run.stdout,
+        format!("resolved {gate}; issue {issue} is ready\n")
+    );
 }
 
 #[test]
