@@ -379,6 +379,20 @@ pub fn hash_part(id: &str) -> &str {
     }
 }
 
+/// The prefix a conversion report names for a bd id: the prefix [`parse_id`]
+/// splits from a well-formed id, otherwise the text before the first `-`, or
+/// the whole id when it has none. The report still names the export's prefix
+/// when the id itself cannot be kept ([`label_shape_reason`]).
+pub fn report_prefix(id: &str) -> &str {
+    if let Ok(shape) = parse_id(id) {
+        return shape.prefix;
+    }
+    match id.split_once('-') {
+        Some((prefix, _)) => prefix,
+        None => id,
+    }
+}
+
 fn invalid(id: &str, why: &str) -> Error {
     Error::Validation(format!("invalid id {id:?}: {why}"))
 }
@@ -1313,5 +1327,13 @@ mod tests {
         let full = format!("pi-rex-{}", "a".repeat(57));
         assert_eq!(full.chars().count(), 64);
         assert!(matches!(child_id(&full, &[]), Err(Error::Validation(_))));
+    }
+
+    #[test]
+    fn report_prefix_uses_the_splitter_and_falls_back_to_text() {
+        assert_eq!(report_prefix("pi-rex-8qpl"), "pi-rex");
+        assert_eq!(report_prefix("foo-w-bar-8qpl"), "foo-w-bar");
+        assert_eq!(report_prefix("x_y-1"), "x_y");
+        assert_eq!(report_prefix("8qpl"), "8qpl");
     }
 }

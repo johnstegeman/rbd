@@ -68,7 +68,7 @@ pub use gates::{
 pub use git::git_user_name;
 pub use ids::{
     child_id, generate_id, generate_wisp_id, hash_length, hash_part, id_shape_reason,
-    label_shape_reason, mint_short_id, parse_id, prefix_reason, random_nonce,
+    label_shape_reason, mint_short_id, parse_id, prefix_reason, random_nonce, report_prefix,
     structural_shape_reason, validate_id, wisp_suffix, IdKind, IdShape, MAX_ID_LEN, MAX_PREFIX_LEN,
     MIN_HASH_LEN, MIN_VALID_HASH_LEN, SHORT_ID_LEN,
 };
