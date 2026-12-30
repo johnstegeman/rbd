@@ -214,6 +214,6 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 
 ## Amendments from the pi-rex adoption epic (accepted, not yet built)
 
-- Section 1 (id shapes): with dashed prefixes the wisp rule "exactly two dashes" is replaced by the shared right-to-left splitter of ADR 0017; no prefix may end in `w`, and `gate` and `cmt` are reserved prefixes, so no id parses as two kinds.
+- Section 1 (id shapes): with dashed prefixes the wisp rule "exactly two dashes" is replaced by the shared right-to-left splitter of ADR 0017; no prefix may end in `w`, and `gate` and `cmt` are reserved prefixes, so no id parses as two kinds. (built: rbd-c396)
 - Section 3 (gates): human gates only is superseded by ADR 0020 (types `timer`, `gh:run`, `gh:pr` with `--timeout` and `--await-id`, stored and resolved by callers; no `gate check`).
 - The full list of amendments is in `implementation-spec.md`, "Amendments from the pi-rex adoption epic".

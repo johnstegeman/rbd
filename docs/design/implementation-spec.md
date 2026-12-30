@@ -284,7 +284,7 @@ Decided in ADRs 0015 to 0021 (epic rbd-3df0). The rows above describe the shippe
 | `close`, `reopen` | `close` refuses an open `BLOCKS` blocker or a pending gate (exit 4, `error.code` `blocked`, details `{"closed", "refused"}`); `--force` skips the check; several ids in one transaction, best effort. | 0016 | rbd-wcly (built) |
 | Issue types | task, bug, feature, epic, chore, decision, spike, story (and `molecule`, ADR 0018); an unknown type is exit 2. | 0016 | rbd-wcly (built) |
 | Metadata | Flat string map on issues and gates: `--set-metadata k=v`, `--remove-metadata k`, `metadata` in `show` and `export`; `meta.<key>` properties; per-property merge. | 0016 | rbd-wcly (built) |
-| Ids and prefix (section 4, `config.yaml`) | Prefix = `[a-z0-9]+` segments joined by single dashes, at most 32 characters; `gate`, `cmt` and a last segment `w` reserved. One splitter parses ids from the right. | 0017 | rbd-c396 |
+| Ids and prefix (section 4, `config.yaml`) | Prefix = `[a-z0-9]+` segments joined by single dashes, at most 32 characters; `gate`, `cmt` and a last segment `w` reserved. One splitter parses ids from the right. | 0017 | rbd-c396 (built) |
 | Molecules and formulas | `mol pour`, `mol show`, `mol current`, `ready --mol`, `formula list`; type `molecule`; strict formula TOML subset; search `--file`, `RBD_FORMULA_PATH`, `<store>/formulas/`, `~/.rbd/formulas/`. | 0018 | rbd-h5g0 |
 | `stale`, `lint` | Read-only commands; lint rules per type with additive `lint_sections_<type>` config. | 0019 | rbd-wg15 |
 | Gates | `gate add --type human\|timer\|gh:run\|gh:pr --timeout d --await-id text`; stored, resolved by callers; no `gate check`. | 0020 | rbd-rx1a |

@@ -360,13 +360,17 @@ fn memory_key_shape_reason(name: &str) -> Option<&'static str> {
     }
     None
 }
-/// The hash part of an id: for a parsed `Issue` or `Wisp`, the hash and any
-/// child suffix ([`parse_id`]) — `pi-rex-8qpl.1` gives `8qpl.1` and
-/// `pi-rex-w-8qpl` gives `8qpl`; for anything else, everything after the first
-/// `-`, or the whole string when there is no `-`.
+/// The hash part of an id: for a parsed Issue, the hash and any child suffix
+/// ([`parse_id`]) — `pi-rex-8qpl.1` gives `8qpl.1` and `rbd-8qpl` gives
+/// `8qpl`. For anything else (including Wisp ids), the textual fallback:
+/// everything after the first `-`, or the whole string when there is no `-`
+/// (`rbd-w-8qpl` gives `w-8qpl`). Only Issue ids take the parsed path because
+/// the bare-hash lookup runs over both Issues and Wisps (`resolve_endpoint`
+/// lists them together), and ruling 4 keeps a bare hash's resolution for every
+/// existing id unchanged.
 pub fn hash_part(id: &str) -> &str {
     if let Ok(shape) = parse_id(id) {
-        if matches!(shape.kind, IdKind::Issue | IdKind::Wisp) {
+        if matches!(shape.kind, IdKind::Issue) {
             // `shape.hash` is a slice of `id` and an id parses from the right,
             // so the hash and its child suffix end the string.
             let tail = shape.hash.len() + shape.child.map_or(0, str::len);
@@ -1120,7 +1124,9 @@ mod tests {
             Some("the hash is too short")
         );
         assert_eq!(hash_part("pi-rex-8qpl.1"), "8qpl.1");
-        assert_eq!(hash_part("pi-rex-w-8qpl"), "8qpl");
+        // A Wisp id keeps the textual fallback: text after the first `-`.
+        assert_eq!(hash_part("rbd-w-8qpl"), "w-8qpl");
+        assert_eq!(hash_part("pi-rex-w-8qpl"), "rex-w-8qpl");
         assert_eq!(hash_part("rbd-8qpl"), "8qpl");
         assert_eq!(hash_part("8qpl"), "8qpl");
     }

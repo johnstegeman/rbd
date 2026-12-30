@@ -1900,6 +1900,12 @@ mod tests {
         assert!(err.message().contains("one-aa11") && err.message().contains("two-aa11"));
     }
     #[test]
+    fn a_bare_hash_matches_the_issue_not_a_wisp_with_the_same_hash() {
+        let ids = vec!["rbd-lci".to_string(), "rbd-w-lci".to_string()];
+        let resolved = resolve_id_in(&ids, "lci", "lci", IdMode::Read).expect("the issue wins");
+        assert_eq!(resolved, "rbd-lci");
+    }
+    #[test]
     fn digest_serializes_with_type_and_parent_and_blocked_by() {
         let digest = Digest {
             id: "rbd-a1b2".into(),
