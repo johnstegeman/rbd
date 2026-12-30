@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::ids::{
-    generate_id, generate_wisp_id, random_nonce, structural_shape_reason, MIN_HASH_LEN,
+    generate_id, generate_wisp_id, parse_id, random_nonce, structural_shape_reason, wisp_suffix,
+    IdKind, MIN_HASH_LEN,
 };
 use crate::issues::{
     check_priority, check_type, create_note, list_of_strings, normalise_labels, opt_i64, opt_str,
@@ -441,7 +442,7 @@ pub fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Resu
 /// `-w-` suffix of one. Anything else is an issue id to [`resolve_wisp_id`],
 /// which refuses it as not a wisp id.
 pub(crate) fn is_wisp_reference(input: &str) -> bool {
-    wisp_suffix_parts(&input.to_ascii_lowercase()).is_some()
+    wisp_suffix(&input.to_ascii_lowercase()).is_some()
 }
 
 fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Result<String> {
@@ -453,12 +454,13 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Resu
         // A full-id-shaped argument with the store's own prefix matches
         // exactly or not at all; a dash-truncated prefix is a suffix
         // abbreviation and falls through below.
-        let prefix_part = needle.rsplit_once("-w-").map(|(head, _)| head);
-        if prefix_part == Some(prefix) {
-            return Err(Error::NotFound(format!("wisp {input} not found")));
+        if let Ok(shape) = parse_id(&needle) {
+            if shape.kind == IdKind::Wisp && shape.prefix == prefix {
+                return Err(Error::NotFound(format!("wisp {input} not found")));
+            }
         }
     }
-    let Some((prefix_part, hash_needle)) = wisp_suffix_parts(&needle) else {
+    let Some((prefix_part, hash_needle)) = wisp_suffix(&needle) else {
         return Err(Error::Validation(format!(
             "invalid wisp id {input:?}: a wisp id is <prefix>-w-<hash>; a bare hash is not valid (give the full id or a suffix with the `-w-` marker)"
         )));
@@ -486,28 +488,20 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Resu
     }
 }
 
-/// The prefix part and hash abbreviation of a wisp-id suffix: `-w-<hash>`
-/// and `w-<hash>` carry an empty prefix part; `<prefix>-w-<hash>` carries the
-/// given prefix part (a full-id-shaped argument with the store's own prefix
-/// never reaches this, because it is matched exactly first).
-fn wisp_suffix_parts(needle: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = needle.strip_prefix("w-") {
-        return Some(("", rest));
-    }
-    needle.rsplit_once("-w-")
-}
-
 /// True when `id` (`<prefix>-w-<hash>`) matches the parsed suffix: the prefix
 /// part is empty or a suffix of the id's prefix, and the hash starts with the
 /// abbreviation.
 fn wisp_matches(id: &str, prefix_part: &str, hash_needle: &str) -> bool {
-    let Some((id_prefix, hash)) = id.rsplit_once("-w-") else {
+    let Ok(shape) = parse_id(id) else {
         return false;
     };
-    if !prefix_part.is_empty() && !id_prefix.ends_with(prefix_part) {
+    if shape.kind != IdKind::Wisp {
         return false;
     }
-    hash.starts_with(hash_needle)
+    if !prefix_part.is_empty() && !shape.prefix.ends_with(prefix_part) {
+        return false;
+    }
+    shape.hash.starts_with(hash_needle)
 }
 
 fn wisp_names(conn: &mut Connection) -> Result<BTreeSet<String>> {

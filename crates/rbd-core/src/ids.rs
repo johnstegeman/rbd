@@ -1062,10 +1062,8 @@ mod tests {
             &no_collision,
         )
         .unwrap();
-        let (_, wisp_hash) = wisp
-            .rsplit_once("-w-")
-            .expect("a wisp id has the wisp infix");
-        assert!(wisp_hash.len() >= MIN_HASH_LEN);
+        let shape = parse_id(&wisp).expect("wisp");
+        assert!(shape.hash.len() >= MIN_HASH_LEN);
     }
 
     #[test]

@@ -23,6 +23,15 @@ fn store(tag: &str) -> (Fixture, PathBuf) {
     (f, cwd)
 }
 
+/// A fresh store in `ws/` with an explicit prefix, initialised as `ada`.
+fn store_with_prefix(tag: &str, prefix: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new(tag).expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    run_as(&f, &cwd, &["init", "--local", "--prefix", prefix], "ada").ok();
+    (f, cwd)
+}
+
 fn data_dir(cwd: &Path) -> PathBuf {
     cwd.join(".rbd").join("data")
 }
@@ -70,9 +79,11 @@ fn create_wisp(f: &Fixture, cwd: &Path, title: &str, actor: &str) -> String {
     data["id"].as_str().expect("wisp id").to_string()
 }
 
-/// The full wisp object of `rbd --json wisp show <id>`.
+/// The full wisp object of `rbd --json wisp show <id>`. The id goes after
+/// `--` because the `-w-<hash>` abbreviation form would otherwise read as a
+/// flag to clap.
 fn show_wisp(f: &Fixture, cwd: &Path, id: &str, actor: &str) -> serde_json::Value {
-    let run = run_as(f, cwd, &["--json", "wisp", "show", id], actor);
+    let run = run_as(f, cwd, &["--json", "wisp", "show", "--", id], actor);
     run.ok();
     run.json()["data"].clone()
 }
@@ -807,4 +818,26 @@ fn wisp_create_accepts_each_of_the_eight_types() {
     run.failed(2);
     let value = run.json();
     assert_eq!(value["error"]["code"], "usage", "{value}");
+}
+
+#[test]
+fn dashed_prefix_wisp_ids_mint_and_resolve() {
+    let (f, cwd) = store_with_prefix("dashed-wisp", "pi-rex");
+    let issue = create_issue(&f, &cwd, "An issue", "ada");
+    assert!(issue.starts_with("pi-rex-"), "{issue}");
+    let wisp = create_wisp(&f, &cwd, "A wisp", "ada");
+    assert!(wisp.starts_with("pi-rex-w-"), "{wisp}");
+    let hash = wisp.rsplit('-').next().expect("hash");
+    for needle in [
+        wisp.clone(),
+        format!("rex-w-{hash}"),
+        format!("-w-{hash}"),
+        format!("w-{hash}"),
+    ] {
+        let shown = show_wisp(&f, &cwd, &needle, "ada");
+        assert_eq!(shown["id"], wisp.as_str(), "{needle}");
+    }
+    let refused = run_as(&f, &cwd, &["update", &wisp, "--set-metadata", "k=v"], "ada");
+    refused.failed(2);
+    assert!(refused.error_message().contains("wisps have no metadata"));
 }

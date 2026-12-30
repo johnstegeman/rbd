@@ -19,13 +19,17 @@ struct Project {
 
 impl Project {
     fn new(tag: &str) -> Project {
+        Project::new_with_prefix(tag, "rbd")
+    }
+
+    fn new_with_prefix(tag: &str, prefix: &str) -> Project {
         let root =
             std::env::temp_dir().join(format!("rbd-cli-issues-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("project");
         std::fs::create_dir_all(&dir).expect("create the project dir");
         let project = Project { root, dir };
-        let out = project.raw(&["init", "--local", "--prefix", "rbd"]);
+        let out = project.raw(&["init", "--local", "--prefix", prefix]);
         assert!(
             out.status.success(),
             "init failed: {}",
@@ -972,4 +976,44 @@ fn new_types_are_accepted_end_to_end() {
         assert_eq!(code, 2, "rbd {args:?}: {value}");
         assert_eq!(value["error"]["code"], "usage", "rbd {args:?}: {value}");
     }
+}
+
+#[test]
+fn dashed_prefix_issue_ids_resolve_following_the_read_and_write_rules() {
+    let project = Project::new_with_prefix("dashed", "pi-rex");
+    let id = project.create("A dashed-prefix issue");
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    let hash = id.rsplit('-').next().expect("hash").to_string();
+    for needle in [hash.clone(), hash[..2].to_string(), id.clone()] {
+        let shown = project.ok_json(&["show", &needle]);
+        assert_eq!(shown["data"]["id"], Value::String(id.clone()), "{needle}");
+    }
+    let abbreviated = format!("pi-rex-{}", &hash[..2]);
+    let (code, body) = project.fail_json(&["show", &abbreviated]);
+    assert_eq!(code, 3, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    let updated = project.ok_json(&["update", &hash, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &hash]);
+    assert_eq!(shown["data"]["metadata"]["k"], "v");
+    let child = project.ok_json(&["--actor", "tester", "create", "Child", "--parent", &id]);
+    let child_id = child["data"]["id"].as_str().expect("child id").to_string();
+    assert!(child_id.starts_with(&format!("{id}.")), "{child_id}");
+    assert_eq!(child["data"]["parent"], Value::String(id));
+}
+
+#[test]
+fn a_prefix_ending_in_w_bar_does_not_read_as_a_wisp() {
+    let project = Project::new_with_prefix("foo-w-bar", "foo-w-bar");
+    let id = project.create("An issue whose prefix ends in bar");
+    assert!(id.starts_with("foo-w-bar-"), "{id}");
+    let updated = project.ok_json(&["update", &id, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["metadata"]["k"], "v");
+    assert!(project
+        .data_dir()
+        .join("Issue")
+        .join(format!("{id}.md"))
+        .is_file());
 }
