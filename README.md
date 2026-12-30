@@ -418,7 +418,8 @@ and `mise run test` skips those tests.
 | `rbd sync`, 2,000 issues | under 10 s | budget |
 | `rbd prime`, 2,000 issues | within 6,000 characters and under 500 ms | budget |
 | `rbd doctor`, 2,000 issues | under 2 s | budget |
-| `rbd mol pour`, `rbd mol current`, `rbd mol show`, 2,000 issues | under 500 ms each | budget |
+| `rbd mol pour`, 2,000 issues | under 1 s (a write: one per workflow run, linear in notes written) | budget |
+| `rbd mol current`, `rbd mol show`, 2,000 issues | under 500 ms each | budget |
 
 ## Documentation
 

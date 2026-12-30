@@ -92,7 +92,7 @@ description = "Step 7a follow-up (rbd-220w): whole `rbd doctor` at a 2,000-issue
 run = "cargo test --release -p rbd-cli --test doctor -- --ignored --nocapture perf_doctor"
 
 [tasks.perf-mol]
-description = "Budget for molecules (ADR 0018): at the 2,000-issue, 2,500-edge graph (release build) `rbd mol pour` of the 12-step superpowers formula, `rbd mol current` and `rbd mol show` each stay under 500 ms. Prints `pour_ms`, `mol_current_ms` and `mol_show_ms`."
+description = "Budget for molecules (ADR 0018): at the 2,000-issue, 2,500-edge graph (release build) `rbd mol pour` of the 12-step superpowers formula stays under 1 s (a write: one per workflow run, linear in notes written), while the reads `rbd mol current` and `rbd mol show` stay under 500 ms. Prints `pour_ms`, `mol_current_ms` and `mol_show_ms`."
 run = "cargo test --release -p rbd-cli --test mol_perf -- --ignored --nocapture perf_mol"
 
 [tasks.notices]

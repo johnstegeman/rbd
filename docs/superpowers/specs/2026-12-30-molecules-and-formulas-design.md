@@ -144,6 +144,9 @@ message:
   **(builder call)**. No new dependency.
 - A formula's name is the file base: `superpowers-workflow.formula.toml` is
   `superpowers-workflow`. Files that do not end in `.formula.toml` are ignored.
+- A name is exit 2 (`usage`) when it is empty, contains a path separator (`/` or
+  `\`), is `.` or `..`, or holds any character outside ASCII letters, digits,
+  `.`, `_` and `-`. The check runs before any directory is read.
 - `rbd formula list [--json]` lists every file hit, one row per file: `{name, description,
   version, source, shadowed}` where `version` is normalised to a string as in
   `mol.formula_version`, `source` is the directory that holds it, and `shadowed` is

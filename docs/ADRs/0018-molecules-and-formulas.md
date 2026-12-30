@@ -18,7 +18,7 @@ The pi-rex superpowers workflow is a formula (`superpowers-workflow.formula.toml
 
 ## Evidence
 
-pi-beads `index.ts` (pour guard, `molKeyToId`, resume point, `fmtMolReady`); the superpowers formula; the molecule widget parsers; bd's `cmd/bd/formula.go` search paths and `mol` field names. Owner answers in the design chat.
+pi-beads `index.ts` (pour guard, `molKeyToId`, resume point, `fmtMolReady`); the superpowers formula; the molecule widget parsers; bd's `cmd/bd/formula.go` search paths and `mol` field names. Owner answers in the design chat. At 2,000 issues (release build, macOS arm64) `rbd mol pour` of the 12-step superpowers formula measures about 0.5 s (476–509 ms over three runs, 494 ms on a rerun), so the pour budget is 1 s — a write, one per workflow run, linear in notes written, about 30 ms per note at 2,000 issues — while the reads `rbd mol current` and `rbd mol show` stay under the 500 ms read budget.
 
 ## Consequences
 
