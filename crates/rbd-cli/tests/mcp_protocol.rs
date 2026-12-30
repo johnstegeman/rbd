@@ -163,6 +163,11 @@ fn data(result: &CallToolResult) -> Value {
         .expect("structuredContent")
 }
 
+/// The `items` array of a paged read tool result.
+fn items(result: &CallToolResult) -> Vec<Value> {
+    data(result)["items"].as_array().expect("items").clone()
+}
+
 fn seed_issues(cwd: &Path, count: usize) {
     let data_dir = cwd.join(".rbd").join("data");
     rbd_core::with_store_write(&data_dir, |conn| {
@@ -205,9 +210,15 @@ async fn read_tools_return_cli_shapes() {
             "assignee",
             "parent",
             "blocked_by",
+            "labels",
+            "updated_at",
         ] {
             assert!(digest.get(key).is_some(), "digest missing {key}: {digest}");
         }
+        assert!(
+            digest.get("wisp").is_none(),
+            "an issue row omits the wisp marker: {digest}"
+        );
     }
 
     let blocked = data(&call(&client, "blocked", json!({})).await);
@@ -245,6 +256,86 @@ async fn read_tools_return_cli_shapes() {
     let stats = data(&call(&client, "stats", json!({})).await);
     assert_eq!(stats["issues"]["total"], json!(2));
 
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn list_and_ready_take_label_filters_and_include_wisps() {
+    let f = Fixture::new("mcp-label-filters").expect("fixture");
+    let cwd = store(&f);
+    let x = common::run_as(
+        &f,
+        &cwd,
+        &["--json", "create", "Labelled x", "--label", "x"],
+        ACTOR_A,
+    );
+    x.ok();
+    let y = common::run_as(
+        &f,
+        &cwd,
+        &["--json", "create", "Labelled y", "--label", "y"],
+        ACTOR_A,
+    );
+    y.ok();
+    let wisp = common::run_as(&f, &cwd, &["--json", "wisp", "create", "Scratch"], ACTOR_A);
+    wisp.ok();
+    let client = connect(&f, &cwd, &[]).await;
+
+    // A string value splits on commas, so both `x` and `y` are required (AND).
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": "x,y"})).await).len(),
+        0
+    );
+    // An array element splits the same way: ["x,y"] also requires both.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": ["x,y"]})).await).len(),
+        0
+    );
+    // `label_any` is OR over a comma value.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label_any": "x,y"})).await).len(),
+        2
+    );
+    // An empty array is no filter at all.
+    assert_eq!(
+        items(&call(&client, "list", json!({"label": []})).await).len(),
+        2
+    );
+    // `ready` takes the same label filters.
+    let labelled = items(&call(&client, "ready", json!({"label": "x"})).await);
+    assert_eq!(labelled.len(), 1);
+    assert_eq!(labelled[0]["labels"], json!(["x"]));
+    // Wisps appear only when asked for, marked, and with no parent.
+    let ready = items(&call(&client, "ready", json!({"include_wisps": true})).await);
+    assert!(
+        ready
+            .iter()
+            .any(|row| row["wisp"] == json!(true) && row["parent"].is_null()),
+        "{ready:?}"
+    );
+    assert!(
+        items(&call(&client, "ready", json!({})).await)
+            .iter()
+            .all(|row| row.get("wisp").is_none()),
+        "an issue row omits the wisp marker"
+    );
+    // `list` takes `include_wisps` too: the default rows carry no `wisp` key
+    // at all, and the merged listing adds the wisp (neither issue has a label
+    // filter here, so all three rows come back).
+    assert!(
+        items(&call(&client, "list", json!({})).await)
+            .iter()
+            .all(|row| row.get("wisp").is_none()),
+        "a list row omits the wisp marker"
+    );
+    let merged = items(&call(&client, "list", json!({"include_wisps": true})).await);
+    assert_eq!(merged.len(), 3, "{merged:?}");
+    assert!(
+        merged
+            .iter()
+            .any(|row| row["wisp"] == json!(true) && row["parent"].is_null()),
+        "{merged:?}"
+    );
     client.cancel().await.expect("cancel");
 }
 
@@ -681,8 +772,10 @@ async fn create_claim_comment_close_round_trip() {
     assert!(comment["id"].as_str().unwrap().starts_with("cmt-"));
     let listed = data(&call(&client, "comment", json!({"action": "list", "issue": id})).await);
     assert_eq!(listed["value"].as_array().unwrap().len(), 1);
-    let closed = data(&call(&client, "close", json!({"id": id, "reason": "done"})).await);
-    assert_eq!(closed["status"], json!("closed"));
+    let closed = data(&call(&client, "close", json!({"ids": [id], "reason": "done"})).await);
+    assert_eq!(closed["closed"][0]["status"], json!("closed"), "{closed}");
+    assert_eq!(closed["refused"], json!([]), "{closed}");
+    assert_eq!(closed["warnings"], json!([]), "{closed}");
     assert_eq!(
         data(&call(&client, "show", json!({"id": id})).await)["status"],
         json!("closed")
@@ -864,6 +957,174 @@ async fn update_and_dep_round_trip() {
 }
 
 #[tokio::test]
+async fn create_takes_set_metadata_object() {
+    let f = Fixture::new("mcp-create-metadata").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let created = data(
+        &call(
+            &client,
+            "create",
+            json!({"title": "Costly", "set_metadata": {"cost.total": "0.12"}}),
+        )
+        .await,
+    );
+    let id = created["id"].as_str().expect("id").to_string();
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"], json!({"cost.total": "0.12"}), "{shown}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_takes_set_and_remove_metadata() {
+    let f = Fixture::new("mcp-update-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Costly", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": id, "set_metadata": {"cost.total": "0.12", "other": "1"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["metadata"],
+        json!({"cost.total": "0.12", "other": "1"}),
+        "{shown}"
+    );
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({
+                "id": id,
+                "set_metadata": {"cost.total": "0.13"},
+                "remove_metadata": ["other"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["metadata"],
+        json!({"cost.total": "0.13"}),
+        "set and remove in one call: {shown}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_on_a_gate_id_returns_the_gate_row() {
+    let f = Fixture::new("mcp-update-gate-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Gated", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    let gate = data(
+        &call(
+            &client,
+            "gate_add",
+            json!({"issue": id, "reason": "Owner review"}),
+        )
+        .await,
+    );
+    let gate_id = gate["id"].as_str().expect("gate id").to_string();
+
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": gate_id, "set_metadata": {"review.verdict": "done"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(gate_id), "{updated}");
+    assert_eq!(updated["state"], json!("pending"), "{updated}");
+    assert_eq!(
+        updated["metadata"],
+        json!({"review.verdict": "done"}),
+        "{updated}"
+    );
+
+    // Any other field on a gate id is a usage error.
+    let refused = call(&client, "update", json!({"id": gate_id, "title": "x"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("gate {gate_id} takes metadata only")),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn update_on_a_wisp_id_refuses_metadata() {
+    let f = Fixture::new("mcp-update-wisp-metadata").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let wisp = data(&call(&client, "wisp_create", json!({"title": "Scratch"})).await);
+    let wisp_id = wisp["id"].as_str().expect("wisp id").to_string();
+
+    let refused = call(
+        &client,
+        "update",
+        json!({"id": wisp_id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert_eq!(body["message"], json!("wisps have no metadata"), "{body}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn metadata_only_update_is_allowed_on_a_closed_issue() {
+    let f = Fixture::new("mcp-closed-metadata").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Closed and costly", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    data(&call(&client, "close", json!({"ids": [id], "reason": "finished"})).await);
+
+    // Metadata on a closed issue succeeds and the issue stays closed.
+    let updated = data(
+        &call(
+            &client,
+            "update",
+            json!({"id": id, "set_metadata": {"cost.total": "0.12"}}),
+        )
+        .await,
+    );
+    assert_eq!(updated["id"], json!(id), "{updated}");
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"], json!({"cost.total": "0.12"}), "{shown}");
+    assert_eq!(shown["status"], json!("closed"), "{shown}");
+    assert_eq!(shown["close_reason"], json!("finished"), "{shown}");
+
+    // Any other field on a closed issue is still a conflict.
+    let refused = call(&client, "update", json!({"id": id, "title": "Nope"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("conflict"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("issue {id} is closed; run `rbd reopen {id}` first")),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn gate_wisp_and_memory_tools_work_over_mcp() {
     let f = Fixture::new("mcp-hidden-tools").expect("fixture");
     let cwd = store(&f);
@@ -970,7 +1231,7 @@ async fn gate_wisp_and_memory_tools_work_over_mcp() {
     let closed = common::run_as(&f, &cwd, &["close", &id], ACTOR_A);
     closed.ok();
     assert_eq!(
-        data(&call(&client, "reopen", json!({"id": id})).await)["status"],
+        data(&call(&client, "reopen", json!({"ids": [id]})).await)["reopened"][0]["status"],
         json!("open")
     );
     assert_eq!(
@@ -1281,6 +1542,314 @@ async fn server_write_waits_for_a_short_lock() {
         Some(false),
         "{:?}",
         result.structured_content
+    );
+    client.cancel().await.expect("cancel");
+}
+
+/// The four issue-type arguments carry the eight types of `rbd_core::TYPES`
+/// as a JSON Schema `enum` on the `type` property, taken from that one list.
+#[tokio::test]
+async fn type_enum_lists_the_eight_types() {
+    let f = Fixture::new("mcp-type-enum").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+    let list = client
+        .list_tools(Some(include_hidden_params()))
+        .await
+        .expect("tools/list with include_hidden");
+    let eight: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
+    for name in ["create", "update", "list", "wisp_create"] {
+        let tool = list
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("no tool named {name}"));
+        let schema = serde_json::to_value(tool).expect("tool serializes");
+        let type_schema = &schema["inputSchema"]["properties"]["type"];
+        assert_eq!(
+            type_schema["enum"],
+            Value::Array(eight.clone()),
+            "{name}: inputSchema.properties.type.enum is {type_schema}"
+        );
+        assert_eq!(type_schema["type"], "string", "{name}: {type_schema}");
+    }
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_takes_ids_and_returns_the_batch() {
+    let f = Fixture::new("mcp-close-batch").expect("fixture");
+    let cwd = store(&f);
+    let a = common::create_issue(&f, &cwd, "A", ACTOR_A);
+    let b = common::create_issue(&f, &cwd, "B", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let closed = data(&call(&client, "close", json!({"ids": [a, b]})).await);
+    let closed_rows = closed["closed"].as_array().expect("closed array");
+    assert_eq!(closed_rows.len(), 2, "{closed}");
+    assert_eq!(closed["refused"], json!([]), "{closed}");
+    assert_eq!(closed["warnings"], json!([]), "{closed}");
+    for row in closed_rows {
+        assert_eq!(row["status"], json!("closed"), "{row}");
+    }
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": a})).await)["status"],
+        json!("closed")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_force_without_confirm_is_refused() {
+    let f = Fixture::new("mcp-close-force-confirm").expect("fixture");
+    let cwd = store(&f);
+    let id = common::create_issue(&f, &cwd, "Guarded", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let refused = call(&client, "close", json!({"ids": [id], "force": true})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("usage"));
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("confirm"),
+        "{body}"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": id})).await)["status"],
+        json!("open"),
+        "the refused close wrote nothing"
+    );
+
+    let closed = data(
+        &call(
+            &client,
+            "close",
+            json!({"ids": [id], "force": true, "confirm": true}),
+        )
+        .await,
+    );
+    assert_eq!(closed["closed"][0]["id"], json!(id), "{closed}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_refusal_carries_the_cli_details() {
+    let f = Fixture::new("mcp-close-refusal").expect("fixture");
+    let cwd = store(&f);
+    let blocker = common::create_issue(&f, &cwd, "Blocker", ACTOR_A);
+    let blocked = common::create_issue(&f, &cwd, "Blocked", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "add", "from": blocker, "type": "blocks", "to": blocked}),
+        )
+        .await,
+    );
+
+    let refused = call(&client, "close", json!({"ids": [blocked]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("blocked"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!(
+            "cannot close blocked issue {blocked}: blocked by [{blocker}] (use --force to override)"
+        )),
+        "{body}"
+    );
+    assert_eq!(body["details"]["closed"], json!([]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["id"],
+        json!(blocked),
+        "{body}"
+    );
+    assert_eq!(
+        body["details"]["refused"][0]["blockers"],
+        json!([blocker]),
+        "{body}"
+    );
+    assert_eq!(body["details"]["refused"][0]["gates"], json!([]), "{body}");
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": blocked})).await)["status"],
+        json!("open")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_reports_the_closed_ids_alongside_a_refusal() {
+    let f = Fixture::new("mcp-close-partial").expect("fixture");
+    let cwd = store(&f);
+    let blocker = common::create_issue(&f, &cwd, "Blocker", ACTOR_A);
+    let blocked = common::create_issue(&f, &cwd, "Blocked", ACTOR_A);
+    let free = common::create_issue(&f, &cwd, "Free", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "add", "from": blocker, "type": "blocks", "to": blocked}),
+        )
+        .await,
+    );
+
+    let refused = call(&client, "close", json!({"ids": [free, blocked]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("blocked"), "{body}");
+    assert_eq!(body["details"]["closed"], json!([free]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["id"],
+        json!(blocked),
+        "{body}"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": free})).await)["status"],
+        json!("closed"),
+        "the free id in the batch closed"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": blocked})).await)["status"],
+        json!("open")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn reopen_takes_ids() {
+    let f = Fixture::new("mcp-reopen-batch").expect("fixture");
+    let cwd = store(&f);
+    let a = common::create_issue(&f, &cwd, "A", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(&call(&client, "close", json!({"ids": [a]})).await);
+
+    let reopened = data(&call(&client, "reopen", json!({"ids": [a]})).await);
+    assert_eq!(reopened["reopened"].as_array().expect("reopened").len(), 1);
+    assert_eq!(reopened["reopened"][0]["id"], json!(a), "{reopened}");
+    assert_eq!(reopened["reopened"][0]["status"], json!("open"));
+    assert_eq!(reopened["refused"], json!([]), "{reopened}");
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": a})).await)["status"],
+        json!("open")
+    );
+
+    let refused = call(&client, "reopen", json!({"ids": [a]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("conflict"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("issue {a} is not closed")),
+        "{body}"
+    );
+    assert_eq!(body["details"]["reopened"], json!([]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["error"]["code"],
+        json!("conflict"),
+        "{body}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_and_reopen_refuse_an_empty_id_list() {
+    let f = Fixture::new("mcp-empty-ids").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    for (tool, message) in [
+        ("close", "close needs at least one id"),
+        ("reopen", "reopen needs at least one id"),
+    ] {
+        let refused = call(&client, tool, json!({"ids": []})).await;
+        assert_eq!(refused.is_error, Some(true), "{tool}: {refused:?}");
+        let body = refused.structured_content.clone().expect("error body");
+        assert_eq!(body["code"], json!("usage"), "{tool}: {body}");
+        assert_eq!(body["message"], json!(message), "{tool}: {body}");
+    }
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn dashed_prefix_ids_resolve_through_mcp() {
+    let f = Fixture::new("mcp-dashed-prefix").expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    common::run_as(
+        &f,
+        &cwd,
+        &["init", "--local", "--prefix", "pi-rex"],
+        ACTOR_A,
+    )
+    .ok();
+    let id = common::create_issue(&f, &cwd, "Dashed issue", ACTOR_A);
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    let hash = id.rsplit('-').next().expect("hash").to_string();
+    let client = connect(&f, &cwd, &[]).await;
+    let shown = data(&call(&client, "show", json!({"id": hash})).await);
+    assert_eq!(shown["id"], json!(id));
+    let updated = call(
+        &client,
+        "update",
+        json!({"id": id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(
+        updated.is_error,
+        Some(false),
+        "{:?}",
+        updated.structured_content
+    );
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(shown["metadata"]["k"], json!("v"));
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn a_dashed_prefix_wisp_id_refuses_metadata_through_mcp() {
+    let f = Fixture::new("mcp-dashed-wisp-metadata").expect("fixture");
+    f.mkdir("ws").expect("mkdir ws");
+    let cwd = f.path("ws");
+    common::run_as(
+        &f,
+        &cwd,
+        &["init", "--local", "--prefix", "pi-rex"],
+        ACTOR_A,
+    )
+    .ok();
+    let created = common::run_as(&f, &cwd, &["--json", "wisp", "create", "A wisp"], ACTOR_A);
+    created.ok();
+    let wisp_id = created.json()["data"]["id"]
+        .as_str()
+        .expect("wisp id")
+        .to_string();
+    assert!(wisp_id.starts_with("pi-rex-w-"), "{wisp_id}");
+
+    let client = connect(&f, &cwd, &[]).await;
+    let refused = call(
+        &client,
+        "update",
+        json!({"id": wisp_id, "set_metadata": {"k": "v"}}),
+    )
+    .await;
+    assert_eq!(
+        refused.is_error,
+        Some(true),
+        "{:?}",
+        refused.structured_content
+    );
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("wisps have no metadata")),
+        "{body}"
     );
     client.cancel().await.expect("cancel");
 }

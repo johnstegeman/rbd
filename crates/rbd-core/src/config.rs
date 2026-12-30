@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::ids;
 
 /// The file name of a store's configuration, directly inside the store
 /// directory.
@@ -20,7 +21,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub struct Config {
     /// The config format version; newer than [`SCHEMA_VERSION`] is refused.
     pub schema_version: u32,
-    /// The issue id prefix (lowercase ASCII letters and digits).
+    /// The issue id prefix; the rule is [`ids::prefix_reason`].
     pub prefix: String,
     /// The remote name; empty means local-only.
     pub remote: String,
@@ -96,9 +97,9 @@ impl Config {
         let prefix = prefix.ok_or_else(|| {
             Error::Validation(format!("{CONFIG_FILE}: missing required key `prefix`"))
         })?;
-        if !prefix_is_valid(&prefix) {
-            return Err(Error::Validation(format!(
-                "{CONFIG_FILE}: invalid prefix {prefix:?}: must be one or more lowercase ASCII letters or digits (a-z, 0-9)"
+        if let Some(reason) = ids::prefix_reason(&prefix) {
+            return Err(Error::Usage(format!(
+                "{CONFIG_FILE}: invalid prefix {prefix:?}: {reason}"
             )));
         }
 
@@ -150,13 +151,14 @@ impl Config {
 
 /// True when `dir` is a directory holding a `config.yaml` file. The contents
 /// are not validated here: a store with a bad `config.yaml` still resolves,
-/// and its load reports the validation error.
+/// and its load reports the config error.
 pub fn is_store(dir: &Path) -> bool {
     dir.is_dir() && dir.join(CONFIG_FILE).is_file()
 }
 
 /// The derived default prefix: the store's parent directory name, lowercased,
-/// ASCII letters and digits only, first 8 characters, or `rbd` if empty.
+/// ASCII letters and digits only, first 8 characters, or `rbd` if empty or if
+/// the derived prefix fails the prefix rule ([`ids::prefix_reason`]).
 pub fn default_prefix(store: &Path) -> String {
     let derived: String = store
         .parent()
@@ -168,30 +170,21 @@ pub fn default_prefix(store: &Path) -> String {
         .map(|c| c.to_ascii_lowercase())
         .take(8)
         .collect();
-    if derived.is_empty() {
+    if derived.is_empty() || ids::prefix_reason(&derived).is_some() {
         "rbd".to_string()
     } else {
         derived
     }
 }
 
-/// Check an explicit prefix: one or more lowercase ASCII letters or digits.
-/// There is no length cap here; the 64-character id limit applies elsewhere.
+/// Check an explicit prefix against the prefix rule in [`ids::prefix_reason`]:
+/// segments of `[a-z0-9]+` joined by single dashes, at most 32 characters, and
+/// not reserved.
 pub fn validate_prefix(prefix: &str) -> Result<()> {
-    if prefix_is_valid(prefix) {
-        Ok(())
-    } else {
-        Err(Error::Usage(format!(
-            "invalid prefix {prefix:?}: must be one or more lowercase ASCII letters or digits (a-z, 0-9)"
-        )))
+    match ids::prefix_reason(prefix) {
+        Some(reason) => Err(Error::Usage(format!("invalid prefix {prefix:?}: {reason}"))),
+        None => Ok(()),
     }
-}
-
-fn prefix_is_valid(prefix: &str) -> bool {
-    !prefix.is_empty()
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 fn parse_value(raw: &str) -> String {

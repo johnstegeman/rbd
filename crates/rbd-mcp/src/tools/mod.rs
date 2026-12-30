@@ -31,7 +31,7 @@ pub struct ToolSpec {
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ready",
-        summary: "Return ready open issues (unblocked digests) paged as {items, next_cursor}; limit default 50, max 200.",
+        summary: "Return ready open issues (unblocked digests), optionally with wisps (include_wisps) and label filters (label, label_any), paged as {items, next_cursor}; limit default 50, max 200.",
         hidden: false,
         read_only: true,
         destructive: false,
@@ -51,7 +51,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "list",
-        summary: "Return issue digests filtered by status, type, assignee, label, priority or all, paged as {items, next_cursor}.",
+        summary: "Return issue digests filtered by status, type, assignee, label, label_any, priority, all or include_wisps, paged as {items, next_cursor}.",
         hidden: false,
         read_only: true,
         destructive: false,
@@ -71,7 +71,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "create",
-        summary: "Create an issue from the given fields and return its digest.",
+        summary: "Create an issue from the given fields and return its digest; set_metadata is a flat object of metadata keys to string values.",
         hidden: false,
         read_only: false,
         destructive: false,
@@ -81,7 +81,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "update",
-        summary: "Update one issue's fields, status or labels and return its updated digest.",
+        summary: "Update one issue's fields, status, labels or metadata (set_metadata, remove_metadata) and return its digest; a gate id takes metadata only and returns the gate row.",
         hidden: false,
         read_only: false,
         destructive: false,
@@ -91,7 +91,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "close",
-        summary: "Close an issue, optionally with a reason, and return its digest.",
+        summary: "Close one or more issues; refuses a blocked or gate-held issue unless force is true (force needs confirm: true).",
         hidden: false,
         read_only: false,
         destructive: false,
@@ -171,7 +171,7 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "reopen",
-        summary: "Reopen a closed issue and return its digest.",
+        summary: "Reopen one or more closed issues.",
         hidden: true,
         read_only: false,
         destructive: false,
@@ -395,6 +395,17 @@ pub fn schema_of<T: rmcp::schemars::JsonSchema>() -> Arc<Map<String, Value>> {
             .expect("a JSON schema is a JSON object")
             .clone(),
     )
+}
+
+/// The schema of an issue-type argument: a string restricted to
+/// [`rbd_core::TYPES`]. Attached with `#[schemars(schema_with = ...)]` to the
+/// four `type` fields (`create`, `update`, `list`, `wisp_create`) so the
+/// eight types are stated once and the MCP schemas cannot drift from the CLI.
+pub fn issue_type_schema(_gen: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+    rmcp::schemars::json_schema!({
+        "type": "string",
+        "enum": rbd_core::TYPES,
+    })
 }
 
 /// Serialize a core result to the JSON value the protocol carries; a

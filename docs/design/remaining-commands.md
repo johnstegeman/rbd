@@ -22,15 +22,15 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 
 | Label | Id shape | Notes |
 |---|---|---|
-| Issue | `<prefix>-<hash>` and dotted children | unchanged; validation checks the store prefix and the hash floor (see the note under the table), with a dotted child's `.n` suffix not counted toward the hash. |
-| Wisp | `<prefix>-w-<hash>` | exactly two dashes, so it can never be an issue id (prefix has no dash). Validation checks the store prefix and the validation floor of 3 (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4), never `hash_length(count)`. |
+| Issue | `<prefix>-<hash>` and dotted children | parsed from the right by the one id splitter (ADR 0017): the last dash segment is the hash (with any `.n` child suffix), and an Issue id may not parse as a Gate, Comment or Wisp id. Validation checks the store prefix and the hash floor (see the note under the table), with a dotted child's `.n` suffix not counted toward the hash. |
+| Wisp | `<prefix>-w-<hash>` | parsed from the right by the one id splitter (ADR 0017): a `w` segment before the hash makes the id a Wisp, whose prefix is everything before that `-w`. No prefix may end in `w`, and the whole prefixes `gate` and `cmt` are reserved, so no id parses as two labels. Validation checks the store prefix and the validation floor of 3 (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4), never `hash_length(count)`. |
 | Gate | `gate-<8>` | 8 lowercase base-36 characters, the last 8 of the SHA-256 digest of (issue id, actor, created_at, nonce, attempt). A collision with an existing gate retries with a new nonce and the next attempt, inside the transaction. |
 | Comment | `cmt-<8>` | same derivation over (issue id, actor, created_at, nonce, attempt). |
 | Memory | slug key | section 5. |
 
 The digest a Gate or Comment id is cut from includes the attempt counter: a colliding id retries with a new nonce and the next attempt inside the transaction, so the two attempts cannot hash to the same 8 characters.
 
-- Validation (`bad_id`) checks an `Issue` or `Wisp` id against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
+- Validation (`bad_id`) checks an `Issue` or `Wisp` id through the one right-to-left id splitter (ADR 0017) against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
 
 - Text arguments that take free text accept `-` for "read stdin" (UTF-8, trailing newline kept as given).
 - Comments, gates, wisps and memories reuse the sync rules unchanged (ADR 0011): comments and gates have `created_at`, so a same-path add/add with differing `created_at` or `created_by` is an `id_collision`; Memory has no `created_at` and takes the scalar rule (section 2.4 of `sync.md`).
@@ -58,15 +58,15 @@ Properties: `name`, `type` (`human`), `state` (`pending`, `passed`), `reason` (o
 
 | Command | Behavior |
 |---|---|
-| `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. `--reason` is free text (`-` reads stdin) and lands on the gate as its `reason` property; a blank or whitespace-only `--reason` is dropped (the gate carries no `reason`); the issue itself is not touched (`updated_at` unchanged). Text output: the gate id. `--json` data: the full gate object `{id, issue, type, state, reason, checked_at, created_at, created_by}` (step 7a task 6). |
-| `gate list [<issue>] [--all]` | Pending gates whose issue is not closed, ordered by `created_at` then id; `--all` lists every gate (passed ones, and pending gates on closed issues); `<issue>` filters (read rules; a Wisp id is exit 6). Text output: `<id> <state> <type> <issue>`, then `: <first line of the reason>` when the gate has one. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at`). |
+| `gate add <issue> [--reason text] [--type human]` | Creates a pending gate on an issue. The issue must be non-closed and not a Wisp (exit 6 otherwise); `--type` other than `human` is exit 2 with `gate type "<t>" is not available in v0.1`. `--reason` is free text (`-` reads stdin) and lands on the gate as its `reason` property; a blank or whitespace-only `--reason` is dropped (the gate carries no `reason`); the issue itself is not touched (`updated_at` unchanged). Text output: the gate id. `--json` data: the full gate object `{id, issue, type, state, reason, checked_at, created_at, created_by, metadata}` (step 7a task 6). |
+| `gate list [<issue>] [--all]` | Pending gates whose issue is not closed, ordered by `created_at` then id; `--all` lists every gate (passed ones, and pending gates on closed issues); `<issue>` filters (read rules; a Wisp id is exit 6). Text output: `<id> <state> <type> <issue>`, then `: <first line of the reason>` when the gate has one. `--json` data: array of the gate object (`id, issue, type, state, reason, created_at, created_by, checked_at, metadata`). |
 | `gate resolve <gate-id>` | Sets `state` `passed`, `checked_at` now, `updated_at` now. Passed gate: idempotent no-op (`changed:false`), nothing written. Missing gate is exit 3. Returns the gate object plus `changed` and `issue_ready` (true when the gated issue is open and has no remaining reason). Text output: `resolved <gate-id>; issue <issue> is ready` (or `is not ready`), and `already passed <gate-id>; ...` for a no-op. |
 
 Edge cases: closing a gated issue leaves its gates alone (a pending gate on a closed issue is ignored by readiness because a closed issue is never a candidate); `reopen` restores the hold. A pending gate on a closed issue is excluded from `gate list` without `--all` and from the `prime` and `stats` gate counts (section 6); `gate list --all` always lists it. A gate id is resolved exactly (no abbreviation). An orphan gate (a `Gate` with no `GATES` edge) is refused by `gate resolve` with exit 6 (`gate <id> has no issue`). `show` already lists `GATES` in `edges.in`. There is no `gate reopen` or `gate delete` in v0.1.
 
 ## 4. Wisps
 
-A wisp is a scratch issue that never leaves this machine. Notes live in `Wisp/<id>.md`, which the data vault's `.gitignore` already excludes; validation already rejects durable-to-wisp edges. Wisps are never in `ready`, `blocked`, `list`, `stats` counts of issues, `prime` or `export` (unless `--include-wisps`).
+A wisp is a scratch issue that never leaves this machine. Notes live in `Wisp/<id>.md`, which the data vault's `.gitignore` already excludes; validation already rejects durable-to-wisp edges. Wisps appear only when asked: `--include-wisps` on `list`, `ready` and `export`; `blocked`, `stats` (whose issue counts never include wisps; `wisps` is its separate wisp count) and `prime` have no such flag. On `list` and `ready` (hidden alias `--include-ephemeral`; ADR 0015) it merges wisp rows into the same listing and sort order, marked `wisp: true` with `parent` null and `blocked_by` `[]`, and every filter applies to them; `export` takes its `--include-wisps` as it has since v0.1 (section 8).
 
 v0.1 wisps are standalone: they carry no dependency edges, no comments and no gates (`dep add` and `comment add` already refuse a Wisp endpoint with exit 6). They have the Issue properties with the Wisp id shape (section 1).
 
@@ -137,11 +137,12 @@ Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this o
 | `claims` | claim fields inconsistent with status (the normalisation rule) | the validation fix |
 | `stale_claims` | `in_progress` claimed more than `--stale-days` ago (default 14), warning only; it scans Issue and Wisp nodes and reports a count of unparseable `claimed_at` values in the message | none (the owner decides; `rbd release <id> --force`) |
 | `orphans` | Comments with no `ON` edge, Gates with no `GATES` edge | none |
+| `metadata` | `Issue` and `Gate` nodes carrying more than 256 `meta.` properties (a merge never refuses on the limit, so only this check reports the union over it); warning only | none |
 | `locks` | leftover `.relate.writer` / `.relate.lock` files beside a missing `.relate/` sidecar; beside a healthy sidecar they are relate's normal state | none; info only, they are harmless (lock-and-claim.md) |
 | `conflicts` | unreviewed entries in `conflicts.jsonl` (count by kind) | none |
 
 
-Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `locks` and `conflicts` (a readable `conflicts.jsonl` with entries; an unreadable or damaged one is an `error`).
+Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `metadata`, `locks` and `conflicts` (a readable `conflicts.jsonl` with entries; an unreadable or damaged one is an `error`).
 `doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
 
 Corrected in the step 7a build: relate leaves `.relate.lock` and `.relate.writer` beside every healthy sidecar (it never unlinks the writer lease on close, and the read-only open requires `.relate.lock`), so `locks` is `ok` in a healthy store and warns only when one of those files is present beside a missing `.relate/` sidecar, where the `sidecar` check reports the `error`. A directory without `config.yaml` is not a store to resolution, so `rbd doctor` exits 3 there before the `layout` check runs; from the CLI the check reports `data/` that is not a git work tree or not on the configured branch, and its `config.yaml` arm is reached by a direct `rbd-core` call. `doctor --fix` is a write into the data work tree, so it refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists, before any check runs (an error envelope, not a report); `doctor` without `--fix` still reports `merge_state` as an `error`.
@@ -213,6 +214,6 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 
 ## Amendments from the pi-rex adoption epic (accepted, not yet built)
 
-- Section 1 (id shapes): with dashed prefixes the wisp rule "exactly two dashes" is replaced by the shared right-to-left splitter of ADR 0017; no prefix may end in `w`, and `gate` and `cmt` are reserved prefixes, so no id parses as two kinds.
+- Section 1 (id shapes): with dashed prefixes the wisp rule "exactly two dashes" is replaced by the shared right-to-left splitter of ADR 0017; no prefix may end in `w`, and `gate` and `cmt` are reserved prefixes, so no id parses as two kinds. (built: rbd-c396)
 - Section 3 (gates): human gates only is superseded by ADR 0020 (types `timer`, `gh:run`, `gh:pr` with `--timeout` and `--await-id`, stored and resolved by callers; no `gate check`).
 - The full list of amendments is in `implementation-spec.md`, "Amendments from the pi-rex adoption epic".

@@ -3,12 +3,14 @@
 //! lock (the read-only `dep list` and `comment list` actions take the shared
 //! lock) and returns the CLI's `--json` `data`.
 
+use std::collections::BTreeMap;
+
 use rbd_core::{Error, IssueUpdate, NewIssue, Result};
 use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::tools::serialize;
+use crate::tools::{require_confirm, serialize};
 use crate::{args, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -16,6 +18,7 @@ use crate::{args, ServerState};
 pub struct CreateArgs {
     pub title: String,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub priority: Option<i64>,
     pub description: Option<String>,
@@ -25,6 +28,7 @@ pub struct CreateArgs {
     pub parent: Option<String>,
     pub label: Option<Vec<String>>,
     pub external_ref: Option<String>,
+    pub set_metadata: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -39,18 +43,23 @@ pub struct UpdateArgs {
     pub status: Option<String>,
     pub priority: Option<i64>,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub assignee: Option<String>,
     pub add_label: Option<Vec<String>>,
     pub remove_label: Option<Vec<String>>,
     pub external_ref: Option<String>,
+    pub set_metadata: Option<BTreeMap<String, String>>,
+    pub remove_metadata: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloseArgs {
-    pub id: String,
+    pub ids: Vec<String>,
     pub reason: Option<String>,
+    pub force: Option<bool>,
+    pub confirm: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -91,6 +100,7 @@ pub fn create(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         parent: args.parent,
         labels: args.label.unwrap_or_default(),
         external_ref: args.external_ref,
+        set_metadata: args.set_metadata.unwrap_or_default().into_iter().collect(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
@@ -115,21 +125,33 @@ pub fn update(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
         add_labels: args.add_label.unwrap_or_default(),
         remove_labels: args.remove_label.unwrap_or_default(),
         external_ref: args.external_ref,
+        set_metadata: args.set_metadata.unwrap_or_default().into_iter().collect(),
+        remove_metadata: args.remove_metadata.unwrap_or_default(),
     };
     let now = rbd_core::now_rfc3339_millis();
-    let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::update_issue(conn, &update, &now)
-    })?;
-    serialize(&digest)
+    rbd_core::with_store_write(&state.workspace.data, |conn| {
+        let outcome = rbd_core::update_routed(conn, &update, &state.workspace.prefix, &now)?;
+        match &outcome {
+            rbd_core::UpdateOutcome::Issue(digest) => serialize(digest),
+            rbd_core::UpdateOutcome::Gate(gate) => serialize(gate),
+        }
+    })
 }
 
 pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: CloseArgs = args::parse(value.as_object())?;
+    if args.ids.is_empty() {
+        return Err(Error::Usage("close needs at least one id".to_string()));
+    }
+    if args.force == Some(true) {
+        require_confirm(args.confirm, "close with force")?;
+    }
     let now = rbd_core::now_rfc3339_millis();
-    let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::close_issue(conn, &args.id, args.reason.as_deref(), &now)
+    let force = args.force.unwrap_or(false);
+    let batch = rbd_core::with_store_write(&state.workspace.data, |conn| {
+        rbd_core::close_issues(conn, &args.ids, args.reason.as_deref(), force, &now)
     })?;
-    serialize(&digest)
+    serialize(&batch.into_result()?)
 }
 
 pub fn claim(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {

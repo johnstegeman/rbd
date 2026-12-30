@@ -3177,3 +3177,63 @@ fn an_un_staged_hand_edit_survives_a_modify_delete_resolution() {
         );
     }
 }
+
+#[test]
+fn two_clones_sync_a_dashed_prefix_store() {
+    let f = Fixture::new("sync-dashed-prefix").expect("fixture");
+    let t = two_clones_with_prefix(&f, "dashed", "pi-rex");
+    let id = create_issue(&f, &t.a, "Dashed issue", ACTOR_A);
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    sync_ok(&f, &t.a, ACTOR_A);
+    sync_ok(&f, &t.b, ACTOR_B);
+    t.assert_converged(&f, "dashed prefix");
+    let shown = show(&f, &t.b, &id);
+    assert_eq!(shown["id"], serde_json::json!(id));
+}
+
+#[test]
+fn a_foreign_prefix_note_pulled_by_sync_is_a_bad_id() {
+    let f = Fixture::new("scn-dashed-bad-id").expect("fixture");
+    let c = two_clones_with_prefix(&f, "dashed-bad-id", "pi-rex");
+    let id = create_issue(&f, &c.a, "Dashed issue", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    // A plain git client commits a copy of the real note under a foreign
+    // prefix: `pi-8qpl` parses as an Issue id of prefix `pi`, not `pi-rex`.
+    let rel = "Issue/pi-8qpl.md";
+    let real = std::fs::read_to_string(c.data_a.join(format!("Issue/{id}.md")))
+        .expect("read the issue note");
+    let foreign = real.replace(&format!("name: {id}"), "name: pi-8qpl");
+    assert_ne!(foreign, real, "the note's name property is rewritten");
+    commit_note(
+        &f,
+        &c.data_a,
+        rel,
+        foreign.as_bytes(),
+        "a foreign-prefix note in A",
+    );
+
+    // A's own branch is ahead of the remote, so A has nothing to merge and
+    // pushes the note as it is. B pulls it, and the pull's validation reports
+    // the foreign id.
+    sync_ok(&f, &c.a, ACTOR_A);
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "A validates nothing on a push"
+    );
+    sync_ok(&f, &c.b, ACTOR_B);
+    let records = conflicts(&c.store_b);
+    let bad_id: Vec<&ConflictRecord> = records
+        .iter()
+        .filter(|record| record.kind == "bad_id")
+        .collect();
+    assert_eq!(bad_id.len(), 1, "{records:?}");
+    assert_eq!(bad_id[0].id, rel);
+    assert_eq!(bad_id[0].detail["label"], "Issue");
+    assert_eq!(
+        bad_id[0].detail["reason"],
+        "the prefix is not the store's prefix"
+    );
+    c.assert_converged(&f, "a foreign-prefix note pulled by sync");
+}

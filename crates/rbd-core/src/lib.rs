@@ -20,6 +20,7 @@ pub mod issues;
 pub mod lock;
 pub mod memories;
 pub mod merge;
+pub mod metadata;
 pub mod prime;
 pub mod readiness;
 pub mod resolve;
@@ -61,12 +62,15 @@ pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use export::export_lines;
-pub use gates::{add_gate, list_gates, resolve_gate, Gate, GateResolution, GATE_TYPES};
+pub use gates::{
+    add_gate, list_gates, resolve_gate, update_gate_metadata, Gate, GateResolution, GATE_TYPES,
+};
 pub use git::git_user_name;
 pub use ids::{
     child_id, generate_id, generate_wisp_id, hash_length, hash_part, id_shape_reason,
-    label_shape_reason, mint_short_id, random_nonce, structural_shape_reason, validate_id,
-    MAX_ID_LEN, MIN_HASH_LEN, MIN_VALID_HASH_LEN, SHORT_ID_LEN,
+    label_shape_reason, mint_short_id, parse_id, prefix_reason, random_nonce, report_prefix,
+    structural_shape_reason, validate_id, wisp_suffix, IdKind, IdShape, MAX_ID_LEN, MAX_PREFIX_LEN,
+    MIN_HASH_LEN, MIN_VALID_HASH_LEN, SHORT_ID_LEN,
 };
 pub use init::{
     init_store, init_store_with, merge_driver_command, quote_shell_word, register_merge_driver,
@@ -74,10 +78,11 @@ pub use init::{
     DATA_ONTOLOGY, ONTOLOGY_FILE, ONTOLOGY_VERSION, STORE_GITIGNORE,
 };
 pub use issues::{
-    close_issue, create_issue, list_issues, reopen_issue, resolve_actor, resolve_issue_id,
-    show_issue, update_issue, Digest, EdgeRef, EdgeSides, Edges, FullIssue, IdMode, IssueUpdate,
-    ListFilter, NewIssue, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES,
-    UPDATABLE_STATUSES,
+    close_issue, close_issue_unchecked, close_issues, create_issue, list_issues, reopen_issue,
+    reopen_issues, resolve_actor, resolve_issue_id, show_issue, types_help, update_issue,
+    update_routed, CloseBatch, CloseWarning, Digest, EdgeRef, EdgeSides, Edges, FullIssue,
+    GateRefusal, IdMode, IssueUpdate, ListFilter, NewIssue, Refusal, RefusalError, ReopenBatch,
+    UpdateOutcome, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
 };
 pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,
@@ -108,6 +113,6 @@ pub use time::{
 pub use url::{redact_url, redact_urls};
 pub use validate::validate_store;
 pub use wisps::{
-    close_wisp, create_wisp, delete_wisp, list_wisps, parse_wisp_age, promote_wisp, show_wisp,
-    wisp_gc, GcOutcome, PromoteOutcome, Wisp, DEFAULT_WISP_GC_AGE,
+    close_wisp, create_wisp, delete_wisp, list_wisps, parse_wisp_age, promote_wisp,
+    resolve_wisp_id, show_wisp, wisp_gc, GcOutcome, PromoteOutcome, Wisp, DEFAULT_WISP_GC_AGE,
 };

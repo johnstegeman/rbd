@@ -11,8 +11,8 @@ use rbd_core::{
     blocked_issues, convert_from_bd, create_issue, dep_add, doctor, export_lines, init_store,
     list_memories, lock, prime, ready_issues, remember, validate_store, with_store_read,
     with_store_write, CheckStatus, Config, ConvertInput, ConvertRequest, CreatedReport,
-    DoctorOptions, EdgeCounts, Error, InitOptions, NewIssue, PrimeOptions, PrimeWorkspace,
-    DEFAULT_BRANCH, DEFAULT_PRIME_BUDGET, SCHEMA_VERSION,
+    DoctorOptions, EdgeCounts, Error, InitOptions, ListFilter, NewIssue, PrimeOptions,
+    PrimeWorkspace, DEFAULT_BRANCH, DEFAULT_PRIME_BUDGET, SCHEMA_VERSION,
 };
 use relate::Value;
 use serde_json::{json, Value as Json};
@@ -472,7 +472,10 @@ fn readiness_after_conversion_matches_the_expected_set() {
     convert_from_bd(&request(&data, fixture_input(), false, false)).expect("convert");
 
     let (ready, blocked) = with_store_read(&data, |conn| {
-        Ok((ready_issues(conn, None)?, blocked_issues(conn)?))
+        Ok((
+            ready_issues(conn, &ListFilter::default())?,
+            blocked_issues(conn)?,
+        ))
     })
     .expect("readiness");
     let ready_ids: BTreeSet<String> = ready.iter().map(|digest| digest.id.clone()).collect();
@@ -624,7 +627,8 @@ fn appending_new_bd_lines_adds_only_those() {
     assert_eq!(outcome.report.existing_skipped.memories, 2);
     assert_eq!(outcome.report.existing_skipped.edges, 22);
 
-    let ready = with_store_read(&data, |conn| ready_issues(conn, None)).expect("ready");
+    let ready =
+        with_store_read(&data, |conn| ready_issues(conn, &ListFilter::default())).expect("ready");
     let ready_ids: BTreeSet<String> = ready.iter().map(|digest| digest.id.clone()).collect();
     assert!(ready_ids.contains("bd-new1"), "{ready_ids:?}");
 }

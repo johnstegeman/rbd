@@ -17,6 +17,10 @@ pub enum Error {
     NotFound(String),
     /// A conflict (already claimed, disallowed status transition): exit 4.
     Conflict(String),
+    /// The close guard refused (the issue has open `BLOCKS` blockers or a
+    /// pending gate): exit 4, code `blocked`, with the refusal `details`
+    /// (ADR 0016).
+    Blocked(String),
     /// The store lock could not be taken: exit 5.
     Busy(String),
     /// Validation failed (bad id, dangling edge, cycle, merge conflict
@@ -63,7 +67,7 @@ impl Error {
             Error::Unexpected(_) => 1,
             Error::Usage(_) => 2,
             Error::NotFound(_) => 3,
-            Error::Conflict(_) => 4,
+            Error::Conflict(_) | Error::Blocked(_) => 4,
             Error::Busy(_) => 5,
             Error::Validation(_) => 6,
             Error::RemoteUnavailable(_) => 7,
@@ -78,6 +82,7 @@ impl Error {
             Error::Usage(_) => "usage",
             Error::NotFound(_) => "not_found",
             Error::Conflict(_) => "conflict",
+            Error::Blocked(_) => "blocked",
             Error::Busy(_) => "busy",
             Error::Validation(_) => "validation",
             Error::RemoteUnavailable(_) => "remote_unavailable",
@@ -101,6 +106,7 @@ impl Error {
             | Error::Usage(m)
             | Error::NotFound(m)
             | Error::Conflict(m)
+            | Error::Blocked(m)
             | Error::Busy(m)
             | Error::Validation(m)
             | Error::RemoteUnavailable(m) => m,
@@ -138,6 +144,7 @@ mod tests {
         assert_eq!(Error::Usage(String::new()).exit_code(), 2);
         assert_eq!(Error::NotFound(String::new()).exit_code(), 3);
         assert_eq!(Error::Conflict(String::new()).exit_code(), 4);
+        assert_eq!(Error::Blocked(String::new()).exit_code(), 4);
         assert_eq!(Error::Busy(String::new()).exit_code(), 5);
         assert_eq!(Error::Validation(String::new()).exit_code(), 6);
         assert_eq!(Error::RemoteUnavailable(String::new()).exit_code(), 7);
@@ -152,6 +159,7 @@ mod tests {
             Error::Usage(String::new()),
             Error::NotFound(String::new()),
             Error::Conflict(String::new()),
+            Error::Blocked(String::new()),
             Error::Validation(String::new()),
         ] {
             assert!(!err.retryable(), "{err:?} must not be retryable");
@@ -165,6 +173,7 @@ mod tests {
             Error::Usage(String::new()),
             Error::NotFound(String::new()),
             Error::Conflict(String::new()),
+            Error::Blocked(String::new()),
             Error::Busy(String::new()),
             Error::Validation(String::new()),
             Error::RemoteUnavailable(String::new()),
@@ -177,6 +186,7 @@ mod tests {
                 "usage",
                 "not_found",
                 "conflict",
+                "blocked",
                 "busy",
                 "validation",
                 "remote_unavailable"

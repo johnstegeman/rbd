@@ -555,3 +555,91 @@ fn bare_gate_and_comment_nodes_export_with_a_null_issue() {
     assert_eq!(lines[1]["id"], "cmt-bare");
     assert!(lines[1]["issue"].is_null(), "{lines:?}");
 }
+
+#[test]
+fn export_lines_carry_metadata() {
+    let (f, cwd) = store("export-metadata");
+
+    let created = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "create",
+            "Metadata carrier",
+            "--set-metadata",
+            "cost.total=0.12",
+        ],
+        "ada",
+    );
+    created.ok();
+    let id = created.json()["data"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let gate = run_as(
+        &f,
+        &cwd,
+        &["--json", "gate", "add", &id, "--reason", "Owner review"],
+        "ada",
+    );
+    gate.ok();
+    let gate_id = gate.json()["data"]["id"]
+        .as_str()
+        .expect("gate id")
+        .to_string();
+    run_as(
+        &f,
+        &cwd,
+        &["update", &gate_id, "--set-metadata", "review.verdict=done"],
+        "ada",
+    )
+    .ok();
+
+    let run = run_as(&f, &cwd, &["export"], "ada");
+    run.ok();
+    let lines: Vec<serde_json::Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    let issue = lines
+        .iter()
+        .find(|line| line["kind"] == "issue")
+        .expect("issue line");
+    assert_eq!(
+        issue["metadata"],
+        serde_json::json!({"cost.total": "0.12"}),
+        "{issue}"
+    );
+    let gate = lines
+        .iter()
+        .find(|line| line["kind"] == "gate")
+        .expect("gate line");
+    assert_eq!(
+        gate["metadata"],
+        serde_json::json!({"review.verdict": "done"}),
+        "{gate}"
+    );
+
+    // The issue line places `metadata` immediately after `labels`.
+    let raw_issue = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"kind\":\"issue\""))
+        .expect("raw issue line");
+    assert!(
+        raw_issue.contains("\"labels\":[],\"metadata\":{\"cost.total\":\"0.12\"}"),
+        "metadata follows labels: {raw_issue}"
+    );
+    let raw_gate = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"kind\":\"gate\""))
+        .expect("raw gate line");
+    assert!(
+        raw_gate.contains("\"metadata\":{\"review.verdict\":\"done\"}"),
+        "the gate line carries metadata: {raw_gate}"
+    );
+}

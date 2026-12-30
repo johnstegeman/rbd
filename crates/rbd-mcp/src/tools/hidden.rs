@@ -22,7 +22,7 @@ const EXPORT_CAP: usize = 1_048_576;
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReopenArgs {
-    pub id: String,
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -59,6 +59,7 @@ pub struct GateResolveArgs {
 pub struct WispCreateArgs {
     pub title: String,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub priority: Option<i64>,
     pub description: Option<String>,
@@ -159,11 +160,14 @@ pub struct ExportArgs {
 
 pub fn reopen(state: &ServerState, value: Value) -> Result<Value> {
     let args: ReopenArgs = args::parse(value.as_object())?;
+    if args.ids.is_empty() {
+        return Err(Error::Usage("reopen needs at least one id".to_string()));
+    }
     let now = rbd_core::now_rfc3339_millis();
-    let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {
-        rbd_core::reopen_issue(conn, &args.id, &now)
+    let batch = rbd_core::with_store_write(&state.workspace.data, |conn| {
+        rbd_core::reopen_issues(conn, &args.ids, &now)
     })?;
-    serialize(&digest)
+    serialize(&batch.into_result()?)
 }
 
 pub fn release(state: &ServerState, value: Value) -> Result<Value> {
@@ -227,6 +231,7 @@ pub fn wisp_create(state: &ServerState, value: Value) -> Result<Value> {
         parent: None,
         labels: args.label.unwrap_or_default(),
         external_ref: None,
+        set_metadata: Vec::new(),
     };
     let now = rbd_core::now_rfc3339_millis();
     let digest = rbd_core::with_store_write(&state.workspace.data, |conn| {

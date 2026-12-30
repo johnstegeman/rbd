@@ -337,10 +337,7 @@ fn comment_list_text_output_and_id_rules() {
     let second = add_comment(&f, &cwd, &issue, "a one-liner", "grace");
 
     // Read rules: a unique abbreviation of the hash resolves.
-    let hash = issue
-        .split_once('-')
-        .expect("an issue id has a prefix and a hash")
-        .1;
+    let hash = rbd_core::hash_part(&issue);
     let abbreviation = &hash[..2];
     let run = run_as(
         &f,

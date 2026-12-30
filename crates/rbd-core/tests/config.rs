@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use rbd_core::{
-    default_prefix, is_store, validate_prefix, Config, Error, DEFAULT_BRANCH, SCHEMA_VERSION,
+    default_prefix, is_store, validate_prefix, Config, Error, CONFIG_FILE, DEFAULT_BRANCH,
+    SCHEMA_VERSION,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -122,7 +123,13 @@ fn missing_required_keys_and_newer_schema_are_validation_errors() {
         Config::parse("schema_version: 1\nprefix: rbd\nnot a key value line\n")
             .expect_err("malformed line"),
     );
-    validation(Config::parse("schema_version: 1\nprefix: UPPER\n").expect_err("bad prefix"));
+    assert!(
+        matches!(
+            Config::parse("schema_version: 1\nprefix: UPPER\n"),
+            Err(Error::Usage(_))
+        ),
+        "a bad prefix in config.yaml is exit 2"
+    );
     validation(
         Config::parse("schema_version: 1\nprefix: rbd\n  sub: value\n").expect_err("indented line"),
     );
@@ -253,13 +260,55 @@ fn default_prefix_rule() {
 
 #[test]
 fn validate_prefix_rule() {
-    validate_prefix("rbd").expect("rbd");
-    validate_prefix("a1234567890").expect("longer than 8 is accepted");
-    for bad in ["", "UPPER", "a-b", "a_b", "a b", "ab\n"] {
+    for ok in [
+        "rbd",
+        "a1234567890",
+        "a-b",
+        "pi-rex",
+        "snow",
+        "show",
+        "gate-x",
+        "foo-w-bar",
+    ] {
+        validate_prefix(ok).expect(ok);
+    }
+    for bad in [
+        "", "UPPER", "a_b", "a b", "ab\n", "gate", "cmt", "w", "foo-w", "-a", "a-", "a--b",
+    ] {
         match validate_prefix(bad) {
-            Err(Error::Usage(_)) => {}
+            Err(Error::Usage(message)) => assert!(message.contains("invalid prefix"), "{message}"),
             other => panic!("expected Error::Usage for {bad:?}, got {other:?}"),
         }
     }
+    let long = "a".repeat(33);
+    assert!(matches!(validate_prefix(&long), Err(Error::Usage(_))));
     assert_eq!(Error::Usage(String::new()).exit_code(), 2);
+}
+
+#[test]
+fn default_prefix_falls_back_to_rbd_when_reserved() {
+    assert_eq!(default_prefix(Path::new("/work/gate/.rbd")), "rbd");
+    assert_eq!(default_prefix(Path::new("/work/cmt/.rbd")), "rbd");
+    assert_eq!(default_prefix(Path::new("/work/w/.rbd")), "rbd");
+    assert_eq!(default_prefix(Path::new("/work/snow/.rbd")), "snow");
+}
+
+#[test]
+fn config_load_refuses_a_reserved_or_long_prefix_as_usage() {
+    let dir = std::env::temp_dir().join(format!("rbd-config-prefix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    for prefix in ["gate", "cmt", "w", "foo-w", &"a".repeat(33)] {
+        let text = format!("schema_version: 1\nprefix: {prefix}\n");
+        std::fs::write(dir.join(CONFIG_FILE), &text).expect("write");
+        match Config::load(&dir) {
+            Err(Error::Usage(message)) => {
+                assert!(message.contains("config.yaml: invalid prefix"), "{message}");
+            }
+            other => panic!("expected Error::Usage for {prefix:?}, got {other:?}"),
+        }
+    }
+    std::fs::write(dir.join(CONFIG_FILE), "schema_version: 1\nprefix: pi-rex\n").expect("write");
+    assert_eq!(Config::load(&dir).expect("dashed prefix").prefix, "pi-rex");
+    let _ = std::fs::remove_dir_all(&dir);
 }

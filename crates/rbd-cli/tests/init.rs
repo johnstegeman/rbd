@@ -7,8 +7,10 @@
 //! in the recorded URL, is a unit test in `rbd-core`), I23 and I24 (leftover
 //! staging, a failing init, a lost rename), I25 (the deterministic root
 //! commit, two independent inits and a hostile user git config), I26, I27,
-//! T2, T3, T4, T5 and T6, plus an explicit prefix longer than 8 characters
-//! and staging cleanup that touches only `<store name>.tmp-*`, plus I37 (a user git config `url.insteadOf` rewrite honoured by `ls-remote` and `fetch`).
+//! T2, T3, T4, T5 and T6, plus the prefix matrix (dashed prefixes accepted, reserved,
+//! malformed and over-32-character prefixes refused, and a reserved prefix in
+//! `config.yaml` failing every command that opens the store) and staging cleanup
+//! that touches only `<store name>.tmp-*`, plus I37 (a user git config `url.insteadOf` rewrite honoured by `ls-remote` and `fetch`).
 
 mod common;
 
@@ -1110,7 +1112,20 @@ fn a_first_run_with_an_explicit_prefix_reports_the_flag_source() {
 
 #[test]
 fn t4_invalid_prefixes_are_usage_and_create_nothing() {
-    for (index, prefix) in ["a-b", "AB", "", "abc-", "has space"].iter().enumerate() {
+    for (index, prefix) in [
+        "gate",
+        "cmt",
+        "w",
+        "foo-w",
+        "AB",
+        "",
+        "abc-",
+        "has space",
+        "a--b",
+    ]
+    .iter()
+    .enumerate()
+    {
         let f = Fixture::new(&format!("t4-{index}")).expect("fixture");
         layout_a(&f).expect("layout");
         let run = run_in(&f, "A/sub", &["init", "--prefix", prefix]);
@@ -1133,6 +1148,59 @@ fn t4_invalid_prefixes_are_usage_and_create_nothing() {
         );
         assert_no_staging_in(&canonicalize(&f.path("A")));
     }
+}
+
+#[test]
+fn dashed_prefixes_are_accepted_and_create_the_store() {
+    for (index, prefix) in [
+        "pi-rex",
+        "my-proj",
+        "a-b-c",
+        "snow",
+        "show",
+        "gate-x",
+        "foo-w-bar",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let f = Fixture::new(&format!("dashed-{index}")).expect("fixture");
+        layout_a(&f).expect("layout");
+        let run = run_in(&f, "A/sub", &["init", "--prefix", prefix, "--json"]);
+        let data = run.data();
+        assert_eq!(data["prefix"], *prefix);
+        assert_eq!(data["prefix_source"], "flag");
+    }
+    let long = "a".repeat(33);
+    let f = Fixture::new("dashed-long").expect("fixture");
+    layout_a(&f).expect("layout");
+    let run = run_in(&f, "A/sub", &["init", "--prefix", &long]);
+    run.failed(2);
+    assert!(run.error_message().contains("invalid prefix"));
+}
+
+#[test]
+fn a_reserved_prefix_in_config_is_exit_2_on_open() {
+    let f = Fixture::new("reserved-config").expect("fixture");
+    layout_a(&f).expect("layout");
+    let init = run_in(&f, "A/sub", &["init", "--prefix", "pi-rex"]);
+    init.ok();
+    let config = f.path("A/.rbd/config.yaml");
+    std::fs::write(
+        &config,
+        "schema_version: 1\nprefix: gate\nremote: \"\"\nbranch: rbd-data\n",
+    )
+    .expect("write config");
+    let run = run_in(&f, "A/sub", &["ready"]);
+    run.failed(2);
+    assert!(
+        run.error_message().contains("invalid prefix"),
+        "{:?}",
+        run.stderr
+    );
+    let json = run_in(&f, "A/sub", &["ready", "--json"]);
+    json.failed(2);
+    assert_eq!(json.json()["error"]["code"], "usage");
 }
 
 #[test]

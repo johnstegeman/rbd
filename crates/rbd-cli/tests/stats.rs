@@ -136,7 +136,7 @@ fn seed_store(f: &Fixture) {
         rbd_core::dep_add(conn, "rbd-cccc", "blocks", "rbd-dddd", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-eeee", Some("owner review"), "human", "ada", AT)?;
         rbd_core::add_gate(conn, "rbd-ffff", None, "human", "ada", AT)?;
-        rbd_core::close_issue(conn, "rbd-ffff", Some("done"), AT)?;
+        rbd_core::close_issue_unchecked(conn, "rbd-ffff", Some("done"), AT)?;
         // A gate resolved to passed on an open issue: only `state = 'pending'`
         // counts in gates_pending, so this one is excluded too.
         let passed_gate = rbd_core::add_gate(conn, "rbd-aaaa", None, "human", "ada", AT)?;
@@ -305,7 +305,9 @@ fn closing_a_gated_issue_drops_gates_pending_and_reopen_restores_it() {
 
     // Closing the issue leaves the gate alone, but `stats` no longer counts
     // it: pending gates on closed issues are excluded (the `gate list` rule).
-    let closed = run_as(&f, &cwd, &["close", &id], "ada");
+    // A pending gate makes plain `close` refuse; `--force` closes the issue
+    // and leaves the gate pending (ADR 0016).
+    let closed = run_as(&f, &cwd, &["close", &id, "--force"], "ada");
     closed.ok();
     assert_eq!(
         pending_gates(&f, &cwd),

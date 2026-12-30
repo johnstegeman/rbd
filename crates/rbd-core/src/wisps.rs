@@ -2,7 +2,9 @@
 //! issues stored as `Wisp/<id>.md` notes in the vault's gitignored `Wisp/`
 //! folder. A wisp carries the Issue properties with the Wisp id shape
 //! `<prefix>-w-<hash>` and is standalone: no dependency edges, comments or
-//! gates. Wisps are never in `ready`, `blocked`, `list` or issue counts.
+//! gates. Wisps are never in `blocked` or issue counts, `list` and `ready`
+//! show them only when asked for (`ListFilter::include_wisps`), and `ready`
+//! keeps a closed wisp out.
 //!
 //! Every function here runs inside a connection handed over by
 //! [`crate::store::with_store_write`] or [`crate::store::with_store_read`];
@@ -17,11 +19,13 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::ids::{
-    generate_id, generate_wisp_id, random_nonce, structural_shape_reason, MIN_HASH_LEN,
+    generate_id, generate_wisp_id, parse_id, random_nonce, structural_shape_reason, wisp_suffix,
+    IdKind, MIN_HASH_LEN,
 };
 use crate::issues::{
     check_priority, check_type, create_note, list_of_strings, normalise_labels, opt_i64, opt_str,
-    params, run, text, validate_title, Digest, NewIssue, NewNote, DEFAULT_PRIORITY, DEFAULT_TYPE,
+    params, run, sorted_labels, text, validate_title, Digest, NewIssue, NewNote, DEFAULT_PRIORITY,
+    DEFAULT_TYPE,
 };
 use crate::time::parse_rfc3339_millis;
 
@@ -94,6 +98,9 @@ pub fn create_wisp(
     let priority = new.priority.unwrap_or(DEFAULT_PRIORITY);
     check_priority(priority)?;
     let labels = normalise_labels(new.labels.iter())?;
+    if !new.set_metadata.is_empty() {
+        return Err(Error::Usage("wisps have no metadata".to_string()));
+    }
 
     let existing = wisp_names(conn)?;
     let nonce = random_nonce();
@@ -130,30 +137,35 @@ pub fn create_wisp(
         assignee: None,
         parent: None,
         blocked_by: Vec::new(),
+        labels,
+        updated_at: now.to_string(),
+        wisp: false,
     })
 }
 
-/// List wisp digests in the same order as `list_issues` (priority, then
-/// `created_at`, then id). Closed wisps are excluded unless `all` is set.
-pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
+/// Every wisp as a listing row, closed ones included, as
+/// `(priority, created_at, digest)` in no particular order: the caller filters
+/// and sorts the whole listing. A row carries sorted labels and `updated_at`,
+/// and the `wisp: true` marker when `marked` is set (merged-listing rows); a
+/// wisp has no parent or blockers either way.
+pub(crate) fn wisp_listing_rows(
+    conn: &mut Connection,
+    marked: bool,
+) -> Result<Vec<(i64, String, Digest)>> {
     let rows = run(
         conn,
         "MATCH (w:Wisp) RETURN w.name, w.title, w.status, w.priority, w.type, w.assignee, \
-         w.created_at",
+         w.created_at, w.labels, w.updated_at",
         BTreeMap::new(),
     )?;
-    let mut picked: Vec<(i64, String, Digest)> = Vec::new();
+    let mut picked: Vec<(i64, String, Digest)> = Vec::with_capacity(rows.rows.len());
     for row in &rows.rows {
-        let status = row.get(2).and_then(opt_str).unwrap_or_default();
-        if !all && status == "closed" {
-            continue;
-        }
         let priority = row.get(3).and_then(opt_i64).unwrap_or(DEFAULT_PRIORITY);
         let created_at = row.get(6).and_then(opt_str).unwrap_or_default();
         let digest = Digest {
             id: row.first().and_then(opt_str).unwrap_or_default(),
             title: row.get(1).and_then(opt_str).unwrap_or_default(),
-            status,
+            status: row.get(2).and_then(opt_str).unwrap_or_default(),
             priority,
             type_: row
                 .get(4)
@@ -162,14 +174,34 @@ pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
             assignee: row.get(5).and_then(opt_str),
             parent: None,
             blocked_by: Vec::new(),
+            labels: sorted_labels(row, 7),
+            updated_at: row.get(8).and_then(opt_str).unwrap_or_default(),
+            wisp: marked,
         };
         picked.push((priority, created_at, digest));
     }
-    picked.sort_by(|a, b| {
+    Ok(picked)
+}
+
+/// Sort listing rows into the one deterministic order every listing uses:
+/// priority, then `created_at`, then id.
+pub(crate) fn sort_rows(rows: &mut [(i64, String, Digest)]) {
+    rows.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.id.cmp(&b.2.id))
     });
+}
+
+/// List wisp digests in the same order as `list_issues` (priority, then
+/// `created_at`, then id). Closed wisps are excluded unless `all` is set. The
+/// rows keep the `wisp list` shape: wisps by construction, so no `wisp` marker.
+pub fn list_wisps(conn: &mut Connection, all: bool) -> Result<Vec<Digest>> {
+    let mut picked = wisp_listing_rows(conn, false)?;
+    if !all {
+        picked.retain(|(_, _, digest)| digest.status != "closed");
+    }
+    sort_rows(&mut picked);
     Ok(picked.into_iter().map(|(_, _, digest)| digest).collect())
 }
 
@@ -401,9 +433,17 @@ pub fn wisp_gc(
 /// an unambiguous match resolving (several matches are exit 6 naming the
 /// candidates; no match is exit 3). A bare hash is not a valid wisp reference
 /// (exit 6).
-pub(crate) fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Result<String> {
+pub fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Result<String> {
     let ids = wisp_names(conn)?;
     resolve_wisp_id_in(&ids, input, prefix)
+}
+
+/// True when `input` can name a wisp at all: a full `<prefix>-w-<hash>` id, or
+/// the `w-<hash>`, `-w-<hash>` and `<partial>-w-<hash>` abbreviation forms.
+/// Anything else is an issue id to [`resolve_wisp_id`], which refuses it as
+/// not a wisp id.
+pub(crate) fn is_wisp_reference(input: &str) -> bool {
+    wisp_suffix(&input.to_ascii_lowercase()).is_some()
 }
 
 fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Result<String> {
@@ -415,12 +455,13 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Resu
         // A full-id-shaped argument with the store's own prefix matches
         // exactly or not at all; a dash-truncated prefix is a suffix
         // abbreviation and falls through below.
-        let prefix_part = needle.rsplit_once("-w-").map(|(head, _)| head);
-        if prefix_part == Some(prefix) {
-            return Err(Error::NotFound(format!("wisp {input} not found")));
+        if let Ok(shape) = parse_id(&needle) {
+            if shape.kind == IdKind::Wisp && shape.prefix == prefix {
+                return Err(Error::NotFound(format!("wisp {input} not found")));
+            }
         }
     }
-    let Some((prefix_part, hash_needle)) = wisp_suffix_parts(&needle) else {
+    let Some((prefix_part, hash_needle)) = wisp_suffix(&needle) else {
         return Err(Error::Validation(format!(
             "invalid wisp id {input:?}: a wisp id is <prefix>-w-<hash>; a bare hash is not valid (give the full id or a suffix with the `-w-` marker)"
         )));
@@ -448,28 +489,20 @@ fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Resu
     }
 }
 
-/// The prefix part and hash abbreviation of a wisp-id suffix: `-w-<hash>`
-/// and `w-<hash>` carry an empty prefix part; `<prefix>-w-<hash>` carries the
-/// given prefix part (a full-id-shaped argument with the store's own prefix
-/// never reaches this, because it is matched exactly first).
-fn wisp_suffix_parts(needle: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = needle.strip_prefix("w-") {
-        return Some(("", rest));
-    }
-    needle.rsplit_once("-w-")
-}
-
 /// True when `id` (`<prefix>-w-<hash>`) matches the parsed suffix: the prefix
 /// part is empty or a suffix of the id's prefix, and the hash starts with the
 /// abbreviation.
 fn wisp_matches(id: &str, prefix_part: &str, hash_needle: &str) -> bool {
-    let Some((id_prefix, hash)) = id.rsplit_once("-w-") else {
+    let Ok(shape) = parse_id(id) else {
         return false;
     };
-    if !prefix_part.is_empty() && !id_prefix.ends_with(prefix_part) {
+    if shape.kind != IdKind::Wisp {
         return false;
     }
-    hash.starts_with(hash_needle)
+    if !prefix_part.is_empty() && !shape.prefix.ends_with(prefix_part) {
+        return false;
+    }
+    shape.hash.starts_with(hash_needle)
 }
 
 fn wisp_names(conn: &mut Connection) -> Result<BTreeSet<String>> {
@@ -506,7 +539,8 @@ fn read_wisp_status(conn: &mut Connection, id: &str) -> Result<String> {
 fn read_wisp_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
     let rows = run(
         conn,
-        "MATCH (w:Wisp {name: $id}) RETURN w.title, w.status, w.priority, w.type, w.assignee",
+        "MATCH (w:Wisp {name: $id}) RETURN w.title, w.status, w.priority, w.type, w.assignee, \
+         w.labels, w.updated_at",
         params(&[("id", text(id))]),
     )?;
     let row = rows
@@ -525,6 +559,9 @@ fn read_wisp_digest(conn: &mut Connection, id: &str) -> Result<Digest> {
         assignee: row.get(4).and_then(opt_str),
         parent: None,
         blocked_by: Vec::new(),
+        labels: sorted_labels(row, 5),
+        updated_at: row.get(6).and_then(opt_str).unwrap_or_default(),
+        wisp: false,
     })
 }
 
@@ -612,5 +649,25 @@ mod tests {
         // No match is exit 3.
         let err = resolve_wisp_id_in(&store, "w-qqqq", "rbd").unwrap_err();
         assert_eq!(err.exit_code(), 3, "{err:?}");
+    }
+
+    #[test]
+    fn a_dashed_store_prefix_resolves_its_wisp_suffixes() {
+        let store = ids(&["pi-rex-w-abd1", "pi-rex-w-abd2"]);
+        assert_eq!(
+            resolve_wisp_id_in(&store, "rex-w-abd1", "pi-rex").unwrap(),
+            "pi-rex-w-abd1"
+        );
+        assert_eq!(
+            resolve_wisp_id_in(&store, "pi-rex-w-abd2", "pi-rex").unwrap(),
+            "pi-rex-w-abd2"
+        );
+        // A full wisp id of the store's own prefix that is not there is a
+        // not-found refusal, as in the `rbd` cases.
+        let err = resolve_wisp_id_in(&store, "pi-rex-w-zzzz", "pi-rex").unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+        // A hash below the minting floor is refused the same way.
+        let err = resolve_wisp_id_in(&store, "pi-rex-w-ab", "pi-rex").unwrap_err();
+        assert_eq!(err.exit_code(), 6, "{err:?}");
     }
 }

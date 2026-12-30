@@ -59,19 +59,25 @@ pub struct BlockedIssue {
     pub reasons: Vec<Reason>,
 }
 
-/// The open issues with no reason, in `list` order, `limit` applied after
-/// ordering. No default limit.
-pub fn ready_issues(conn: &mut Connection, limit: Option<usize>) -> Result<Vec<Digest>> {
+/// The open issues with no reason, in `list` order, `filter.limit` applied
+/// after the blocked rows are dropped. The filter's `status` and `all` are
+/// forced to open issues (`blocked_issues` keeps its own open-only listing);
+/// every other field — labels, type, assignee, priority, `include_wisps` —
+/// applies. A wisp never has a reason, so with `include_wisps` an open wisp
+/// stays in and a closed one is dropped by the open status.
+pub fn ready_issues(conn: &mut Connection, filter: &ListFilter) -> Result<Vec<Digest>> {
     let reasons = reasons_map(conn)?;
     let mut digests = list_issues(
         conn,
         &ListFilter {
             status: Some("open".to_string()),
-            ..ListFilter::default()
+            all: false,
+            limit: None,
+            ..filter.clone()
         },
     )?;
     digests.retain(|digest| !reasons.contains_key(&digest.id));
-    if let Some(limit) = limit {
+    if let Some(limit) = filter.limit {
         digests.truncate(limit);
     }
     Ok(digests)

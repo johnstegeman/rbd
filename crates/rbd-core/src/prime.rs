@@ -131,7 +131,7 @@ pub fn prime(
     workspace: &PrimeWorkspace,
     actor: &str,
 ) -> Result<PrimeOutput> {
-    let ready_all = ready_issues(conn, None)?;
+    let ready_all = ready_issues(conn, &ListFilter::default())?;
     let blocked = blocked_issues(conn)?;
     let in_progress = list_issues(
         conn,
@@ -462,6 +462,9 @@ mod tests {
             assignee: None,
             parent: None,
             blocked_by: Vec::new(),
+            labels: Vec::new(),
+            updated_at: "2026-12-22T17:52:01.123Z".to_string(),
+            wisp: false,
         }
     }
 

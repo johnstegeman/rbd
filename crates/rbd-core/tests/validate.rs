@@ -687,6 +687,24 @@ fn bd_store(tag: &str) -> (PathBuf, PathBuf) {
     (outcome.store, outcome.data)
 }
 
+/// A fresh store created by `rbd init` with prefix `pi-rex`.
+fn dashed_store(tag: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("rbd-validate-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).expect("create the project directory");
+    let outcome = init_store(&InitOptions {
+        cwd: project,
+        dir_flag: None,
+        env_dir: None,
+        prefix: Some("pi-rex".to_string()),
+        remote: None,
+        local: true,
+    })
+    .expect("init a dashed-prefix store");
+    (outcome.store, outcome.data)
+}
+
 #[test]
 fn a_three_character_hash_is_not_a_bad_id() {
     // ADR 0014: validation accepts a 3-character hash for an existing id, so a
@@ -754,6 +772,64 @@ fn a_two_character_hash_is_still_a_bad_id() {
         notes.message.contains("Issue/bd-aa.md"),
         "the notes error names the bad id: {}",
         notes.message
+    );
+    let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
+}
+
+#[test]
+fn a_dashed_prefix_validates_issue_and_wisp_ids() {
+    let (store, data) = dashed_store("dashed-valid");
+    seed(&data, |conn| {
+        create_node(conn, "Issue", "pi-rex-8qpl", &[]);
+        create_node(conn, "Wisp", "pi-rex-w-8qpl", &[]);
+    });
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "pi-rex", ACTOR, AT, &BTreeSet::new())
+    })
+    .expect("validate");
+    assert!(
+        records.iter().all(|record| record.kind != "bad_id"),
+        "{records:?}"
+    );
+    assert!(records.is_empty(), "{records:?}");
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, AT).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
+}
+
+#[test]
+fn a_dashed_prefix_reports_foreign_and_wrong_shape_ids() {
+    let (store, data) = dashed_store("dashed-bad");
+    seed(&data, |conn| {
+        create_node(conn, "Issue", "pi-8qpl", &[]);
+        create_node(conn, "Issue", "gate-12345678", &[]);
+    });
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "pi-rex", ACTOR, AT, &BTreeSet::new())
+    })
+    .expect("validate");
+    assert_eq!(kinds(&records), vec!["bad_id", "bad_id"], "{records:?}");
+    let by_id = |id: &str| {
+        records
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap_or_else(|| panic!("no record for {id}: {records:?}"))
+    };
+    assert!(
+        by_id("Issue/pi-8qpl.md")
+            .detail
+            .to_string()
+            .contains("the prefix is not the store's prefix"),
+        "{:?}",
+        records
+    );
+    assert!(
+        by_id("Issue/gate-12345678.md")
+            .detail
+            .to_string()
+            .contains("a Gate id"),
+        "{:?}",
+        records
     );
     let _ = std::fs::remove_dir_all(store.parent().expect("store root"));
 }

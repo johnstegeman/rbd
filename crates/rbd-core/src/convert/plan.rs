@@ -6,8 +6,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ids::{
-    domain_digest_suffix, hash_length, label_shape_reason, MAX_ID_LEN, PADDED_BASE36_LEN,
-    SHORT_ID_LEN,
+    domain_digest_suffix, hash_length, label_shape_reason, report_prefix, MAX_ID_LEN,
+    PADDED_BASE36_LEN, SHORT_ID_LEN,
 };
 use crate::issues::DEFAULT_PRIORITY;
 use crate::memories::{derive_key, is_valid_key, truncate_key, MAX_MEMORY_BYTES, SUFFIX_BASE_LEN};
@@ -378,15 +378,6 @@ pub struct ConversionOutcome {
     pub blocked: bool,
 }
 
-/// The prefix part of a bd id: everything before the first `-`, or the whole
-/// id when it has none.
-fn id_prefix(id: &str) -> &str {
-    match id.split_once('-') {
-        Some((prefix, _)) => prefix,
-        None => id,
-    }
-}
-
 /// The mutable state of one planning pass over the export records.
 struct Planner<'a> {
     prefix: &'a str,
@@ -548,10 +539,10 @@ impl Planner<'_> {
     /// An Issue-classified record: preflight, then a planned note unless the
     /// store already holds the id. Its comments are planned either way.
     fn issue(&mut self, issue: &BdIssue) {
-        self.prefixes.insert(id_prefix(&issue.id).to_string());
+        self.prefixes.insert(report_prefix(&issue.id).to_string());
         let mut problems = Vec::new();
         if let Some(reason) = label_shape_reason("Issue", &issue.id, self.prefix) {
-            let export_prefix = id_prefix(&issue.id);
+            let export_prefix = report_prefix(&issue.id);
             problems.push(Problem {
                 code: "bad_id",
                 id: issue.id.clone(),
@@ -1959,6 +1950,42 @@ mod tests {
         assert_eq!(outcome.report.source.prefixes, vec!["bd".to_string()]);
         assert_eq!(outcome.report.source.records, 6);
         assert_eq!(outcome.report.source.kind, "");
+    }
+
+    #[test]
+    fn a_dashed_store_prefix_keeps_matching_bd_ids() {
+        let records = [record("pi-rex-8qpl", &[("title", s("T"))])];
+        let outcome = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.report.source.prefixes, vec!["pi-rex".to_string()]);
+        assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.notes[0].id, "pi-rex-8qpl");
+    }
+
+    #[test]
+    fn a_dashed_bd_prefix_against_another_store_prefix_reports_that_prefix() {
+        let records = [record("pi-rex-8qpl", &[("title", s("T"))])];
+        let outcome = plan(&records, &StoreState::default(), "pi", false);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_id");
+        assert!(
+            outcome.report.problems[0].detail.contains("\"pi-rex\""),
+            "{}",
+            outcome.report.problems[0].detail
+        );
+        assert_eq!(outcome.report.source.prefixes, vec!["pi-rex".to_string()]);
+    }
+
+    #[test]
+    fn an_unparseable_bd_id_keeps_the_textual_prefix_for_the_report() {
+        let records = [record("x_y-1", &[("title", s("T"))])];
+        let outcome = plan(&records, &StoreState::default(), "bd", false);
+        assert_eq!(outcome.report.source.prefixes, vec!["x_y".to_string()]);
+        assert_eq!(outcome.report.problems[0].code, "bad_id");
     }
 
     #[test]

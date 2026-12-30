@@ -45,7 +45,7 @@ rbd convert-from-bd [--from <file|->] [--bd-dir <path>] [--dry-run] [--skip-inva
 - `--skip-invalid`: see section 3.
 - `--report <path>`: also writes the full report (JSON) to the path; the path must not exist.
 - The command is available in the CLI only. It is not an MCP tool (a migration is a human action).
-- The store is resolved as for every other command. A missing store is exit 3 (`rbd init` first). The store's `config.yaml` prefix decides which bd ids are valid (section 3).
+- The store is resolved as for every other command. A missing store is exit 3 (`rbd init` first). The store's `config.yaml` prefix decides which bd ids are valid (section 3) under the ADR 0017 prefix rule (dashed prefixes are allowed).
 
 Output (text): the counts block of section 8, then one line per problem class with the first five ids and `(+n more)`. `--json`: the envelope with `data` set to the report object of section 8. When preflight fails (exit 6) the report is still printed — with `--json`, a success envelope carrying the report, as `rbd doctor` does — and `--report` is still written; nothing is written to the store.
 

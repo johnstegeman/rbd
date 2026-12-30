@@ -13,6 +13,7 @@ use crate::comments::all_comments;
 use crate::error::{Error, Result};
 use crate::gates::all_gates;
 use crate::issues::{list_of_strings, opt_i64, opt_str, run, DEFAULT_PRIORITY, DEFAULT_TYPE};
+use crate::metadata;
 
 /// The deps name of an exported edge label, or `None` for an edge that is not
 /// a dependency (`GATES` and `ON` are not exported as dependencies).
@@ -87,6 +88,7 @@ struct IssueLine {
     closed_at: Option<String>,
     close_reason: Option<String>,
     labels: Vec<String>,
+    metadata: BTreeMap<String, String>,
     external_ref: Option<String>,
     claimed_by: Option<String>,
     claimed_at: Option<String>,
@@ -118,6 +120,7 @@ struct GateLine {
     checked_at: Option<String>,
     created_at: Option<String>,
     created_by: Option<String>,
+    metadata: BTreeMap<String, String>,
 }
 
 /// One comment line.
@@ -232,6 +235,7 @@ pub fn export_lines(conn: &mut Connection, include_wisps: bool) -> Result<Vec<St
             checked_at: gate.checked_at,
             created_at: gate.created_at,
             created_by: gate.created_by,
+            metadata: gate.metadata,
         })
         .collect();
     gates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -294,7 +298,7 @@ fn issue_lines(conn: &mut Connection, label: &str, kind: &'static str) -> Result
         "MATCH (n:{label}) RETURN n.name, n.title, n.description, n.design, n.acceptance, \
          n.notes, n.status, n.priority, n.type, n.assignee, n.created_at, n.created_by, \
          n.updated_at, n.closed_at, n.close_reason, n.labels, n.external_ref, n.claimed_by, \
-         n.claimed_at"
+         n.claimed_at, properties(n)"
     );
     let rows = run(conn, &query, BTreeMap::new())?;
     Ok(rows
@@ -322,6 +326,10 @@ fn issue_lines(conn: &mut Connection, label: &str, kind: &'static str) -> Result
                 closed_at: row.get(13).and_then(opt_str),
                 close_reason: row.get(14).and_then(opt_str),
                 labels: row.get(15).map(list_of_strings).unwrap_or_default(),
+                metadata: row
+                    .get(19)
+                    .map(metadata::from_properties)
+                    .unwrap_or_default(),
                 external_ref: row.get(16).and_then(opt_str),
                 claimed_by: row.get(17).and_then(opt_str),
                 claimed_at: row.get(18).and_then(opt_str),

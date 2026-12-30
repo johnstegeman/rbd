@@ -332,6 +332,25 @@ pub fn create_issue(f: &Fixture, cwd: &Path, title: &str, actor: &str) -> String
         .to_string()
 }
 
+/// Create an issue in `cwd` as `actor` with extra `create` flags (for example
+/// `--set-metadata k=v`) and return its id.
+pub fn create_with_metadata(
+    f: &Fixture,
+    cwd: &Path,
+    title: &str,
+    flags: &[&str],
+    actor: &str,
+) -> String {
+    let mut args = vec!["--json", "create", title];
+    args.extend_from_slice(flags);
+    let run = run_as(f, cwd, &args, actor);
+    run.ok();
+    run.json()["data"]["id"]
+        .as_str()
+        .expect("the created issue id")
+        .to_string()
+}
+
 /// `rbd show <id> --json` in `cwd`: the issue's data object.
 pub fn show(f: &Fixture, cwd: &Path, id: &str) -> serde_json::Value {
     let args = vec!["--json".to_string(), "show".to_string(), id.to_string()];

@@ -6,8 +6,49 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The issue write path (ADR 0016): `rbd close` refuses an issue held by an open `BLOCKS`
+  blocker or a pending gate (exit 4, `error.code` `blocked`, `details` naming `closed` and
+  `refused`), and `--force` skips the check and leaves the gates pending; `close` and
+  `reopen` take several ids in one transaction. Issue types widen to `task`, `bug`, `feature`,
+  `epic`, `chore`, `decision`, `spike` and `story` (an unknown type is exit 2). Issues and
+  gates carry a flat string metadata map through `--set-metadata k=v` and `--remove-metadata k`
+  on `create`/`update`, stored as `meta.<key>` properties and returned as `metadata` in
+  `show`, `export` and the gate rows (`gate add`, `gate list` and `gate resolve`); `doctor`
+  gains a non-fixable `metadata` check warning over 256 keys.
+  An `update` carrying only metadata flags succeeds on a closed issue (status, `closed_at` and
+  `close_reason` stay as they are; a no-op metadata call still moves nothing); any other field on
+  a closed issue is still exit 4, and metadata given alongside one writes nothing.
+  The MCP `close` and `reopen` tools take `ids[]`, `close` takes `force` and `confirm`, and
+  `create` takes `set_metadata` and `update` takes `set_metadata` and `remove_metadata`.
+- `rbd list` and `rbd ready` take repeatable `--label` (every value required; a comma
+  inside a value is AND shorthand) and `--label-any` (at least one; a comma inside a value
+  splits it), and `--include-wisps` (hidden alias `--include-ephemeral`) merges local-only
+  wisp rows into the same listing and sort order, marked `wisp: true`, with every filter
+  applied to them. An empty label is exit 2; no match is an empty list, exit 0. The MCP
+  `list` and `ready` tools take the same `label`, `label_any` and `include_wisps`
+  parameters (ADR 0015).
+- `list`, `ready` and `blocked` digests carry `labels` (sorted, `[]` when none) and
+  `updated_at`; the `--json` data of the other commands carry them too: `create`, `update`,
+  `close`, `reopen`, `claim`, `release`, `wisp create`, `wisp close` and `wisp list`, plus
+  the rows inside `prime --json` (ADR 0015).
+- `rbd where --help` states that `claim` refuses an unknown actor while other writes accept
+  one; `where` output is unchanged.
+- Dashed id prefixes (ADR 0017): a store prefix is one or more `[a-z0-9]+` segments joined by
+  single dashes, at most 32 characters (`pi-rex`, `my-proj`, `a-b-c`). The whole prefixes `gate`
+  and `cmt`, and any prefix whose last segment is `w`, are reserved. One shared id splitter
+  parses every id from the right, so no id parses as two kinds; existing single-segment stores
+  and ids are unchanged (no `schema_version` bump), except an id of the old permissive shape
+  whose text after the prefix carries another dash — `my-proj-8qpl` in a store with prefix `my`
+  — which is now a `bad_id` (the parsed prefix is `my-proj`).
+
 ### Changed
 
+- `rbd close --json` data changes from a bare digest to
+  `{"closed": [...], "refused": [...], "warnings": [...]}` (and `rbd reopen --json` to
+  `{"reopened": [...], "refused": [...]}`); a refused batch exits 4 with `details`. The
+  initial MCP `tools/list` is 8,940 characters (8,171 before).
 - `mise run test` runs the suite under `cargo-nextest` (pinned in `mise.toml` and `mise.lock`),
   so test binaries run in parallel; the full suite takes about 2m20s locally instead of 4m.
 - The dev/test Cargo profile carries line-table debug info only, cutting compile, link and
@@ -17,6 +58,11 @@ All notable changes to rbd are recorded in this file. The format is based on
   pull-request label, with the Cargo registry and `target/` cached per job and
   `CARGO_INCREMENTAL=0`. The macOS jobs use `macos-15-intel`, because GitHub's arm64 macOS pool
   is often at capacity. The release workflow also caches Cargo per OS.
+- The store prefix is validated against ADR 0017's full rule on every store open: one or more
+  `[a-z0-9]+` segments joined by single dashes, at most 32 characters, and not reserved. Every
+  prefix refusal (grammar, over 32 characters, reserved) is exit 2 with a message naming the
+  rule; previously any `[a-z0-9]+` prefix of any length was accepted, so a long explicit prefix
+  is no longer accepted.
 
 ## [0.2.0] - 2026-12-29
 

@@ -9,18 +9,18 @@ use std::process::ExitCode;
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
 use rbd_core::{
-    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issue, close_wisp,
+    add_comment, add_gate, blocked_issues, claim_issue, clear_conflicts, close_issues, close_wisp,
     convert_from_bd, create_issue, create_wisp, delete_wisp, dep_add, dep_list, dep_remove, doctor,
     doctor_conflicts, doctor_timed, export_lines, forget, git_user_name, init_store, list_comments,
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
-    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issue, resolve_actor,
+    promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_issue, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
-    ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
-    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
-    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
+    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
+    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace,
+    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
+    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -54,10 +54,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Show which store rbd resolves from this directory.
+    #[command(
+        long_about = "Show which store rbd resolves from this directory. Claim refuses an unknown actor while other writes accept one."
+    )]
     Where,
     /// Create a store for this directory; a rerun writes nothing.
     Init {
-        /// The issue id prefix (lowercase ASCII letters and digits).
+        /// The issue id prefix: segments of lowercase ASCII letters and digits
+        /// joined by single dashes, at most 32 characters; `gate`, `cmt` and
+        /// any prefix whose last segment is `w` are reserved; any refusal is
+        /// exit 2.
         #[arg(long, value_name = "PREFIX")]
         prefix: Option<String>,
         /// The git remote URL for the data branch (default: the project
@@ -72,8 +78,12 @@ enum Command {
     Create {
         /// The issue title.
         title: String,
-        /// The issue type: task, bug, feature, epic or chore.
-        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        #[arg(
+            short = 't',
+            long = "type",
+            value_name = "TYPE",
+            help = format!("The issue type: {}.", rbd_core::types_help())
+        )]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
         #[arg(short = 'p', long, value_name = "N")]
@@ -99,6 +109,10 @@ enum Command {
         /// An external reference (an issue tracker URL or key).
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
+        /// Set a metadata entry as K=V (repeatable; splits at the first `=`);
+        /// an empty `K=` value is allowed.
+        #[arg(long = "set-metadata", value_name = "K=V")]
+        set_metadata: Vec<String>,
     },
     /// Show one issue in full.
     Show {
@@ -119,9 +133,8 @@ enum Command {
         /// Only issues assigned to this name.
         #[arg(long, value_name = "NAME")]
         assignee: Option<String>,
-        /// Only issues carrying this label.
-        #[arg(long, value_name = "LABEL")]
-        label: Option<String>,
+        #[command(flatten)]
+        label_filter: LabelFilterArgs,
         /// Only issues with this priority.
         #[arg(long, value_name = "N")]
         priority: Option<i64>,
@@ -164,19 +177,32 @@ enum Command {
         remove_labels: Vec<String>,
         #[arg(long = "external-ref", value_name = "REF")]
         external_ref: Option<String>,
+        /// Set a metadata entry as K=V (repeatable; splits at the first `=`);
+        /// a gate id accepts metadata flags only.
+        #[arg(long = "set-metadata", value_name = "K=V")]
+        set_metadata: Vec<String>,
+        /// Remove a metadata key (repeatable).
+        #[arg(long = "remove-metadata", value_name = "K")]
+        remove_metadata: Vec<String>,
     },
-    /// Close an issue (a closed issue is a no-op success).
+    /// Close one or more issues (a closed issue is a no-op success); blocked or
+    /// gate-held issues are refused unless --force is given.
     Close {
-        /// The issue id.
-        id: String,
-        /// Why the issue is closed.
+        /// The issue ids.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
+        /// Why the issues are closed.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
+        /// Close even when an issue is blocked or held by a pending gate.
+        #[arg(long)]
+        force: bool,
     },
-    /// Reopen a closed issue.
+    /// Reopen one or more closed issues.
     Reopen {
-        /// The issue id.
-        id: String,
+        /// The issue ids.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
     },
     /// Claim an open, ready issue for this actor.
     Claim {
@@ -213,6 +239,8 @@ enum Command {
     },
     /// List the open issues that are ready to pick up.
     Ready {
+        #[command(flatten)]
+        label_filter: LabelFilterArgs,
         /// Stop after this many issues.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
@@ -325,6 +353,22 @@ enum Command {
     },
 }
 
+/// The label filter flags `list` and `ready` share.
+#[derive(clap::Args)]
+struct LabelFilterArgs {
+    /// Only issues carrying every one of these labels (repeatable; a comma
+    /// inside one value is AND shorthand).
+    #[arg(long = "label", value_name = "LABEL")]
+    label: Vec<String>,
+    /// Only issues carrying at least one of these labels (repeatable; a
+    /// comma inside one value splits it).
+    #[arg(long = "label-any", value_name = "LABEL")]
+    label_any: Vec<String>,
+    /// Merge local-only wisp rows into the listing.
+    #[arg(long = "include-wisps", alias = "include-ephemeral")]
+    include_wisps: bool,
+}
+
 #[derive(Subcommand)]
 enum DepCommand {
     /// Add an edge from one issue to another.
@@ -400,8 +444,12 @@ enum WispCommand {
     Create {
         /// The wisp title.
         title: String,
-        /// The wisp type: task, bug, feature, epic or chore.
-        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        #[arg(
+            short = 't',
+            long = "type",
+            value_name = "TYPE",
+            help = format!("The wisp type: {}.", rbd_core::types_help())
+        )]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
         #[arg(short = 'p', long, value_name = "N")]
@@ -496,6 +544,7 @@ fn run() -> Result<u8, Error> {
             parent,
             labels,
             external_ref,
+            set_metadata,
         }) => cmd_create(
             &cli,
             NewIssue {
@@ -509,6 +558,7 @@ fn run() -> Result<u8, Error> {
                 parent: parent.clone(),
                 labels: labels.clone(),
                 external_ref: external_ref.clone(),
+                set_metadata: parse_metadata_flags(set_metadata)?,
             },
         ),
         Some(Command::Show { id, comments }) => cmd_show(&cli, id, *comments),
@@ -516,7 +566,7 @@ fn run() -> Result<u8, Error> {
             status,
             type_,
             assignee,
-            label,
+            label_filter,
             priority,
             all,
             limit,
@@ -526,9 +576,11 @@ fn run() -> Result<u8, Error> {
                 status: status.clone(),
                 type_: type_.clone(),
                 assignee: assignee.clone(),
-                label: label.clone(),
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
                 priority: *priority,
                 all: *all,
+                include_wisps: label_filter.include_wisps,
                 limit: *limit,
             },
         ),
@@ -546,6 +598,8 @@ fn run() -> Result<u8, Error> {
             add_labels,
             remove_labels,
             external_ref,
+            set_metadata,
+            remove_metadata,
         }) => cmd_update(
             &cli,
             IssueUpdate {
@@ -562,10 +616,12 @@ fn run() -> Result<u8, Error> {
                 add_labels: add_labels.clone(),
                 remove_labels: remove_labels.clone(),
                 external_ref: external_ref.clone(),
+                set_metadata: parse_metadata_flags(set_metadata)?,
+                remove_metadata: remove_metadata.clone(),
             },
         ),
-        Some(Command::Close { id, reason }) => cmd_close(&cli, id, reason.clone()),
-        Some(Command::Reopen { id }) => cmd_reopen(&cli, id),
+        Some(Command::Close { ids, reason, force }) => cmd_close(&cli, ids, reason.clone(), *force),
+        Some(Command::Reopen { ids }) => cmd_reopen(&cli, ids),
         Some(Command::Claim { id }) => cmd_claim(&cli, id),
         Some(Command::Release { id, force }) => cmd_release(&cli, id, *force),
         Some(Command::Dep { command }) => match command {
@@ -609,6 +665,7 @@ fn run() -> Result<u8, Error> {
                     parent: None,
                     labels: labels.clone(),
                     external_ref: None,
+                    set_metadata: Vec::new(),
                 },
             ),
             WispCommand::List { all } => cmd_wisp_list(&cli, *all),
@@ -622,7 +679,19 @@ fn run() -> Result<u8, Error> {
                 force,
             } => cmd_wisp_gc(&cli, age, *abandoned, *force),
         },
-        Some(Command::Ready { limit }) => cmd_ready(&cli, *limit),
+        Some(Command::Ready {
+            label_filter,
+            limit,
+        }) => cmd_ready(
+            &cli,
+            ListFilter {
+                labels: label_filter.label.clone(),
+                label_any: label_filter.label_any.clone(),
+                include_wisps: label_filter.include_wisps,
+                limit: *limit,
+                ..ListFilter::default()
+            },
+        ),
         Some(Command::Blocked) => cmd_blocked(&cli),
         Some(Command::Remember { text, key }) => cmd_remember(&cli, text, key.as_deref()),
         Some(Command::Recall { key }) => cmd_recall(&cli, key),
@@ -903,45 +972,128 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     Ok(0)
 }
 
-/// `rbd update`: one transaction.
+/// One `--set-metadata K=V` flag: split at the first `=` so the value may
+/// contain `=`; no `=` is a usage error (exit 2). The value may be empty.
+fn parse_metadata_flag(raw: &str) -> Result<(String, String), Error> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(Error::Usage("--set-metadata needs K=V".to_string()));
+    };
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Parse every `--set-metadata K=V` flag of one call.
+fn parse_metadata_flags(raw: &[String]) -> Result<Vec<(String, String)>, Error> {
+    raw.iter()
+        .map(|flag| parse_metadata_flag(flag.as_str()))
+        .collect()
+}
+
+/// `rbd update`: one transaction, routed by id shape in `rbd-core`
+/// ([`update_routed`]). A gate id accepts metadata flags only and returns the
+/// gate row; a wisp id refuses metadata flags; any other id is an issue and
+/// returns its digest.
 fn cmd_update(cli: &Cli, update: IssueUpdate) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| update_issue(conn, &update, &now))?;
-    if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
-        println!("updated {}", digest.id);
+    let outcome = with_store_write(&where_out.data, |conn| {
+        update_routed(conn, &update, &where_out.prefix, &now)
+    })?;
+    match &outcome {
+        UpdateOutcome::Issue(digest) => {
+            if cli.json {
+                println!("{}", Envelope::success(digest).to_json());
+            } else {
+                println!("updated {}", digest.id);
+            }
+        }
+        UpdateOutcome::Gate(gate) => {
+            if cli.json {
+                println!("{}", Envelope::success(gate).to_json());
+            } else {
+                println!("updated {}", gate.id);
+            }
+        }
     }
     Ok(0)
 }
 
-/// `rbd close`: one transaction; closing a closed issue writes nothing.
-fn cmd_close(cli: &Cli, id: &str, reason: Option<String>) -> Result<u8, Error> {
+/// `rbd close`: one transaction, best effort. With no refusal the `--json`
+/// data is the batch (`closed` digests, `refused`, `warnings`); with a refusal
+/// it prints the exit-4 `blocked` envelope carrying the details (the closed
+/// ids sorted, the refusals in argument order).
+fn cmd_close(cli: &Cli, ids: &[String], reason: Option<String>, force: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| {
-        close_issue(conn, id, reason.as_deref(), &now)
+    let batch = with_store_write(&where_out.data, |conn| {
+        close_issues(conn, ids, reason.as_deref(), force, &now)
     })?;
     if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
+        return match batch.into_result() {
+            Ok(batch) => {
+                println!("{}", Envelope::success(&batch).to_json());
+                Ok(0)
+            }
+            Err(err) => {
+                println!("{}", Envelope::failure(&err).to_json());
+                Ok(err.exit_code())
+            }
+        };
+    }
+    for digest in &batch.closed {
         println!("closed {}", digest.id);
     }
-    Ok(0)
+    for warning in &batch.warnings {
+        eprintln!("warning: {}", close_warning_line(warning));
+    }
+    if batch.refused.is_empty() {
+        return Ok(0);
+    }
+    for refusal in &batch.refused {
+        eprintln!("error: {}", refusal.message());
+    }
+    Ok(4)
 }
 
-/// `rbd reopen`: one transaction.
-fn cmd_reopen(cli: &Cli, id: &str) -> Result<u8, Error> {
+/// The text form of a close warning: which issue closed and the open children
+/// it left behind.
+fn close_warning_line(warning: &CloseWarning) -> String {
+    format!(
+        "{} has open children: [{}]",
+        warning.id,
+        warning.children.join(" ")
+    )
+}
+
+/// `rbd reopen`: one transaction, best effort. With no refusal the `--json`
+/// data is the batch (`reopened` digests, `refused`); with a refusal it prints
+/// the exit-4 `conflict` envelope carrying the details (the reopened ids
+/// sorted, the refusals in argument order).
+fn cmd_reopen(cli: &Cli, ids: &[String]) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
-    let digest = with_store_write(&where_out.data, |conn| reopen_issue(conn, id, &now))?;
+    let batch = with_store_write(&where_out.data, |conn| reopen_issues(conn, ids, &now))?;
     if cli.json {
-        println!("{}", Envelope::success(&digest).to_json());
-    } else {
+        return match batch.into_result() {
+            Ok(batch) => {
+                println!("{}", Envelope::success(&batch).to_json());
+                Ok(0)
+            }
+            Err(err) => {
+                println!("{}", Envelope::failure(&err).to_json());
+                Ok(err.exit_code())
+            }
+        };
+    }
+    for digest in &batch.reopened {
         println!("reopened {}", digest.id);
     }
-    Ok(0)
+    if batch.refused.is_empty() {
+        return Ok(0);
+    }
+    for refusal in &batch.refused {
+        eprintln!("error: {}", refusal.message());
+    }
+    Ok(4)
 }
 
 /// `rbd claim`: one transaction under the exclusive lock. `--json` data is the
@@ -1026,9 +1178,9 @@ fn cmd_dep_list(cli: &Cli, id: &str) -> Result<u8, Error> {
 }
 
 /// `rbd ready`: open digests with no reason, in `list` order.
-fn cmd_ready(cli: &Cli, limit: Option<usize>) -> Result<u8, Error> {
+fn cmd_ready(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, limit))?;
+    let digests = with_store_read(&where_out.data, |conn| ready_issues(conn, &filter))?;
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {

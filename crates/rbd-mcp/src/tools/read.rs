@@ -9,12 +9,16 @@ use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::args::OneOrMany;
 use crate::tools::serialize;
 use crate::{args, paging, ServerState};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyArgs {
+    pub label: Option<OneOrMany>,
+    pub label_any: Option<OneOrMany>,
+    pub include_wisps: Option<bool>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }
@@ -31,9 +35,12 @@ pub struct BlockedArgs {
 pub struct ListArgs {
     pub status: Option<String>,
     #[serde(rename = "type")]
+    #[schemars(schema_with = "crate::tools::issue_type_schema")]
     pub r#type: Option<String>,
     pub assignee: Option<String>,
-    pub label: Option<String>,
+    pub label: Option<OneOrMany>,
+    pub label_any: Option<OneOrMany>,
+    pub include_wisps: Option<bool>,
     pub priority: Option<i64>,
     pub all: Option<bool>,
     pub limit: Option<i64>,
@@ -57,10 +64,29 @@ pub struct ContextArgs {
 #[serde(deny_unknown_fields)]
 pub struct StatsArgs {}
 
+/// The label filters of a read tool: each value may carry commas, which
+/// `rbd_core` splits and validates.
+fn label_filter(
+    label: Option<OneOrMany>,
+    label_any: Option<OneOrMany>,
+) -> (Vec<String>, Vec<String>) {
+    (
+        label.map(OneOrMany::values).unwrap_or_default(),
+        label_any.map(OneOrMany::values).unwrap_or_default(),
+    )
+}
+
 pub fn ready(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ReadyArgs = args::parse(value.as_object())?;
+    let (labels, label_any) = label_filter(args.label, args.label_any);
+    let filter = ListFilter {
+        labels,
+        label_any,
+        include_wisps: args.include_wisps.unwrap_or(false),
+        ..ListFilter::default()
+    };
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {
-        rbd_core::ready_issues(conn, None)
+        rbd_core::ready_issues(conn, &filter)
     })?;
     paging::page(items, args.limit, args.cursor.as_deref())
 }
@@ -73,13 +99,16 @@ pub fn blocked(state: &ServerState, value: serde_json::Value) -> Result<serde_js
 
 pub fn list(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: ListArgs = args::parse(value.as_object())?;
+    let (labels, label_any) = label_filter(args.label, args.label_any);
     let filter = ListFilter {
         status: args.status,
         type_: args.r#type,
         assignee: args.assignee,
-        label: args.label,
+        labels,
+        label_any,
         priority: args.priority,
         all: args.all.unwrap_or(false),
+        include_wisps: args.include_wisps.unwrap_or(false),
         limit: None,
     };
     let items = rbd_core::with_store_read(&state.workspace.data, |conn| {

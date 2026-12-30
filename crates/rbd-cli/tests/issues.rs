@@ -19,13 +19,17 @@ struct Project {
 
 impl Project {
     fn new(tag: &str) -> Project {
+        Project::new_with_prefix(tag, "rbd")
+    }
+
+    fn new_with_prefix(tag: &str, prefix: &str) -> Project {
         let root =
             std::env::temp_dir().join(format!("rbd-cli-issues-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("project");
         std::fs::create_dir_all(&dir).expect("create the project dir");
         let project = Project { root, dir };
-        let out = project.raw(&["init", "--local", "--prefix", "rbd"]);
+        let out = project.raw(&["init", "--local", "--prefix", prefix]);
         assert!(
             out.status.success(),
             "init failed: {}",
@@ -313,7 +317,7 @@ fn not_found_is_exit_3_and_bad_id_is_exit_6() {
     assert_eq!(value["error"]["code"], "not_found");
 
     let (code, value) =
-        project.fail_json(&["--actor", "tester", "create", "Bad type", "-t", "story"]);
+        project.fail_json(&["--actor", "tester", "create", "Bad type", "-t", "nonsense"]);
     assert_eq!(code, 2, "{value}");
     assert_eq!(value["error"]["code"], "usage");
 
@@ -405,7 +409,7 @@ fn id_resolution_follows_the_read_and_write_rules() {
         .unwrap()
         .contains("full id"));
     let value = project.ok_json(&["close", "aa11"]);
-    assert_eq!(value["data"]["status"], "closed");
+    assert_eq!(value["data"]["closed"][0]["status"], "closed");
     let (code, value) = project.fail_json(&["reopen", "a"]);
     assert_eq!(code, 3, "{value}");
     assert!(value["error"]["message"]
@@ -413,7 +417,7 @@ fn id_resolution_follows_the_read_and_write_rules() {
         .unwrap()
         .contains("full id"));
     let value = project.ok_json(&["reopen", "rbd-aa11"]);
-    assert_eq!(value["data"]["status"], "open");
+    assert_eq!(value["data"]["reopened"][0]["status"], "open");
 
     // create --parent follows the write rule too.
     let value = project.ok_json(&[
@@ -592,7 +596,7 @@ fn status_transitions_follow_the_rules() {
 
     // Closing sets status, closed_at, close_reason and updated_at.
     let closed = project.ok_json(&["close", &id, "--reason", "finished"]);
-    assert_eq!(closed["data"]["status"], "closed");
+    assert_eq!(closed["data"]["closed"][0]["status"], "closed");
     let after_close = project.ok_json(&["show", &id]);
     assert_eq!(after_close["data"]["status"], "closed");
     assert!(after_close["data"]["closed_at"].is_string());
@@ -609,7 +613,7 @@ fn status_transitions_follow_the_rules() {
 
     // Closing a closed issue is an idempotent no-op: updated_at untouched.
     let again = project.ok_json(&["close", &id, "--reason", "again"]);
-    assert_eq!(again["data"]["status"], "closed");
+    assert_eq!(again["data"]["closed"][0]["status"], "closed");
     let after_again = project.ok_json(&["show", &id]);
     assert_eq!(after_again["data"]["updated_at"], closed_at.as_str());
     assert_eq!(after_again["data"]["close_reason"], "finished");
@@ -634,7 +638,7 @@ fn status_transitions_follow_the_rules() {
     let before_reopen = project.ok_json(&["show", &id]);
     assert_eq!(before_reopen["data"]["claimed_by"], "ada");
     let reopened = project.ok_json(&["reopen", &id]);
-    assert_eq!(reopened["data"]["status"], "open");
+    assert_eq!(reopened["data"]["reopened"][0]["status"], "open");
     let after_reopen = project.ok_json(&["show", &id]);
     assert_eq!(after_reopen["data"]["status"], "open");
     assert_eq!(after_reopen["data"]["closed_at"], Value::Null);
@@ -796,6 +800,42 @@ fn perf_list_under_500ms_at_2000_issues() {
     );
 }
 
+/// Review note on rbd-wcly: `read_digest` rebuilds the parent and blocked-by
+/// maps per call, so a close of N ids does N store-wide scans. This measures a
+/// 20-id close at the 2,000-issue scale fixture; it has no budget, it records
+/// the number AGENTS.md quotes.
+#[test]
+#[ignore = "slow (2,000 issues); run with `mise run perf-issues`"]
+fn perf_close_20_ids_at_2000_issues() {
+    let project = Project::new("perf-close");
+    let data = project.data_dir();
+    let now = "2026-12-22T17:52:01.123Z";
+    rbd_core::with_store_write(&data, |conn| seed_scale_graph(conn, now))
+        .expect("seed 2,000 issues and 2,500 edges");
+    // The first twenty issues block others, wait for others and parent others:
+    // none of them is blocked or gate-held, so all twenty close.
+    let ids: Vec<String> = (0..20).map(|index| format!("rbd-{index:04x}")).collect();
+
+    let started = std::time::Instant::now();
+    let mut args: Vec<&str> = vec!["--json", "close"];
+    args.extend(ids.iter().map(String::as_str));
+    let out = project.raw(&args);
+    let elapsed = started.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(
+        value["data"]["closed"].as_array().map(Vec::len),
+        Some(20),
+        "{value}"
+    );
+    assert_eq!(value["data"]["refused"], serde_json::json!([]), "{value}");
+    eprintln!("close 20 ids at 2,000 issues took {elapsed:?}");
+}
+
 #[test]
 fn create_reads_the_title_and_body_flags_from_stdin() {
     let project = Project::new("create-stdin");
@@ -843,4 +883,154 @@ fn create_reads_the_title_and_body_flags_from_stdin() {
         .to_string();
     let shown = project.ok_json(&["show", &body_id]);
     assert_eq!(shown["data"]["description"], "Body from stdin\n");
+}
+
+#[test]
+fn new_types_are_accepted_end_to_end() {
+    let project = Project::new("new-types");
+
+    // `create -t` takes a new type and the digest carries it.
+    let created = project.ok_json(&[
+        "--actor",
+        "tester",
+        "create",
+        "A decision",
+        "-t",
+        "decision",
+    ]);
+    assert_eq!(created["data"]["type"], "decision", "{created}");
+    let decision_id = created["data"]["id"].as_str().expect("id").to_string();
+
+    // `update --type` retypes it to `story`.
+    let updated = project.ok_json(&[
+        "--actor",
+        "tester",
+        "update",
+        &decision_id,
+        "--type",
+        "story",
+    ]);
+    assert_eq!(updated["data"]["type"], "story", "{updated}");
+
+    // `list --type` filters on a new type.
+    let spike = project.ok_json(&["--actor", "tester", "create", "A spike", "-t", "spike"]);
+    let spike_id = spike["data"]["id"].as_str().expect("id").to_string();
+    let listed = project.ok_json(&["list", "--type", "spike"]);
+    let ids: Vec<&str> = listed["data"]
+        .as_array()
+        .expect("array of digests")
+        .iter()
+        .map(|digest| digest["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec![spike_id.as_str()], "{listed}");
+
+    // `stats by_type` counts them.
+    let stats = project.ok_json(&["stats"]);
+    assert_eq!(stats["data"]["by_type"]["story"], 1, "{stats}");
+    assert_eq!(stats["data"]["by_type"]["spike"], 1, "{stats}");
+
+    // `export` carries the type as `issue_type`.
+    let out = project.raw(&["export"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text
+        .lines()
+        .find(|line| line.contains(&decision_id))
+        .unwrap_or_else(|| panic!("no export line for {decision_id}:\n{text}"));
+    let exported: Value = serde_json::from_str(line).expect("one JSON line");
+    assert_eq!(exported["issue_type"], "story", "{exported}");
+
+    // `wisp create -t` takes a new type too.
+    let wisp = project.ok_json(&[
+        "--actor",
+        "tester",
+        "wisp",
+        "create",
+        "A wisp decision",
+        "-t",
+        "decision",
+    ]);
+    assert_eq!(wisp["data"]["type"], "decision", "{wisp}");
+
+    // `molecule` is still not a type: exit 2 on every path.
+    for args in [
+        vec!["--actor", "tester", "create", "Nope", "-t", "molecule"],
+        vec![
+            "--actor",
+            "tester",
+            "update",
+            &decision_id,
+            "--type",
+            "molecule",
+        ],
+        vec!["list", "--type", "molecule"],
+        vec![
+            "--actor", "tester", "wisp", "create", "Nope", "-t", "molecule",
+        ],
+    ] {
+        let (code, value) = project.fail_json(&args);
+        assert_eq!(code, 2, "rbd {args:?}: {value}");
+        assert_eq!(value["error"]["code"], "usage", "rbd {args:?}: {value}");
+    }
+}
+
+#[test]
+fn dashed_prefix_issue_ids_resolve_following_the_read_and_write_rules() {
+    let project = Project::new_with_prefix("dashed", "pi-rex");
+    let id = project.create("A dashed-prefix issue");
+    assert!(id.starts_with("pi-rex-"), "{id}");
+    let hash = id.rsplit('-').next().expect("hash").to_string();
+    for needle in [hash.clone(), hash[..2].to_string(), id.clone()] {
+        let shown = project.ok_json(&["show", &needle]);
+        assert_eq!(shown["data"]["id"], Value::String(id.clone()), "{needle}");
+    }
+    let abbreviated = format!("pi-rex-{}", &hash[..2]);
+    let (code, body) = project.fail_json(&["show", &abbreviated]);
+    assert_eq!(code, 3, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    let updated = project.ok_json(&["update", &hash, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &hash]);
+    assert_eq!(shown["data"]["metadata"]["k"], "v");
+    let child = project.ok_json(&["--actor", "tester", "create", "Child", "--parent", &id]);
+    let child_id = child["data"]["id"].as_str().expect("child id").to_string();
+    assert!(child_id.starts_with(&format!("{id}.")), "{child_id}");
+    assert_eq!(child["data"]["parent"], Value::String(id));
+}
+
+#[test]
+fn a_prefix_ending_in_w_bar_does_not_read_as_a_wisp() {
+    let project = Project::new_with_prefix("foo-w-bar", "foo-w-bar");
+    let id = project.create("An issue whose prefix ends in bar");
+    assert!(id.starts_with("foo-w-bar-"), "{id}");
+    let updated = project.ok_json(&["update", &id, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["metadata"]["k"], "v");
+    assert!(project
+        .data_dir()
+        .join("Issue")
+        .join(format!("{id}.md"))
+        .is_file());
+}
+
+#[test]
+fn a_gate_x_prefix_issue_id_never_routes_as_a_gate() {
+    let project = Project::new_with_prefix("gate-x", "gate-x");
+    let id = project.create("An issue in a gate-x store");
+    assert!(id.starts_with("gate-x-"), "{id}");
+    let updated = project.ok_json(&["update", &id, "--set-metadata", "k=v"]);
+    assert_eq!(updated["ok"], true);
+    let shown = project.ok_json(&["show", &id]);
+    assert_eq!(shown["data"]["id"], Value::String(id.clone()), "{shown}");
+    assert_eq!(shown["data"]["metadata"]["k"], "v", "{shown}");
+    assert!(project
+        .data_dir()
+        .join("Issue")
+        .join(format!("{id}.md"))
+        .is_file());
 }
