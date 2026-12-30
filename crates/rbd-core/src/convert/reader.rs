@@ -50,6 +50,30 @@ impl BdIssue {
         self.map.get(key) == Some(&Value::Bool(true))
     }
 
+    /// The raw `metadata` field, only when it is a JSON object: `None` when
+    /// the field is absent, `null` or any other JSON type.
+    pub fn metadata(&self) -> Option<&Value> {
+        self.map.get("metadata").filter(|value| value.is_object())
+    }
+
+    /// The bd `source_formula`, when it is a non-empty string.
+    pub fn source_formula(&self) -> Option<String> {
+        self.str("source_formula")
+    }
+
+    /// The raw `timeout` field, a string or a number; `None` when the field
+    /// is absent, `null` or any other JSON type.
+    pub fn timeout_raw(&self) -> Option<&Value> {
+        self.map
+            .get("timeout")
+            .filter(|value| value.is_string() || value.is_number())
+    }
+
+    /// The bd `await_id`, when it is a non-empty string.
+    pub fn await_id(&self) -> Option<String> {
+        self.str("await_id")
+    }
+
     /// The string items of `labels`, in order. `null`, a non-array value or
     /// a non-string item is ignored rather than failing the line.
     pub fn labels(&self) -> Vec<String> {
