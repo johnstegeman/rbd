@@ -369,21 +369,31 @@ fn memory_key_shape_reason(name: &str) -> Option<&'static str> {
     }
     None
 }
-/// The hash part of an id: for a parsed Issue, the hash and any child suffix
-/// ([`parse_id`]) — `pi-rex-8qpl.1` gives `8qpl.1` and `rbd-8qpl` gives
-/// `8qpl`. For anything else (including Wisp ids), the textual fallback:
-/// everything after the first `-`, or the whole string when there is no `-`
-/// (`rbd-w-8qpl` gives `w-8qpl`). Only Issue ids take the parsed path because
-/// the bare-hash lookup runs over both Issues and Wisps (`resolve_endpoint`
-/// lists them together), and ruling 4 keeps a bare hash's resolution for every
-/// existing id unchanged.
+/// The hash part of an id ([`parse_id`]): for an Issue, the hash and any child
+/// suffix — `pi-rex-8qpl.1` gives `8qpl.1` and `rbd-8qpl` gives `8qpl`; for a
+/// Wisp, `w-<hash>` — `rbd-w-8qpl` and `pi-rex-w-8qpl` both give `w-8qpl`.
+/// Anything else (Gate and Comment ids, and strings that are not ids) keeps the
+/// textual fallback: everything after the first `-`, or the whole string when
+/// there is no `-`. The bare-hash lookup runs over both Issues and Wisps
+/// (`resolve_endpoint` lists them together), so a Wisp's `w-<hash>` keeps a
+/// bare hash's resolution for existing single-segment wisps unchanged (ruling 4)
+/// while a bare argument can never reach a wisp through a dashed prefix:
+/// `rex` must not match `pi-rex-w-8qpl`.
 pub fn hash_part(id: &str) -> &str {
     if let Ok(shape) = parse_id(id) {
-        if matches!(shape.kind, IdKind::Issue) {
-            // `shape.hash` is a slice of `id` and an id parses from the right,
-            // so the hash and its child suffix end the string.
-            let tail = shape.hash.len() + shape.child.map_or(0, str::len);
-            return &id[id.len() - tail..];
+        match shape.kind {
+            IdKind::Issue => {
+                // `shape.hash` is a slice of `id` and an id parses from the
+                // right, so the hash and its child suffix end the string.
+                let tail = shape.hash.len() + shape.child.map_or(0, str::len);
+                return &id[id.len() - tail..];
+            }
+            IdKind::Wisp => {
+                // A Wisp id is `<prefix>-w-<hash>`; `parse_id` guarantees an
+                // ASCII charset, so `hash.len() + 2` is a char boundary.
+                return &id[id.len() - (shape.hash.len() + 2)..];
+            }
+            IdKind::Gate | IdKind::Comment => {}
         }
     }
     match id.split_once('-') {
@@ -1137,9 +1147,10 @@ mod tests {
             Some("the hash is too short")
         );
         assert_eq!(hash_part("pi-rex-8qpl.1"), "8qpl.1");
-        // A Wisp id keeps the textual fallback: text after the first `-`.
+        // A Wisp id gives `w-<hash>`, whatever its prefix looks like: a bare
+        // argument can never match a wisp through a dashed prefix.
         assert_eq!(hash_part("rbd-w-8qpl"), "w-8qpl");
-        assert_eq!(hash_part("pi-rex-w-8qpl"), "rex-w-8qpl");
+        assert_eq!(hash_part("pi-rex-w-8qpl"), "w-8qpl");
         assert_eq!(hash_part("rbd-8qpl"), "8qpl");
         assert_eq!(hash_part("8qpl"), "8qpl");
         // A Gate or Comment id keeps the same textual fallback.

@@ -18,12 +18,16 @@ struct Project {
 
 impl Project {
     fn new(tag: &str) -> Project {
+        Project::new_with_prefix(tag, "rbd")
+    }
+
+    fn new_with_prefix(tag: &str, prefix: &str) -> Project {
         let root = std::env::temp_dir().join(format!("rbd-cli-deps-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("project");
         std::fs::create_dir_all(&dir).expect("create the project dir");
         let project = Project { root, dir };
-        let out = project.raw(&["init", "--local", "--prefix", "rbd"]);
+        let out = project.raw(&["init", "--local", "--prefix", prefix]);
         assert!(
             out.status.success(),
             "init failed: {}",
@@ -452,6 +456,40 @@ fn dependency_errors_use_the_documented_exit_codes() {
     let (code, value) =
         project.fail_json(&["--actor", "tester", "dep", "add", &a, "blocks", "rbd-wisp"]);
     assert_eq!(code, 6, "{value}");
+}
+
+#[test]
+fn a_bare_argument_never_matches_a_dashed_prefix_wisp() {
+    let project = Project::new_with_prefix("dep-dashed-rex", "pi-rex");
+    let first = project.create("First dashed issue");
+    let second = project.create("Second dashed issue");
+    assert!(first.starts_with("pi-rex-"), "{first}");
+    seed_wisp(&project.data_dir(), "pi-rex-w-8qpl", "Wisp title");
+
+    // "rex" is inside the wisp id's prefix part, not its hash: not found.
+    let (code, value) = project.fail_json(&["dep", "add", "rex", "blocks", &first]);
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["error"]["code"], "not_found");
+    let (code, value) = project.fail_json(&["dep", "list", "rex"]);
+    assert_eq!(code, 3, "{value}");
+    assert_eq!(value["error"]["code"], "not_found");
+
+    // A bare hash of an issue still resolves as before.
+    let second_hash = second.rsplit('-').next().expect("hash");
+    let added = project.ok_json(&[
+        "--actor",
+        "tester",
+        "dep",
+        "add",
+        second_hash,
+        "blocks",
+        &first,
+    ]);
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(
+        added["data"],
+        serde_json::json!({"from": second, "type": "blocks", "to": first, "changed": true})
+    );
 }
 
 #[test]
