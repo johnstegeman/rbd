@@ -9,7 +9,6 @@ use rbd_core::{Error, IssueUpdate, NewIssue, Result};
 use rmcp::schemars;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::tools::{require_confirm, serialize};
 use crate::{args, ServerState};
@@ -141,6 +140,9 @@ pub fn update(state: &ServerState, value: serde_json::Value) -> Result<serde_jso
 
 pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {
     let args: CloseArgs = args::parse(value.as_object())?;
+    if args.ids.is_empty() {
+        return Err(Error::Usage("close needs at least one id".to_string()));
+    }
     if args.force == Some(true) {
         require_confirm(args.confirm, "close with force")?;
     }
@@ -149,25 +151,7 @@ pub fn close(state: &ServerState, value: serde_json::Value) -> Result<serde_json
     let batch = rbd_core::with_store_write(&state.workspace.data, |conn| {
         rbd_core::close_issues(conn, &args.ids, args.reason.as_deref(), force, &now)
     })?;
-    if batch.refused.is_empty() {
-        return serialize(&batch);
-    }
-    let message = batch
-        .refused
-        .iter()
-        .map(|refusal| refusal.message())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let mut closed_ids: Vec<String> = batch
-        .closed
-        .iter()
-        .map(|digest| digest.id.clone())
-        .collect();
-    closed_ids.sort();
-    Err(Error::Blocked(message).with_details(json!({
-        "closed": closed_ids,
-        "refused": batch.refused,
-    })))
+    serialize(&batch.into_result()?)
 }
 
 pub fn claim(state: &ServerState, value: serde_json::Value) -> Result<serde_json::Value> {

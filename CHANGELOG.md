@@ -15,7 +15,8 @@ All notable changes to rbd are recorded in this file. The format is based on
   `epic`, `chore`, `decision`, `spike` and `story` (an unknown type is exit 2). Issues and
   gates carry a flat string metadata map through `--set-metadata k=v` and `--remove-metadata k`
   on `create`/`update`, stored as `meta.<key>` properties and returned as `metadata` in
-  `show` and `export`; `doctor` gains a non-fixable `metadata` check warning over 256 keys.
+  `show`, `export` and the gate rows (`gate add`, `gate list` and `gate resolve`); `doctor`
+  gains a non-fixable `metadata` check warning over 256 keys.
   The MCP `close` and `reopen` tools take `ids[]`, `close` takes `force` and `confirm`, and
   `create` takes `set_metadata` and `update` takes `set_metadata` and `remove_metadata`.
 - `rbd list` and `rbd ready` take repeatable `--label` (every value required; a comma

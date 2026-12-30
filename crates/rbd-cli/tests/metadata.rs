@@ -376,3 +376,15 @@ fn show_carries_a_flat_metadata_object() {
         run.stdout
     );
 }
+
+#[test]
+fn show_metadata_round_trips_a_yaml_quoted_value() {
+    let (f, cwd) = store("metadata-show-yaml-quoted");
+    // A colon-space, a double quote and a newline: written into the note's
+    // YAML frontmatter and read back byte-exact.
+    let value = "a: \"b\"\nc";
+    let entry = format!("note.yaml={value}");
+    let id = create_with_metadata(&f, &cwd, "Quoted", &["--set-metadata", entry.as_str()]);
+    let shown = show(&f, &cwd, &id);
+    assert_eq!(shown["metadata"], json!({"note.yaml": value}), "{shown}");
+}

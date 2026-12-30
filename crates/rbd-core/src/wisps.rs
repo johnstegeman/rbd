@@ -437,6 +437,13 @@ pub fn resolve_wisp_id(conn: &mut Connection, input: &str, prefix: &str) -> Resu
     resolve_wisp_id_in(&ids, input, prefix)
 }
 
+/// True when `input` can name a wisp at all: a `<prefix>-w-<hash>` id or a
+/// `-w-` suffix of one. Anything else is an issue id to [`resolve_wisp_id`],
+/// which refuses it as not a wisp id.
+pub(crate) fn is_wisp_reference(input: &str) -> bool {
+    wisp_suffix_parts(&input.to_ascii_lowercase()).is_some()
+}
+
 fn resolve_wisp_id_in(ids: &BTreeSet<String>, input: &str, prefix: &str) -> Result<String> {
     let needle = input.to_ascii_lowercase();
     if structural_shape_reason("Wisp", &needle).is_none() {

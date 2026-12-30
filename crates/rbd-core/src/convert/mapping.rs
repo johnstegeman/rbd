@@ -432,14 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn bd_decision_still_maps_to_task_plus_label() {
-        assert_eq!(
-            map_type(Some("decision")),
-            ("task".to_string(), Some("bd-type:decision".to_string()))
-        );
-    }
-
-    #[test]
     fn bd_story_still_maps_to_task_plus_label() {
         assert_eq!(
             map_type(Some("story")),

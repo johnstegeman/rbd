@@ -223,3 +223,52 @@ fn reopen_takes_several_ids() {
     assert_eq!(common::show(&f, &cwd, &a)["status"], "open");
     assert_eq!(common::show(&f, &cwd, &open)["status"], "open");
 }
+
+#[test]
+fn close_warns_on_stderr_about_the_open_children_it_left() {
+    let (f, cwd) = store("close-guard-warning-text");
+    let parent = create_issue(&f, &cwd, "Parent", "ada");
+    let mut children = Vec::new();
+    for title in ["First child", "Second child"] {
+        let created = run_as(&f, &cwd, &["create", title, "--parent", &parent], "ada");
+        created.ok();
+        children.push(created.stdout.trim().to_string());
+    }
+    children.sort();
+
+    // `--json` keeps the same warning in `data.warnings` and says nothing on
+    // stderr.
+    let run = run_as(&f, &cwd, &["--json", "close", &parent], "ada");
+    run.ok();
+    let value = run.json();
+    assert_eq!(value["data"]["closed"][0]["id"], json!(parent), "{value}");
+    assert_eq!(
+        value["data"]["warnings"],
+        json!([{"id": parent, "children": children}]),
+        "{value}"
+    );
+    assert!(run.stderr.trim().is_empty(), "{:?}", run.stderr);
+
+    // The text form prints `closed <id>` on stdout and the warning on stderr;
+    // the children stay open.
+    let other = create_issue(&f, &cwd, "Other parent", "ada");
+    let created = run_as(
+        &f,
+        &cwd,
+        &["create", "Third child", "--parent", &other],
+        "ada",
+    );
+    created.ok();
+    let other_child = created.stdout.trim().to_string();
+    let text = run_as(&f, &cwd, &["close", &other], "ada");
+    text.ok();
+    assert_eq!(text.stdout.trim(), format!("closed {other}"));
+    assert_eq!(
+        text.stderr.trim(),
+        format!("warning: {other} has open children: [{other_child}]"),
+        "{:?}",
+        text.stderr
+    );
+    let shown = common::show(&f, &cwd, &other_child);
+    assert_eq!(shown["status"], json!("open"), "{shown}");
+}

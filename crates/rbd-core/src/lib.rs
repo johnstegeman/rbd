@@ -78,10 +78,10 @@ pub use init::{
 };
 pub use issues::{
     close_issue, close_issue_unchecked, close_issues, create_issue, list_issues, reopen_issue,
-    reopen_issues, resolve_actor, resolve_issue_id, show_issue, update_issue, update_routed,
-    CloseBatch, CloseWarning, Digest, EdgeRef, EdgeSides, Edges, FullIssue, GateRefusal, IdMode,
-    IssueUpdate, ListFilter, NewIssue, Refusal, RefusalError, ReopenBatch, UpdateOutcome,
-    DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
+    reopen_issues, resolve_actor, resolve_issue_id, show_issue, types_help, update_issue,
+    update_routed, CloseBatch, CloseWarning, Digest, EdgeRef, EdgeSides, Edges, FullIssue,
+    GateRefusal, IdMode, IssueUpdate, ListFilter, NewIssue, Refusal, RefusalError, ReopenBatch,
+    UpdateOutcome, DEFAULT_PRIORITY, DEFAULT_TYPE, EDGE_TYPES, STATUSES, TYPES, UPDATABLE_STATUSES,
 };
 pub use lock::{
     exclusive, lock_exclusive, lock_path, lock_shared, shared, LockDeadline, LockGuard,

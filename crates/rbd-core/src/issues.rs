@@ -34,6 +34,16 @@ pub const TYPES: &[&str] = &[
     "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
 ];
 
+/// [`TYPES`] as an English list for `--type` help text: `task, bug, … or
+/// story`. The CLI's help strings are built from this, so a type added to
+/// `TYPES` needs no other front-end change.
+pub fn types_help() -> String {
+    match TYPES.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => TYPES.join(", "),
+    }
+}
+
 /// The default type for `create`.
 pub const DEFAULT_TYPE: &str = "task";
 
@@ -1007,20 +1017,39 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         check_type(type_)?;
     }
     crate::metadata::validate_request(&update.set_metadata, &update.remove_metadata)?;
-    let any_change = update.title.is_some()
-        || update.description.is_some()
-        || update.design.is_some()
-        || update.acceptance.is_some()
-        || update.notes.is_some()
-        || update.status.is_some()
-        || update.priority.is_some()
-        || update.type_.is_some()
-        || update.assignee.is_some()
-        || update.external_ref.is_some()
-        || !update.add_labels.is_empty()
-        || !update.remove_labels.is_empty()
-        || !update.set_metadata.is_empty()
-        || !update.remove_metadata.is_empty();
+    // An exhaustive destructuring: a field added to `IssueUpdate` later must
+    // be considered here, or this stops compiling.
+    let IssueUpdate {
+        id: _,
+        title,
+        description,
+        design,
+        acceptance,
+        notes,
+        status,
+        priority,
+        type_,
+        assignee,
+        add_labels,
+        remove_labels,
+        external_ref,
+        set_metadata,
+        remove_metadata,
+    } = update;
+    let any_change = title.is_some()
+        || description.is_some()
+        || design.is_some()
+        || acceptance.is_some()
+        || notes.is_some()
+        || status.is_some()
+        || priority.is_some()
+        || type_.is_some()
+        || assignee.is_some()
+        || external_ref.is_some()
+        || !add_labels.is_empty()
+        || !remove_labels.is_empty()
+        || !set_metadata.is_empty()
+        || !remove_metadata.is_empty();
     if !any_change {
         return Err(Error::Usage("no changes given to update".to_string()));
     }
@@ -1154,18 +1183,37 @@ pub enum UpdateOutcome {
 /// True when an update carries metadata flags and no other field: the only
 /// change a gate id accepts (ADR 0016).
 fn metadata_only(update: &IssueUpdate) -> bool {
-    update.title.is_none()
-        && update.description.is_none()
-        && update.design.is_none()
-        && update.acceptance.is_none()
-        && update.notes.is_none()
-        && update.status.is_none()
-        && update.priority.is_none()
-        && update.type_.is_none()
-        && update.assignee.is_none()
-        && update.external_ref.is_none()
-        && update.add_labels.is_empty()
-        && update.remove_labels.is_empty()
+    // An exhaustive destructuring: a field added to `IssueUpdate` later must
+    // be considered here, or this stops compiling.
+    let IssueUpdate {
+        id: _,
+        title,
+        description,
+        design,
+        acceptance,
+        notes,
+        status,
+        priority,
+        type_,
+        assignee,
+        add_labels,
+        remove_labels,
+        external_ref,
+        set_metadata: _,
+        remove_metadata: _,
+    } = update;
+    title.is_none()
+        && description.is_none()
+        && design.is_none()
+        && acceptance.is_none()
+        && notes.is_none()
+        && status.is_none()
+        && priority.is_none()
+        && type_.is_none()
+        && assignee.is_none()
+        && external_ref.is_none()
+        && add_labels.is_empty()
+        && remove_labels.is_empty()
 }
 
 /// Route an update by id shape before resolving an issue: a gate id accepts
@@ -1178,16 +1226,22 @@ pub fn update_routed(
     prefix: &str,
     now: &str,
 ) -> Result<UpdateOutcome> {
-    if structural_shape_reason("Gate", &update.id).is_none() {
+    // Ids are lowercase everywhere else (`resolve_issue_id` and
+    // `resolve_wisp_id` lower their input), so the shape checks do too.
+    let id = update.id.to_ascii_lowercase();
+    if structural_shape_reason("Gate", &id).is_none() {
         if !metadata_only(update) {
             return Err(Error::Usage(format!(
                 "gate {} takes metadata only",
                 update.id
             )));
         }
+        if update.set_metadata.is_empty() && update.remove_metadata.is_empty() {
+            return Err(Error::Usage("no changes given to update".to_string()));
+        }
         let gate = crate::gates::update_gate_metadata(
             conn,
-            &update.id,
+            &id,
             &update.set_metadata,
             &update.remove_metadata,
             now,
@@ -1195,8 +1249,15 @@ pub fn update_routed(
         return Ok(UpdateOutcome::Gate(gate));
     }
     let metadata_given = !update.set_metadata.is_empty() || !update.remove_metadata.is_empty();
-    if metadata_given && crate::wisps::resolve_wisp_id(conn, &update.id, prefix).is_ok() {
-        return Err(Error::Usage("wisps have no metadata".to_string()));
+    if metadata_given && crate::wisps::is_wisp_reference(&id) {
+        match crate::wisps::resolve_wisp_id(conn, &id, prefix) {
+            Ok(_) => return Err(Error::Usage("wisps have no metadata".to_string())),
+            // An id that names no wisp is an issue id: the issue path reports
+            // it. Any other failure (an ambiguous id, a store error) is the
+            // caller's answer, not "not a wisp".
+            Err(Error::NotFound(_)) => {}
+            Err(other) => return Err(other),
+        }
     }
     Ok(UpdateOutcome::Issue(update_issue(conn, update, now)?))
 }
@@ -1212,7 +1273,24 @@ pub struct CloseBatch {
     pub warnings: Vec<CloseWarning>,
 }
 
-/// One id the close guard refused: the open `BLOCKS` blockers and the
+impl CloseBatch {
+    /// The batch as a command result: `Ok` with the batch when nothing was
+    /// refused, else the exit-4 `blocked` error whose message is the per-id
+    /// messages joined with `"; "` and whose `details` are
+    /// `{"closed": [ids sorted], "refused": [...]}` (ADR 0016).
+    pub fn into_result(self) -> Result<CloseBatch> {
+        if self.refused.is_empty() {
+            return Ok(self);
+        }
+        let message = refusal_message(&self.refused);
+        let details = serde_json::json!({
+            "closed": sorted_ids(&self.closed),
+            "refused": self.refused,
+        });
+        Err(Error::Blocked(message).with_details(details))
+    }
+}
+
 /// One id the close guard refused: the open `BLOCKS` blockers and the
 /// pending gates that held it. `blockers` and `gates` are always present; a
 /// refusal from a batch call that is not the close guard (`reopen` of an
@@ -1266,7 +1344,7 @@ pub struct CloseWarning {
 /// `updated_at`, and `close_reason` when given. The claim fields stay.
 /// Closing an already closed issue is an idempotent no-op: success,
 /// `updated_at` untouched. This is the unguarded core close (ADR 0016):
-/// internal callers use this and the CLI and MCP call [`close_issue`].
+/// internal callers use this and the CLI and MCP call [`close_issues`].
 pub fn close_issue_unchecked(
     conn: &mut Connection,
     id: &str,
@@ -1377,6 +1455,35 @@ fn blocked_message(id: &str, blockers: &[String], gates: &[GateRefusal]) -> Stri
     )
 }
 
+/// Resolve every id of a batch (`IdMode::Write`), keeping the argument order
+/// and dropping repeats. A malformed id is exit 6 and a missing one exit 3.
+fn resolve_batch(conn: &mut Connection, ids: &[String]) -> Result<Vec<String>> {
+    let mut resolved: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resolved_id = resolve_issue_id(conn, id, IdMode::Write)?;
+        if !resolved.contains(&resolved_id) {
+            resolved.push(resolved_id);
+        }
+    }
+    Ok(resolved)
+}
+
+/// The message of a batch refusal: every refusal's message joined with `"; "`.
+fn refusal_message(refused: &[Refusal]) -> String {
+    refused
+        .iter()
+        .map(Refusal::message)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The ids of the digests, sorted, as the `closed` / `reopened` list of a
+/// failure's `details`.
+fn sorted_ids(digests: &[Digest]) -> Vec<String> {
+    let mut ids: Vec<String> = digests.iter().map(|digest| digest.id.clone()).collect();
+    ids.sort();
+    ids
+}
 /// The `BLOCKS` edges among the batch's ids, sorted: `(blocker, blocked)`
 /// pairs used only to order the walk.
 fn batch_block_edges(conn: &mut Connection, ids: &[String]) -> Result<Vec<(String, String)>> {
@@ -1467,13 +1574,7 @@ pub fn close_issues(
     force: bool,
     now: &str,
 ) -> Result<CloseBatch> {
-    let mut resolved: Vec<String> = Vec::with_capacity(ids.len());
-    for id in ids {
-        let resolved_id = resolve_issue_id(conn, id, IdMode::Write)?;
-        if !resolved.contains(&resolved_id) {
-            resolved.push(resolved_id);
-        }
-    }
+    let resolved = resolve_batch(conn, ids)?;
     let edges = batch_block_edges(conn, &resolved)?;
     let order = close_order(&resolved, &edges);
     let positions: BTreeMap<&str, usize> = resolved
@@ -1537,12 +1638,7 @@ pub fn close_issue(
     now: &str,
 ) -> Result<Digest> {
     let ids = [id.to_string()];
-    let mut batch = close_issues(conn, &ids, reason, force, now)?;
-    if let Some(refusal) = batch.refused.first() {
-        let message = refusal.message();
-        let details = serde_json::json!({"closed": [], "refused": [refusal]});
-        return Err(Error::Blocked(message).with_details(details));
-    }
+    let mut batch = close_issues(conn, &ids, reason, force, now)?.into_result()?;
     Ok(batch.closed.remove(0))
 }
 
@@ -1552,6 +1648,24 @@ pub fn close_issue(
 pub struct ReopenBatch {
     pub reopened: Vec<Digest>,
     pub refused: Vec<Refusal>,
+}
+
+impl ReopenBatch {
+    /// The batch as a command result: `Ok` with the batch when nothing was
+    /// refused, else the exit-4 `conflict` error whose message is the per-id
+    /// messages joined with `"; "` and whose `details` are
+    /// `{"reopened": [ids sorted], "refused": [...]}` (ADR 0016).
+    pub fn into_result(self) -> Result<ReopenBatch> {
+        if self.refused.is_empty() {
+            return Ok(self);
+        }
+        let message = refusal_message(&self.refused);
+        let details = serde_json::json!({
+            "reopened": sorted_ids(&self.reopened),
+            "refused": self.refused,
+        });
+        Err(Error::Conflict(message).with_details(details))
+    }
 }
 
 /// Reopen a closed issue: status back to `open`, and clear `closed_at`,
@@ -1584,13 +1698,7 @@ fn reopen_resolved(conn: &mut Connection, id: &str, now: &str) -> Result<Digest>
 /// `refused` entry with `error.code` `conflict`, and the rest reopen with no
 /// guard (ADR 0016).
 pub fn reopen_issues(conn: &mut Connection, ids: &[String], now: &str) -> Result<ReopenBatch> {
-    let mut resolved: Vec<String> = Vec::with_capacity(ids.len());
-    for id in ids {
-        let resolved_id = resolve_issue_id(conn, id, IdMode::Write)?;
-        if !resolved.contains(&resolved_id) {
-            resolved.push(resolved_id);
-        }
-    }
+    let resolved = resolve_batch(conn, ids)?;
     let mut reopened: Vec<Digest> = Vec::new();
     let mut refused: Vec<Refusal> = Vec::new();
     for id in resolved {

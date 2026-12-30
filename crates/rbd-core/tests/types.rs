@@ -1,21 +1,10 @@
 //! Issue types widened to the eight of ADR 0016: the one `TYPES` list, every
 //! listed type accepted by `create`, and anything else refused as a usage
 //! error (exit 2).
+mod common;
 
-use std::path::PathBuf;
-
+use common::temp_data;
 use rbd_core::{create_issue, update_issue, with_store_write, Error, IssueUpdate, NewIssue, TYPES};
-
-/// The `data` directory of a fresh store directory, so the store's lock file
-/// (`<root>/lock`) belongs to this test alone.
-fn temp_data(tag: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("rbd-types-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let data = root.join("data");
-    std::fs::create_dir_all(&data).expect("create the temp vault");
-    data
-}
-
 const AT: &str = "2026-12-29T12:00:00.000Z";
 
 /// The eight types `TYPES` must name, in the documented order.

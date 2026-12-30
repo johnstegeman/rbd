@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use common::{fresh, params, text};
+use common::{build_graph, fresh, params, temp_data, text, Graph};
 use rbd_core::metadata::{self, MAX_KEYS, MAX_KEY_BYTES, MAX_VALUE_BYTES};
 use rbd_core::{
     add_gate, create_issue, create_wisp, list_gates, list_issues, resolve_gate, show_issue,
@@ -745,6 +745,123 @@ fn update_routed_on_an_issue_id_returns_its_digest() {
     assert_eq!(
         shown_metadata(&data, &id),
         BTreeMap::from([("cost.total".to_string(), "0.12".to_string())])
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_on_a_gate_id_with_no_flags_is_a_usage_error() {
+    let data = fresh("metadata-routed-gate-no-flags");
+    let err = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("held by a gate"), "rbd", "tester", AT)?;
+        let gate = add_gate(conn, &issue.id, Some("review"), "human", "tester", AT)?;
+        update_routed(
+            conn,
+            &IssueUpdate {
+                id: gate.id,
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Usage(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.message(), "no changes given to update");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_lowercases_a_gate_id() {
+    let data = fresh("metadata-routed-gate-case");
+    let gate_id = with_store_write(&data, |conn| {
+        let issue = create_issue(conn, &new_issue("held by a gate"), "rbd", "tester", AT)?;
+        let gate = add_gate(conn, &issue.id, Some("review"), "human", "tester", AT)?;
+        let outcome = update_routed(
+            conn,
+            &IssueUpdate {
+                id: gate.id.to_ascii_uppercase(),
+                set_metadata: set(&[("review.verdict", "done")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )?;
+        match outcome {
+            UpdateOutcome::Gate(gate) => Ok(gate.id),
+            other => panic!("expected a gate row, got {other:?}"),
+        }
+    })
+    .expect("an uppercased gate id routes to update_gate_metadata");
+    let gates = with_store_read(&data, |conn| list_gates(conn, None, true))
+        .expect("list the gates after the update");
+    assert_eq!(gates.len(), 1, "{gates:?}");
+    assert_eq!(gates[0].id, gate_id);
+    assert_eq!(
+        gates[0].metadata.get("review.verdict").map(String::as_str),
+        Some("done")
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn update_routed_propagates_an_ambiguous_wisp_reference() {
+    let data = temp_data("metadata-routed-wisp-ambiguous");
+    // Two wisps whose ids both end `-w-abcd`: the bare suffix `w-abcd` names
+    // neither of them alone.
+    build_graph(
+        &data,
+        &Graph {
+            wisps: vec!["rbd-w-abcd".to_string(), "bd-w-abcd".to_string()],
+            ..Graph::default()
+        },
+    )
+    .expect("two wisps sharing a hash suffix");
+    let err = with_store_write(&data, |conn| {
+        update_routed(
+            conn,
+            &IssueUpdate {
+                id: "w-abcd".to_string(),
+                set_metadata: set(&[("k", "v")]),
+                ..IssueUpdate::default()
+            },
+            "rbd",
+            LATER,
+        )
+    })
+    .expect_err("an ambiguous wisp reference is reported, not read as an issue id");
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 6);
+    assert!(err.message().contains("ambiguous"), "{}", err.message());
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_yaml_quoted_value_round_trips_through_the_note_and_show() {
+    let data = fresh("metadata-yaml-quoted");
+    let value = "a: \"b\"\nc";
+    let id = with_store_write(&data, |conn| {
+        let id = create_issue(conn, &new_issue("awkward value"), "rbd", "tester", AT)?.id;
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                set_metadata: set(&[("note.yaml", value)]),
+                ..IssueUpdate::default()
+            },
+            AT,
+        )?;
+        Ok(id)
+    })
+    .expect("set metadata");
+    // `shown_metadata` reopens the store, so the value has been through the
+    // note file and back.
+    assert_eq!(
+        shown_metadata(&data, &id)
+            .get("note.yaml")
+            .map(String::as_str),
+        Some(value)
     );
     let _ = std::fs::remove_dir_all(&data);
 }

@@ -160,25 +160,14 @@ pub struct ExportArgs {
 
 pub fn reopen(state: &ServerState, value: Value) -> Result<Value> {
     let args: ReopenArgs = args::parse(value.as_object())?;
+    if args.ids.is_empty() {
+        return Err(Error::Usage("reopen needs at least one id".to_string()));
+    }
     let now = rbd_core::now_rfc3339_millis();
     let batch = rbd_core::with_store_write(&state.workspace.data, |conn| {
         rbd_core::reopen_issues(conn, &args.ids, &now)
     })?;
-    if batch.refused.is_empty() {
-        return serialize(&batch);
-    }
-    let mut reopened_ids: Vec<String> = batch
-        .reopened
-        .iter()
-        .map(|digest| digest.id.clone())
-        .collect();
-    reopened_ids.sort();
-    Err(
-        Error::Conflict("one or more ids were not closed".to_string()).with_details(json!({
-            "reopened": reopened_ids,
-            "refused": batch.refused,
-        })),
-    )
+    serialize(&batch.into_result()?)
 }
 
 pub fn release(state: &ServerState, value: Value) -> Result<Value> {

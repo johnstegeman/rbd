@@ -1666,11 +1666,35 @@ async fn reopen_takes_ids() {
     assert_eq!(refused.is_error, Some(true));
     let body = refused.structured_content.clone().expect("error body");
     assert_eq!(body["code"], json!("conflict"), "{body}");
+    assert_eq!(
+        body["message"],
+        json!(format!("issue {a} is not closed")),
+        "{body}"
+    );
     assert_eq!(body["details"]["reopened"], json!([]), "{body}");
     assert_eq!(
         body["details"]["refused"][0]["error"]["code"],
         json!("conflict"),
         "{body}"
     );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn close_and_reopen_refuse_an_empty_id_list() {
+    let f = Fixture::new("mcp-empty-ids").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    for (tool, message) in [
+        ("close", "close needs at least one id"),
+        ("reopen", "reopen needs at least one id"),
+    ] {
+        let refused = call(&client, tool, json!({"ids": []})).await;
+        assert_eq!(refused.is_error, Some(true), "{tool}: {refused:?}");
+        let body = refused.structured_content.clone().expect("error body");
+        assert_eq!(body["code"], json!("usage"), "{tool}: {body}");
+        assert_eq!(body["message"], json!(message), "{tool}: {body}");
+    }
     client.cancel().await.expect("cancel");
 }

@@ -492,3 +492,83 @@ fn reopen_issues_reopens_several_and_refuses_an_open_one() {
     assert_eq!(error.message, format!("issue {open} is not closed"));
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn into_result_builds_the_failure_envelope() {
+    let data = temp_data("close-guard-into-result");
+    let z = seed(&data, "Z", None);
+    let blocked = seed(&data, "Blocked", None);
+    let free = seed(&data, "Free", None);
+    let free2 = seed(&data, "Free2", None);
+    let solo = seed(&data, "Solo", None);
+    let open = seed(&data, "Open", None);
+    with_store_write(&data, |conn| {
+        dep_add(conn, &z, "blocks", &blocked, "tester", NOW)
+    })
+    .expect("add the blocking edge");
+
+    // Nothing refused: `into_result` hands the batch back unchanged.
+    let ok = with_store_write(&data, |conn| {
+        close_issues(conn, std::slice::from_ref(&solo), None, false, NOW2)
+    })
+    .expect("close the free issue")
+    .into_result()
+    .expect("no refusal is Ok");
+    assert_eq!(ok.closed.len(), 1);
+    assert_eq!(ok.closed[0].id, solo);
+    assert!(ok.refused.is_empty());
+    assert!(ok.warnings.is_empty());
+
+    // One refusal: the closed ids in `details` are sorted, the refusal carries
+    // the guard's message and the exit is 4.
+    let batch = with_store_write(&data, |conn| {
+        close_issues(
+            conn,
+            &[blocked.clone(), free2.clone(), free.clone()],
+            None,
+            false,
+            NOW2,
+        )
+    })
+    .expect("the batch reports its refusal");
+    let err = batch.into_result().expect_err("one id was refused");
+    assert_eq!(err.exit_code(), 4, "{err:?}");
+    assert_eq!(err.code(), "blocked");
+    assert_eq!(
+        err.message(),
+        format!("cannot close blocked issue {blocked}: blocked by [{z}] (use --force to override)")
+    );
+    let mut closed_ids = vec![free.clone(), free2.clone()];
+    closed_ids.sort();
+    assert_eq!(
+        err.details(),
+        Some(&json!({
+            "closed": closed_ids.clone(),
+            "refused": [{"id": blocked, "blockers": [z], "gates": []}]
+        }))
+    );
+
+    // Reopen: a non-closed id is a `conflict` carrying the per-id message and
+    // the reopened ids sorted, whatever the argument order.
+    let batch = with_store_write(&data, |conn| {
+        reopen_issues(conn, &[free2.clone(), free.clone(), open.clone()], NOW3)
+    })
+    .expect("reopen the closed ids and report the open one");
+    let err = batch.into_result().expect_err("one id was not closed");
+    assert_eq!(err.exit_code(), 4, "{err:?}");
+    assert_eq!(err.code(), "conflict");
+    assert_eq!(err.message(), format!("issue {open} is not closed"));
+    assert_eq!(
+        err.details(),
+        Some(&json!({
+            "reopened": closed_ids,
+            "refused": [{
+                "id": open,
+                "blockers": [],
+                "gates": [],
+                "error": {"code": "conflict", "message": format!("issue {open} is not closed")}
+            }]
+        }))
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

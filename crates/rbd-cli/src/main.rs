@@ -15,12 +15,12 @@ use rbd_core::{
     list_gates, list_issues, list_memories, list_wisps, now_rfc3339_millis, parse_wisp_age, prime,
     promote_wisp, ready_issues, recall, release_issue, remember, reopen_issues, resolve_actor,
     resolve_gate, resolve_store, run_merge_driver, show_issue, show_wisp, stats, sync_dry_run,
-    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, Comment, ConflictRecord,
-    ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions, DoctorReport,
-    DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome, InitOptions,
-    InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace, PromoteOutcome,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
-    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    sync_store, update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
+    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, Digest, DoctorOptions,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
+    InitOptions, InitOutcome, IssueUpdate, ListFilter, NewIssue, PrimeOptions, PrimeWorkspace,
+    PromoteOutcome, ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput,
+    Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -75,8 +75,12 @@ enum Command {
     Create {
         /// The issue title.
         title: String,
-        /// The issue type: task, bug, feature, epic, chore, decision, spike or story.
-        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        #[arg(
+            short = 't',
+            long = "type",
+            value_name = "TYPE",
+            help = format!("The issue type: {}.", rbd_core::types_help())
+        )]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
         #[arg(short = 'p', long, value_name = "N")]
@@ -437,8 +441,12 @@ enum WispCommand {
     Create {
         /// The wisp title.
         title: String,
-        /// The wisp type: task, bug, feature, epic, chore, decision, spike or story.
-        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        #[arg(
+            short = 't',
+            long = "type",
+            value_name = "TYPE",
+            help = format!("The wisp type: {}.", rbd_core::types_help())
+        )]
         type_: Option<String>,
         /// The priority, 0 (highest) to 4 (lowest).
         #[arg(short = 'p', long, value_name = "N")]
@@ -1016,43 +1024,41 @@ fn cmd_close(cli: &Cli, ids: &[String], reason: Option<String>, force: bool) -> 
     let batch = with_store_write(&where_out.data, |conn| {
         close_issues(conn, ids, reason.as_deref(), force, &now)
     })?;
-    if batch.refused.is_empty() {
-        if cli.json {
-            println!("{}", Envelope::success(&batch).to_json());
-        } else {
-            for digest in &batch.closed {
-                println!("closed {}", digest.id);
+    if cli.json {
+        return match batch.into_result() {
+            Ok(batch) => {
+                println!("{}", Envelope::success(&batch).to_json());
+                Ok(0)
             }
-        }
+            Err(err) => {
+                println!("{}", Envelope::failure(&err).to_json());
+                Ok(err.exit_code())
+            }
+        };
+    }
+    for digest in &batch.closed {
+        println!("closed {}", digest.id);
+    }
+    for warning in &batch.warnings {
+        eprintln!("warning: {}", close_warning_line(warning));
+    }
+    if batch.refused.is_empty() {
         return Ok(0);
     }
-    let message = batch
-        .refused
-        .iter()
-        .map(|refusal| refusal.message())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let mut closed_ids: Vec<String> = batch
-        .closed
-        .iter()
-        .map(|digest| digest.id.clone())
-        .collect();
-    closed_ids.sort();
-    let details = serde_json::json!({"closed": closed_ids, "refused": batch.refused});
-    if cli.json {
-        println!(
-            "{}",
-            Envelope::failure(&Error::Blocked(message).with_details(details)).to_json()
-        );
-    } else {
-        for digest in &batch.closed {
-            println!("closed {}", digest.id);
-        }
-        for refusal in &batch.refused {
-            eprintln!("error: {}", refusal.message());
-        }
+    for refusal in &batch.refused {
+        eprintln!("error: {}", refusal.message());
     }
     Ok(4)
+}
+
+/// The text form of a close warning: which issue closed and the open children
+/// it left behind.
+fn close_warning_line(warning: &CloseWarning) -> String {
+    format!(
+        "{} has open children: [{}]",
+        warning.id,
+        warning.children.join(" ")
+    )
 }
 
 /// `rbd reopen`: one transaction, best effort. With no refusal the `--json`
@@ -1063,41 +1069,26 @@ fn cmd_reopen(cli: &Cli, ids: &[String]) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
     let now = now_rfc3339_millis();
     let batch = with_store_write(&where_out.data, |conn| reopen_issues(conn, ids, &now))?;
-    if batch.refused.is_empty() {
-        if cli.json {
-            println!("{}", Envelope::success(&batch).to_json());
-        } else {
-            for digest in &batch.reopened {
-                println!("reopened {}", digest.id);
+    if cli.json {
+        return match batch.into_result() {
+            Ok(batch) => {
+                println!("{}", Envelope::success(&batch).to_json());
+                Ok(0)
             }
-        }
+            Err(err) => {
+                println!("{}", Envelope::failure(&err).to_json());
+                Ok(err.exit_code())
+            }
+        };
+    }
+    for digest in &batch.reopened {
+        println!("reopened {}", digest.id);
+    }
+    if batch.refused.is_empty() {
         return Ok(0);
     }
-    let message = batch
-        .refused
-        .iter()
-        .map(|refusal| refusal.message())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let mut reopened_ids: Vec<String> = batch
-        .reopened
-        .iter()
-        .map(|digest| digest.id.clone())
-        .collect();
-    reopened_ids.sort();
-    let details = serde_json::json!({"reopened": reopened_ids, "refused": batch.refused});
-    if cli.json {
-        println!(
-            "{}",
-            Envelope::failure(&Error::Conflict(message).with_details(details)).to_json()
-        );
-    } else {
-        for digest in &batch.reopened {
-            println!("reopened {}", digest.id);
-        }
-        for refusal in &batch.refused {
-            eprintln!("error: {}", refusal.message());
-        }
+    for refusal in &batch.refused {
+        eprintln!("error: {}", refusal.message());
     }
     Ok(4)
 }
