@@ -1,6 +1,6 @@
 # ADR 0004: store creation, config.yaml, remote handling and the remote_unavailable error
 
-- Status: accepted
+- Status: accepted. Amended by ADR 0017 (dashed prefixes, one id splitter): the prefix may contain single dashes (up to 32 characters, with reserved names), `config.yaml` is validated against that rule on every open, and adoption reads an issue's prefix with the shared splitter instead of the text before the first `-`.
 - Date: 2026-12-22
 - Decided by: the step 2 question round (bead rbd-aoe). Details and scenarios are in `docs/design/store-resolution-tests.md` sections 3.1, 3.2, 4b and 6 and in `docs/design/implementation-spec.md` sections 3 and 5.
 
