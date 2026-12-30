@@ -480,6 +480,7 @@ impl Planner<'_> {
             .entry(kind.to_string())
             .or_insert(0) += 1;
         self.report.dropped.comments += issue.comments().len();
+        self.drop_metadata(issue);
         self.gather_candidates(issue);
     }
 
@@ -592,6 +593,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue);
             self.gather_candidates(issue);
             return;
         }
@@ -632,6 +634,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue);
             self.gather_candidates(issue);
             return;
         }
@@ -2672,5 +2675,59 @@ mod tests {
         );
         assert!(!outcome.report.dropped.fields.contains_key("metadata"));
         assert!(!outcome.report.dropped.fields.contains_key("source_formula"));
+    }
+
+    #[test]
+    fn a_wisp_drops_its_metadata_keys() {
+        let records = [record(
+            "bd-wisp-meta",
+            &[
+                ("title", s("Wisp")),
+                ("ephemeral", json!(true)),
+                ("metadata", json!({"w.k": "v", "bad key": 1})),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.notes[0].label, "Wisp");
+        assert!(outcome.notes[0].metadata.is_empty());
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1), ("w.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn skipped_infra_and_preflight_problem_metadata_keys_are_counted() {
+        let records = [
+            record(
+                "bd-msg1",
+                &[
+                    ("title", s("Message")),
+                    ("issue_type", s("message")),
+                    ("metadata", json!({"m.k": "v"})),
+                ],
+            ),
+            record(
+                "bd-badp",
+                &[
+                    ("title", s("Bad priority")),
+                    ("priority", json!(9)),
+                    ("metadata", json!({"p.k": "v"})),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_priority");
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("m.k".to_string(), 1), ("p.k".to_string(), 1)])
+        );
     }
 }
