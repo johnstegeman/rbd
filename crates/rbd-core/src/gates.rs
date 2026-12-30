@@ -28,13 +28,14 @@ const ID_ATTEMPTS: u32 = 8;
 
 /// The gate columns every read returns, in this order: the gate's id, the
 /// gated issue, the type (`type_property` in the note), the state, the
-/// reason, the pass time and the creation fields.
+/// reason, the pass time, the creation fields and `properties(g)`, whose
+/// `meta.` properties carry the metadata.
 const COLUMNS: &str = "g.name, i.name, g.type, g.state, g.reason, g.checked_at, \
                        g.created_at, g.created_by, properties(g)";
 
 /// One gate as `gate add`, `gate list` and `gate resolve` return it: the
-/// gate's id, the issue it holds, its type, state, reason, pass time and
-/// creation fields.
+/// gate's id, the issue it holds, its type, state, reason, pass time,
+/// creation fields and metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gate {
     pub id: String,
@@ -248,8 +249,10 @@ pub fn resolve_gate(conn: &mut Connection, gate_id: &str, now: &str) -> Result<G
 /// The gate id is exact (no abbreviation) and a missing gate is exit 3. The
 /// set and remove lists follow [`crate::metadata::apply`]: a bad key or value
 /// and the 256-key limit are exit 6, setting and removing one key in one call
-/// is exit 2. A call that leaves the gate's metadata map unchanged writes
-/// nothing (`updated_at` does not move, the note bytes are unchanged).
+/// is exit 2. The request is validated before the gate is looked up, so a bad
+/// key on a missing gate is exit 6. A call that leaves the gate's metadata
+/// map unchanged writes nothing (`updated_at` does not move, the note bytes
+/// are unchanged).
 pub fn update_gate_metadata(
     conn: &mut Connection,
     gate_id: &str,
@@ -257,6 +260,7 @@ pub fn update_gate_metadata(
     remove: &[String],
     now: &str,
 ) -> Result<Gate> {
+    crate::metadata::validate_request(set, remove)?;
     let existing = read_gate(conn, gate_id)?
         .ok_or_else(|| Error::NotFound(format!("gate {gate_id} not found")))?;
     let current = existing.metadata.clone();

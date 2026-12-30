@@ -223,6 +223,39 @@ fn no_op_metadata_call_writes_nothing() {
 }
 
 #[test]
+fn a_title_and_metadata_update_land_together() {
+    let data = fresh("metadata-title-and-metadata");
+    let id = with_store_write(&data, |conn| {
+        create_issue(conn, &new_issue("old title"), "rbd", "tester", AT).map(|digest| digest.id)
+    })
+    .expect("create the issue");
+    with_store_write(&data, |conn| {
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: id.clone(),
+                title: Some("new title".to_string()),
+                set_metadata: set(&[("cost.total", "0.12")]),
+                ..IssueUpdate::default()
+            },
+            LATER,
+        )?;
+        Ok(())
+    })
+    .expect("update the title and the metadata in one call");
+
+    let shown = with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("show");
+    assert_eq!(shown.title, "new title", "the title clause landed");
+    assert_eq!(
+        shown.metadata,
+        BTreeMap::from([("cost.total".to_string(), "0.12".to_string())]),
+        "the metadata clause landed"
+    );
+    assert_eq!(shown.updated_at, LATER);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
 fn limits_are_counted_in_bytes() {
     // A key of 128 bytes is fine; 129 is exit 6.
     metadata::validate_key(&"k".repeat(MAX_KEY_BYTES)).expect("a 128-byte key");
@@ -544,6 +577,22 @@ fn gate_metadata_round_trips() {
     .unwrap_err();
     assert!(matches!(err, Error::NotFound(_)), "{err:?}");
     assert_eq!(err.exit_code(), 3);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_missing_gate_with_a_bad_metadata_key_is_validation() {
+    let data = fresh("metadata-gate-bad-key");
+    let err = with_store_write(&data, |conn| {
+        update_gate_metadata(conn, "gate-missing0", &set(&[("bad key", "v")]), &[], LATER)
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+    assert_eq!(
+        err.exit_code(),
+        6,
+        "the request is validated before the lookup"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 

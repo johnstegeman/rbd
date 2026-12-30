@@ -1016,6 +1016,7 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
     if let Some(type_) = &update.type_ {
         check_type(type_)?;
     }
+    // Validated here for error ordering; `metadata::apply` validates again.
     crate::metadata::validate_request(&update.set_metadata, &update.remove_metadata)?;
     // An exhaustive destructuring: a field added to `IssueUpdate` later must
     // be considered here, or this stops compiling.
@@ -1322,8 +1323,9 @@ impl Refusal {
     }
 }
 
-/// One pending gate in a refusal: its id, its type (`type` in JSON) and its
-/// reason, `null` when unset.
+/// One pending gate in a refusal: its id, its type (`type` in JSON,
+/// `unknown` when the note has no type property) and its reason, `null` when
+/// unset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GateRefusal {
     pub id: String,
@@ -1416,7 +1418,10 @@ fn close_gates(conn: &mut Connection, id: &str) -> Result<Vec<GateRefusal>> {
             let id = row.first().and_then(opt_str)?;
             Some(GateRefusal {
                 id,
-                type_: row.get(1).and_then(opt_str).unwrap_or_default(),
+                type_: row
+                    .get(1)
+                    .and_then(opt_str)
+                    .unwrap_or_else(|| "unknown".to_string()),
                 reason: row.get(2).and_then(opt_str),
             })
         })
@@ -1555,7 +1560,8 @@ fn close_order(ids: &[String], edges: &[(String, String)]) -> Vec<String> {
 /// (ADR 0016), inside the caller's write transaction.
 ///
 /// 1. Every id is resolved first (`IdMode::Write`): a malformed id (exit 6) or
-///    a missing one (exit 3) fails the whole call with nothing written.
+///    a missing one (exit 3) fails the whole call with nothing written. A
+///    repeated id counts once, in its first position.
 /// 2. The `BLOCKS` edges among the batch's ids order the walk topologically
 ///    (a blocker before what it blocks), ties broken by id so the result does
 ///    not depend on argument order.
@@ -1564,7 +1570,8 @@ fn close_order(ids: &[String], edges: &[(String, String)]) -> Vec<String> {
 ///    rest; an id that is `force`d, or whose open blockers and pending gates
 ///    are both empty, closes with [`close_resolved_unchecked`] and records a
 ///    [`CloseWarning`] when it still has open children; anything else joins
-///    `refused` and stays open for its dependents.
+///    `refused` and stays open for its dependents. A child that closes in the
+///    same batch is dropped from its parent's warning.
 /// 4. `closed` and `warnings` follow the walk, `refused` follows argument
 ///    order. Nothing is written when every id is refused.
 pub fn close_issues(
@@ -1613,6 +1620,15 @@ pub fn close_issues(
         }
         closed.push(digest);
     }
+    // Only children still open at the end of the batch warn: a child that
+    // closed in this same call leaves no warning behind.
+    let closed_ids: BTreeSet<&str> = closed.iter().map(|digest| digest.id.as_str()).collect();
+    for warning in &mut warnings {
+        warning
+            .children
+            .retain(|child| !closed_ids.contains(child.as_str()));
+    }
+    warnings.retain(|warning| !warning.children.is_empty());
     refused.sort_by_key(|refusal| {
         positions
             .get(refusal.id.as_str())
@@ -1638,8 +1654,12 @@ pub fn close_issue(
     now: &str,
 ) -> Result<Digest> {
     let ids = [id.to_string()];
-    let mut batch = close_issues(conn, &ids, reason, force, now)?.into_result()?;
-    Ok(batch.closed.remove(0))
+    let batch = close_issues(conn, &ids, reason, force, now)?.into_result()?;
+    batch
+        .closed
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Unexpected(format!("close of {id} produced no digest")))
 }
 
 /// The result of a reopen: the digests that reopened, and the per-id refusals
@@ -1990,6 +2010,8 @@ mod tests {
         })
         .expect("an issue with an open ancestor closes");
         assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
-        let _ = std::fs::remove_dir_all(&data);
+        // Remove the whole `rbd-issues-unit-<tag>-<pid>` parent, lock file
+        // included, not only its `data` directory.
+        let _ = std::fs::remove_dir_all(data.parent().expect("the temp store root"));
     }
 }

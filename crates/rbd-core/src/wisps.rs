@@ -88,9 +88,6 @@ pub fn create_wisp(
     actor: &str,
     now: &str,
 ) -> Result<Digest> {
-    if !new.set_metadata.is_empty() {
-        return Err(Error::Usage("wisps have no metadata".to_string()));
-    }
     validate_title(&new.title)?;
     let type_ = new
         .type_
@@ -100,6 +97,9 @@ pub fn create_wisp(
     let priority = new.priority.unwrap_or(DEFAULT_PRIORITY);
     check_priority(priority)?;
     let labels = normalise_labels(new.labels.iter())?;
+    if !new.set_metadata.is_empty() {
+        return Err(Error::Usage("wisps have no metadata".to_string()));
+    }
 
     let existing = wisp_names(conn)?;
     let nonce = random_nonce();

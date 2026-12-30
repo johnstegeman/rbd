@@ -95,6 +95,39 @@ fn close_force_succeeds_on_a_blocked_issue() {
 }
 
 #[test]
+fn close_force_succeeds_on_a_gated_issue() {
+    let (f, cwd) = store("close-guard-force-gate");
+    let gated = create_issue(&f, &cwd, "Gated", "ada");
+    let added = run_as(&f, &cwd, &["--json", "gate", "add", &gated], "ada");
+    added.ok();
+    let gate_id = added.json()["data"]["id"]
+        .as_str()
+        .expect("the gate id")
+        .to_string();
+
+    let run = run_as(&f, &cwd, &["--json", "close", &gated, "--force"], "ada");
+    run.ok();
+    let value = run.json();
+    assert_eq!(value["data"]["closed"][0]["id"], json!(gated), "{value}");
+    assert_eq!(value["data"]["refused"], json!([]), "{value}");
+
+    // The gate stays pending (it is still listed by `gate list --all` on the
+    // now closed issue) and nothing is appended to conflicts.jsonl. `rbd init`
+    // writes the file empty, so "no record" is an empty file.
+    let gates = common::gate_list(&f, &cwd, &["--all"]);
+    assert_eq!(gates.len(), 1, "{gates:?}");
+    assert_eq!(gates[0]["id"], json!(gate_id), "{gates:?}");
+    assert_eq!(gates[0]["state"], json!("pending"), "{gates:?}");
+    let conflicts = cwd.join(".rbd").join("conflicts.jsonl");
+    let bytes = std::fs::read(&conflicts).unwrap_or_default();
+    assert!(
+        bytes.is_empty(),
+        "a forced close records nothing: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
 fn close_closes_several_ids_in_either_order() {
     for (tag, reverse) in [
         ("close-guard-several-ab", false),

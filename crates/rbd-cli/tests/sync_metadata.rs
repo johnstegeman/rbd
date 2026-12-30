@@ -45,24 +45,6 @@ fn clock_of(f: &Fixture, cwd: &Path, id: &str) -> String {
         .to_string()
 }
 
-/// Create an issue with metadata flags and return its id.
-fn create_with_metadata(
-    f: &Fixture,
-    cwd: &Path,
-    title: &str,
-    flags: &[&str],
-    actor: &str,
-) -> String {
-    let mut args = vec!["--json", "create", title];
-    args.extend_from_slice(flags);
-    let run = run_as(f, cwd, &args, actor);
-    run.ok();
-    run.json()["data"]["id"]
-        .as_str()
-        .expect("the created issue id")
-        .to_string()
-}
-
 /// Add a gate to `issue` in `cwd` and return the gate id.
 fn add_gate(f: &Fixture, cwd: &Path, issue: &str, actor: &str) -> String {
     let run = run_as(f, cwd, &["--json", "gate", "add", issue], actor);
@@ -562,7 +544,13 @@ fn a_merged_union_over_the_key_limit_merges_and_doctor_warns() {
 fn a_noop_metadata_call_creates_no_note_change() {
     let f = Fixture::new("sync-meta-noop").expect("fixture");
     let c = two_clones(&f, "meta-noop");
-    let id = create_issue(&f, &c.a, "No-op metadata", ACTOR_A);
+    let id = create_with_metadata(
+        &f,
+        &c.a,
+        "No-op metadata",
+        &["--set-metadata", "same.key=v"],
+        ACTOR_A,
+    );
     sync_ok(&f, &c.a, ACTOR_A);
     sync_ok(&f, &c.b, ACTOR_B);
     let rel = issue_rel(&id);
@@ -592,6 +580,25 @@ fn a_noop_metadata_call_creates_no_note_change() {
             .expect("git status"),
         "",
         "the data work tree is still clean"
+    );
+
+    // Setting a key to the value it already holds changes nothing either.
+    let run = run_as(
+        &f,
+        &c.a,
+        &["update", &id, "--set-metadata", "same.key=v"],
+        ACTOR_A,
+    );
+    run.ok();
+    assert_eq!(
+        std::fs::read(c.data_a.join(&rel)).expect("read the note"),
+        before,
+        "setting a key to its current value leaves the note bytes identical"
+    );
+    assert_eq!(
+        clock_of(&f, &c.a, &id),
+        clock_before,
+        "setting a key to its current value does not move updated_at"
     );
 
     // With nothing written there is nothing for sync to commit or merge.

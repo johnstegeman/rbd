@@ -712,17 +712,17 @@ fn leftover_lock_files_warn_when_the_sidecar_is_missing() {
 /// past the cap, so a node over it is seeded the way a merge leaves it.
 fn seed_metadata_keys(f: &Fixture, label: &str, id: &str, count: usize) {
     let data = data_dir(f);
-    let mut props = relate::ValueMap::new();
-    for index in 0..count {
-        props.insert(
-            format!("meta.over.{index:04}"),
-            Value::String(format!("v{index}").into()),
-        );
-    }
     rbd_core::with_store_write(&data, |conn| {
+        let mut props = relate::ValueMap::new();
+        for index in 0..count {
+            props.insert(
+                format!("meta.over.{index:04}"),
+                Value::String(format!("v{index}").into()),
+            );
+        }
         let mut bound = BTreeMap::new();
         bound.insert("id".to_string(), Value::String(id.to_string().into()));
-        bound.insert("props".to_string(), Value::Map(Arc::new(props.clone())));
+        bound.insert("props".to_string(), Value::Map(Arc::new(props)));
         conn.query_with_params(
             &format!("MATCH (n:{label} {{name: $id}}) SET n += $props"),
             bound,

@@ -7,7 +7,9 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{create_issue, gate_list, ok_json, run_as, show, Fixture};
+use common::{
+    create_issue, create_with_metadata, gate_list, ok_json, run_as, show, Fixture, ACTOR_A,
+};
 use serde_json::json;
 
 /// A fresh store at `ws` (prefix `rbd`), initialised as `ada`.
@@ -17,14 +19,6 @@ fn store(tag: &str) -> (Fixture, PathBuf) {
     let cwd = f.path("ws");
     run_as(&f, &cwd, &["init", "--local", "--prefix", "rbd"], "ada").ok();
     (f, cwd)
-}
-
-/// Create an issue through the CLI and return its id.
-fn create_with_metadata(f: &Fixture, cwd: &Path, title: &str, flags: &[&str]) -> String {
-    let mut args = vec!["create", title];
-    args.extend_from_slice(flags);
-    let created = ok_json(f, cwd, &args);
-    created["data"]["id"].as_str().expect("id").to_string()
 }
 
 /// `rbd --json gate add <issue>` and return the gate id.
@@ -46,6 +40,7 @@ fn create_and_update_set_metadata() {
             "--set-metadata",
             "other=1",
         ],
+        ACTOR_A,
     );
     let shown = show(&f, &cwd, &id);
     assert_eq!(
@@ -80,7 +75,7 @@ fn create_and_update_set_metadata() {
 #[test]
 fn set_metadata_splits_at_the_first_equals() {
     let (f, cwd) = store("metadata-split");
-    let id = create_with_metadata(&f, &cwd, "Equals", &["--set-metadata", "k=a=b"]);
+    let id = create_with_metadata(&f, &cwd, "Equals", &["--set-metadata", "k=a=b"], ACTOR_A);
     let shown = show(&f, &cwd, &id);
     assert_eq!(shown["metadata"], json!({"k": "a=b"}), "{shown}");
 }
@@ -121,7 +116,7 @@ fn create_takes_no_remove_metadata_flag() {
 #[test]
 fn empty_value_is_allowed() {
     let (f, cwd) = store("metadata-empty-value");
-    let id = create_with_metadata(&f, &cwd, "Empty", &["--set-metadata", "k="]);
+    let id = create_with_metadata(&f, &cwd, "Empty", &["--set-metadata", "k="], ACTOR_A);
     let shown = show(&f, &cwd, &id);
     assert_eq!(shown["metadata"], json!({"k": ""}), "{shown}");
 }
@@ -131,7 +126,13 @@ fn limits_are_bytes_not_characters() {
     let (f, cwd) = store("metadata-bytes");
     // `é` is two UTF-8 bytes: 512 of them are 1,024 bytes and accepted.
     let at_limit = format!("k={}", "é".repeat(512));
-    let id = create_with_metadata(&f, &cwd, "At the limit", &["--set-metadata", &at_limit]);
+    let id = create_with_metadata(
+        &f,
+        &cwd,
+        "At the limit",
+        &["--set-metadata", &at_limit],
+        ACTOR_A,
+    );
     let shown = show(&f, &cwd, &id);
     assert_eq!(
         shown["metadata"]["k"].as_str().map(str::len),
@@ -346,6 +347,7 @@ fn show_carries_a_flat_metadata_object() {
             "--set-metadata",
             "review.verdict=done",
         ],
+        ACTOR_A,
     );
     let run = run_as(&f, &cwd, &["--json", "show", &id], "ada");
     run.ok();
@@ -384,7 +386,13 @@ fn show_metadata_round_trips_a_yaml_quoted_value() {
     // YAML frontmatter and read back byte-exact.
     let value = "a: \"b\"\nc";
     let entry = format!("note.yaml={value}");
-    let id = create_with_metadata(&f, &cwd, "Quoted", &["--set-metadata", entry.as_str()]);
+    let id = create_with_metadata(
+        &f,
+        &cwd,
+        "Quoted",
+        &["--set-metadata", entry.as_str()],
+        ACTOR_A,
+    );
     let shown = show(&f, &cwd, &id);
     assert_eq!(shown["metadata"], json!({"note.yaml": value}), "{shown}");
 }

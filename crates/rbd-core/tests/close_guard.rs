@@ -164,7 +164,7 @@ fn force_closes_a_gated_issue_and_leaves_the_gate_pending() {
 }
 
 #[test]
-fn open_children_close_with_a_warning() {
+fn open_children_do_not_refuse_the_close() {
     let data = temp_data("close-guard-children");
     let parent = seed(&data, "Parent", None);
     let child = seed(&data, "Child", Some(&parent));
@@ -174,6 +174,33 @@ fn open_children_close_with_a_warning() {
     assert_eq!(digest.status, "closed");
     let shown = with_store_read(&data, |conn| show_issue(conn, &child, false)).expect("show");
     assert_eq!(shown.status, "open", "the child is only warned about");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_child_closed_in_the_same_batch_produces_no_warning() {
+    let data = temp_data("close-guard-child-in-batch");
+    let parent = seed(&data, "Parent", None);
+    // A child id is `<parent>.<n>`, so the parent always walks first and the
+    // warning recorded when it closes must be filtered by what the batch
+    // closes.
+    let child = seed(&data, "Child", Some(&parent));
+    assert!(parent < child, "the parent walks before its child");
+
+    let batch = with_store_write(&data, |conn| {
+        close_issues(conn, &[parent.clone(), child.clone()], None, false, NOW2)
+    })
+    .expect("a parent and its child close in one batch");
+    assert!(batch.refused.is_empty(), "{:?}", batch.refused);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+    let closed: Vec<&str> = batch
+        .closed
+        .iter()
+        .map(|digest| digest.id.as_str())
+        .collect();
+    assert_eq!(closed, vec![parent.as_str(), child.as_str()]);
+    let shown = with_store_read(&data, |conn| show_issue(conn, &child, false)).expect("show");
+    assert_eq!(shown.status, "closed", "the child closed in the same batch");
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -198,6 +225,37 @@ fn waits_for_and_ancestors_do_not_refuse() {
     })
     .expect("an open ancestor does not refuse");
     assert_eq!(closed.status, "closed");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn transitive_blockers_and_waiters_do_not_refuse() {
+    let data = temp_data("close-guard-transitive");
+    // A blocks B, B blocks C and X waits for B: C is transitively blocked by
+    // A, and B has an incoming WAITS_FOR from X.
+    let a = seed(&data, "A", None);
+    let b = seed(&data, "B", None);
+    let c = seed(&data, "C", None);
+    let x = seed(&data, "X", None);
+    with_store_write(&data, |conn| {
+        dep_add(conn, &a, "blocks", &b, "tester", NOW)?;
+        dep_add(conn, &b, "blocks", &c, "tester", NOW)?;
+        dep_add(conn, &x, "waits_for", &b, "tester", NOW)
+    })
+    .expect("A blocks B, B blocks C and X waits for B");
+
+    // Only a direct open BLOCKS blocker refuses: A's transitive dependent C
+    // does not refuse A's close.
+    let closed = with_store_write(&data, |conn| close_issue(conn, &a, None, false, NOW2))
+        .expect("a transitive blocker closes");
+    assert_eq!(closed.status, "closed");
+
+    // B's blocker A is closed and X's incoming WAITS_FOR does not refuse.
+    let closed = with_store_write(&data, |conn| close_issue(conn, &b, None, false, NOW2))
+        .expect("an incoming WAITS_FOR does not refuse");
+    assert_eq!(closed.status, "closed");
+    let shown = with_store_read(&data, |conn| show_issue(conn, &c, false)).expect("show c");
+    assert_eq!(shown.status, "open", "the dependent C is left open");
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -283,8 +341,15 @@ fn close_order_is_independent() {
     let mut results = Vec::new();
     for order in ["a-then-b", "b-then-a"] {
         let data = temp_data(&format!("close-guard-order-{order}"));
-        let a = seed(&data, "A", None);
-        let b = seed(&data, "B", None);
+        // Seed ids until the blocked id sorts before its blocker, so a plain
+        // id-ordered walk cannot pass the order assertion below by accident.
+        let (a, b) = loop {
+            let a = seed(&data, "A", None);
+            let b = seed(&data, "B", None);
+            if b < a {
+                break (a, b);
+            }
+        };
         with_store_write(&data, |conn| dep_add(conn, &a, "blocks", &b, "tester", NOW))
             .expect("add the blocking edge");
         let ids = if order == "a-then-b" {

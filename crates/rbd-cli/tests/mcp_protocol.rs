@@ -1645,6 +1645,45 @@ async fn close_refusal_carries_the_cli_details() {
 }
 
 #[tokio::test]
+async fn close_reports_the_closed_ids_alongside_a_refusal() {
+    let f = Fixture::new("mcp-close-partial").expect("fixture");
+    let cwd = store(&f);
+    let blocker = common::create_issue(&f, &cwd, "Blocker", ACTOR_A);
+    let blocked = common::create_issue(&f, &cwd, "Blocked", ACTOR_A);
+    let free = common::create_issue(&f, &cwd, "Free", ACTOR_A);
+    let client = connect(&f, &cwd, &[]).await;
+    data(
+        &call(
+            &client,
+            "dep",
+            json!({"action": "add", "from": blocker, "type": "blocks", "to": blocked}),
+        )
+        .await,
+    );
+
+    let refused = call(&client, "close", json!({"ids": [free, blocked]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.clone().expect("error body");
+    assert_eq!(body["code"], json!("blocked"), "{body}");
+    assert_eq!(body["details"]["closed"], json!([free]), "{body}");
+    assert_eq!(
+        body["details"]["refused"][0]["id"],
+        json!(blocked),
+        "{body}"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": free})).await)["status"],
+        json!("closed"),
+        "the free id in the batch closed"
+    );
+    assert_eq!(
+        data(&call(&client, "show", json!({"id": blocked})).await)["status"],
+        json!("open")
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn reopen_takes_ids() {
     let f = Fixture::new("mcp-reopen-batch").expect("fixture");
     let cwd = store(&f);
