@@ -136,7 +136,9 @@ message:
   directory, beside `config.yaml` and `data/` — never synced, never walked by `validate` or
   `doctor`); `~/.rbd/formulas/`. Empty segments in `RBD_FORMULA_PATH` and directories that do not
   exist or cannot be read are skipped **(builder call)**. A relative directory is resolved
-  against the working directory.
+  against the working directory. A name with no hit anywhere (and no `--file`) is exit 3
+  (`not_found`), and the message names every directory that was searched (owner ruling
+  2026-12-30).
 - `~` comes from the existing account-home lookup in `resolve.rs` (`account_home_dir`:
   `HOME`, else `USERPROFILE` on Windows, else none — the user directory is then skipped)
   **(builder call)**. No new dependency.
@@ -152,10 +154,11 @@ message:
 
 ### Data model (ruling 3, clarifications 1, 4 and 5)
 
-- **Root.** An Issue of type `molecule`, status `open`, priority 2, title the substituted formula
-  `description` when it has one, else the formula name **(builder call: the ruling does not set
-  the root title; this is the line the widget shows)**, description the substituted formula
-  `description`. The root carries the formula's own `--label`s and nothing else.
+- **Root.** An Issue of type `molecule`, status `open`, priority 2, **title the formula name**
+  (owner ruling 2026-12-30: bd sets the root's title to `f.Formula`, and the pi-rex widget's
+  topic fallback reads `molecule_title`), description the substituted formula `description`
+  (absent when the formula has none). The root carries the formula's own `--label`s, every
+  `--label` given to the pour, and any `--unique-label` value.
 - **Steps.** One child Issue per step, in formula order, with the dotted ids `<root>.1`,
   `<root>.2`, … minted by the existing `ids::child_id` from the root id — the dotted number is
   the workflow order. Each step carries the label `step:<id>` plus the formula's `labels` plus
@@ -207,8 +210,10 @@ rbd mol pour <name> [--file <path>] [--var K=V]... [--label L]... [--unique-labe
   closed** (clarification 1): a molecule whose steps are all closed but whose root is still open
   counts, and its `progress` is `{done, total}` as in `mol show`. Without `--unique-label` there
   is no guard. Several matching molecules are all listed, sorted by root id, and all named in
-  the message. The guard is per store: it reads the store in the same transaction, under the
-  same lock, as the writes.
+  the message. **`--unique-label L` also implies `--label L`** (owner ruling 2026-12-30): the new
+  molecule's root and every step carry `L`, whether or not `--label L` was given (giving both is
+  harmless), or the guard could never fire on the next pour. The guard is per store: it reads the
+  store in the same transaction, under the same lock, as the writes.
 - **`--dry-run`** does everything except the write: the formula validation, the variable checks,
   the id and label work, and the `--unique-label` guard — so a dry run that the real pour would
   refuse exits 4 `molecule_exists` (clarification 2). It writes nothing and returns the same
@@ -217,10 +222,10 @@ rbd mol pour <name> [--file <path>] [--var K=V]... [--label L]... [--unique-labe
   `gate_id` null only on a dry run. Text prints the root and each step with its id, and **ends
   with the root id** so a script can take the last line.
 - **Labels.** `--label` is applied to the root and to every step, together with `step:<id>` and
-  the formula's `labels` on the steps; all labels are normalised as `create`/`update` do
-  (deduplicated, sorted, empty refused). A label starting with `step:`, in a formula's `labels`
-  or in a `--label` value, is refused, exit 6 naming it: that prefix is the caller's step
-  protocol **(builder call)**.
+  the formula's `labels` on the steps, plus the `--unique-label` value on both (ruling 2); all
+  labels are normalised as `create`/`update` do (deduplicated, sorted, empty refused). A label
+  starting with `step:`, in a formula's `labels` or in a `--label` value, is refused, exit 6
+  naming it: that prefix is the caller's step protocol **(builder call)**.
 - **Several pours.** Without `--unique-label` two pours of the same formula both succeed, in one
   store and across clones; ids differ because they are minted per root.
 
@@ -287,14 +292,14 @@ progress: {done, total}}`:
 - `progress` is `{done, total}`: closed steps over all steps, the same pair the guard's
   `molecule_exists` details carry.
 
-**Open question for the owner (raised 2026-12-30).** Checked as instructed: bd's real
+**Answered (owner, 2026-12-30): the ruled shape stands.** Checked as asked: bd's real
 `mol show --json` is a subgraph, `{root, issues, dependencies, variables, is_compound,
 bonded_from}` (`beads/cmd/bd/mol_show.go`), with no `steps` and no `progress`. No pi-rex parser
-reads it: pi-beads passes `mol show <id> --json` through verbatim
-(`packages/pi-beads/src/index.ts:2414-2433`) under a loose output schema, and the widget never
-calls it. So the ruled `{root, steps, progress}` conflicts with bd's shape but not with any
-parser, and the addendum's principle does not decide it. The shape above stands unless the
-owner rules otherwise.
+reads it (pi-beads passes `mol show <id> --json` through verbatim,
+`packages/pi-beads/src/index.ts:2414-2433`, under a loose output schema; the widget never calls
+it), so nothing depends on bd's subgraph shape. rbd keeps `{root, steps: [...], progress}` and
+says in the README and `remaining-commands.md` that it differs from bd's `{root, issues,
+dependencies, ...}` subgraph.
 
 ### Sync (ruling 6)
 
@@ -323,13 +328,17 @@ two-clone test covers it.
   marked built), the data-model section (`molecule` in the type list, dotted step ids, gate
   metadata `step`, `mol.formula` / `mol.formula_version`), the command rows for
   `mol pour|show|current`, `ready --mol` and `formula list`, section 5's JSON shapes, and the
-  error table's new `molecule_exists` row.
+  error table's new `molecule_exists` row, and the `not_found` (exit 3) row for a formula name no
+  directory holds, whose message lists every directory searched.
 - `docs/design/remaining-commands.md`: formulas and molecules leave the cut row and point at
-  ADR 0018.
+  ADR 0018, and say that `mol show`'s `{root, steps, progress}` differs from bd's
+  `{root, issues, dependencies, ...}` subgraph (owner, 2026-12-30).
 - `docs/design/prd.md`: the Molecules row's "refuses when an unfinished molecule of that formula
   exists" becomes the opt-in `--unique-label` guard of ADR 0018.
 - `README.md`: the new commands in the command tour, `RBD_FORMULA_PATH` beside the other
-  environment variables, and the `tools/list` note if it names a size.
+  environment variables, the `--unique-label` guard (`L` is also a label on the molecule; a name
+  with no hit is exit 3 naming the directories searched), the note that `mol show` differs from
+  bd's subgraph shape, and the `tools/list` note if it names a size.
 - `CHANGELOG.md`: one entry under the unreleased heading.
 - **ADR 0018 edit, in the implementation change and not before** (owner permission 2026-12-30):
   exactly one sentence of the decision text changes, in the "Reads, with bd's field names"
@@ -344,8 +353,10 @@ two-clone test covers it.
   and add one Consequences line: "pi-rex's molecule widget needs one change: its gate-waiting
   view scans steps for `issue_type === \"gate\"`, which rbd does not emit; it reads the `gate`
   field on each step instead." The Consequences line that records the measured `tools/list`
-  size (if the house style records it there) is the only other ADR change. No other ADR text
-  and no ruling comment is touched.
+  size (if the house style records it there) is the only other change to the decision text.
+  One Context count is also corrected in the same change (owner permission 2026-12-30): ADR
+  0018's Context says the superpowers formula has "13 steps"; version 3 has 12 steps and 3
+  human gates, so the count becomes 12. No other ADR text and no ruling comment is touched.
 
 ## Clarifications (owner, 2026-12-30)
 
@@ -370,10 +381,21 @@ two-clone test covers it.
    destructive tools and `close --force`.
 8. ADR 0018 gets exactly one decision-text edit (the `mol current` sentence) and one
    Consequences line, in the implementation change and not before — see Docs.
+9. (spec review, 2026-12-30) The root's title is the formula name; the substituted formula
+   description goes on the root's description (bd sets the root title to `f.Formula`; the widget's
+   topic fallback reads `molecule_title`).
+10. `--unique-label L` implies `--label L`: the root and every step carry `L` whether or not
+    `--label L` was given, or the guard could never fire on the next pour.
+11. A formula name that no directory holds (and no `--file`) is exit 3 `not_found`, and the
+    message names every directory searched.
+12. ADR 0018's Context count "13 steps" becomes 12 (version 3 has 12 steps and 3 gates), in the
+    same implementation change as the other ADR edit.
+13. `mol show` keeps the ruled `{root, steps, progress}` shape; the README and
+    `remaining-commands.md` state that it differs from bd's `{root, issues, dependencies, ...}`
+    subgraph.
 
 ## Builder calls
 
-- The root's title is the substituted formula `description`, else the formula name.
 - A step id's charset (`[a-z0-9][a-z0-9_-]*`, at most 64 characters).
 - `formula list` never fails: a file that does not parse is listed with null `description` and
   `version`.
@@ -419,7 +441,9 @@ two-clone test covers it.
 ## Test plan
 
 - **The real formula, end to end** (core and CLI): pour the fixture with `--var topic=...`; the
-  root is type `molecule` with `mol.formula` and `mol.formula_version` `"3"`; twelve steps with
+  root is type `molecule`, titled with the formula name `superpowers-workflow`, its description
+  the substituted formula description, and carries `mol.formula` and `mol.formula_version` `"3"`;
+  twelve steps with
   dotted ids `<root>.1`…`<root>.12`, each carrying `step:<id>`, `mol.formula` and
   `mol.formula_version`; `needs` as `BLOCKS` edges; three human gates, each carrying metadata
   `step`. Then walk it with `mol current` / `ready --mol`: `current_step` is `explore`; after
@@ -439,9 +463,11 @@ two-clone test covers it.
   with neither default nor `--var`; forward `needs`.
 - **Pour guard**: a second pour with the same `--unique-label` is exit 4, code
   `molecule_exists`, message naming the existing root, details `existing: [{root, title, status,
-  progress}]`; a closed root does not refuse; a root whose steps are all closed but still open
-  does refuse with `done == total`; a different label does not refuse; no `--unique-label`, no
-  guard; two pours of the same formula both succeed.
+  progress}]` (the `title` is the formula name); a closed root does not refuse; a root whose
+  steps are all closed but still open does refuse with `done == total`; a different label does
+  not refuse; no `--unique-label`, no guard; two pours of the same formula both succeed; a pour
+  with *only* `--unique-label ws:k` puts `ws:k` on the root and every step, and a second pour
+  with the same flag is refused.
 - **Dry run**: writes no note and mints no id (`root: null`, `id: null`, `gate_id: null`);
   a dry run that the guard would refuse exits 4 `molecule_exists`; a dry run of an invalid
   formula exits 6.
@@ -470,7 +496,8 @@ two-clone test covers it.
   file is listed with `shadowed: true` and the later one is not used; a missing dir is skipped;
   a broken file is listed with nulls and fails on pour; `RBD_FORMULA_PATH` with several dirs
   and an empty segment; the Windows separator is unit-tested through the same splitter (a pure
-  function taking the separator) rather than only on Windows.
+  function taking the separator) rather than only on Windows; a name no directory holds (and no
+  `--file`) is exit 3 `not_found` with every searched directory named in the message.
 - **Two-clone sync**: both clones pour the same formula, sync, both molecules exist, `validate`
   passes, `mol current` without a root is exit 6 with two candidates.
 - **MCP**: `discover_tools` lists the four new tools; `mol_pour` is an ordinary write tool
@@ -499,12 +526,14 @@ two-clone test covers it.
 
 1. `rbd mol pour|show|current`, `rbd ready --mol` and `rbd formula list` exist; the
    superpowers-workflow formula pours and walks end to end, with human gates on the gate steps
-   resolved through `gate resolve` before the step closes.
+   resolved through `gate resolve` before the step closes; a formula name no directory holds is
+   exit 3 naming the directories searched.
 2. `--type molecule` is accepted everywhere a type is; `create -t molecule` works; a molecule
    root is never in `ready`, never in `blocked` and never claimable; a template root is neither
    claimable nor ready.
 3. The `--unique-label` guard refuses a second unfinished molecule carrying the label, exit 4
-   code `molecule_exists`, naming the existing root and its `{done, total}` progress.
+   code `molecule_exists`, naming the existing root (title = the formula name) and its
+   `{done, total}` progress; the label is put on the new molecule as if given with `--label`.
 4. `mol current` JSON is bd's nested frame shape the pi-rex widget parses, with the additive
    `gate` field and the pi-rex-side gate-view change noted; `mol show` and `ready --mol` match
    the shapes above; all pinned by snapshot tests.
