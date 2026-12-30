@@ -107,8 +107,8 @@ fn formula_list_marks_a_shadowed_hit() {
     f.write("ws/.rbd/formulas/demo.formula.toml", &demo())
         .expect("write the store formula");
 
-    // The store's own directory is never a hit in `ws`: only the env dir is
-    // listed twice, the store copy shadowed by it.
+    // The env dir's copy shadows the store dir's copy: the env dir comes first
+    // on the search path, so the store row is the second, shadowed one.
     let run = run_as_env(
         &f,
         &cwd,

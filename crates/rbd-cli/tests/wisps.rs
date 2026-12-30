@@ -793,10 +793,10 @@ fn wisp_list_orders_by_priority_then_created_at_then_id() {
 }
 
 #[test]
-fn wisp_create_accepts_each_of_the_eight_types() {
+fn wisp_create_accepts_every_listed_type() {
     let (f, cwd) = store("wisp-types");
     for type_ in [
-        "task", "bug", "feature", "epic", "chore", "decision", "spike", "story",
+        "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
     ] {
         let digest = create_wisp_json(&f, &cwd, &[&format!("A {type_} wisp"), "-t", type_], "ada");
         assert_eq!(digest["type"], type_, "{digest}");

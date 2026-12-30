@@ -47,8 +47,8 @@ struct ClaimState {
 /// The observed states, in this order (design section 4):
 /// no such issue is exit 3; a Wisp is exit 6; a molecule root is exit 6
 /// (ADR 0018: a molecule is closed, not claimed, before any status rule); an
-/// `in_progress` issue claimed
-/// by this actor is an idempotent success (`changed: false`, nothing written);
+/// an `in_progress` issue claimed by this actor is an idempotent success
+/// (`changed: false`, nothing written);
 /// an `in_progress` issue claimed by another actor is exit 4 with `details`
 /// `{claimed_by, claimed_at}`; any other status than `open` (closed,
 /// `deferred`, `blocked`, or `in_progress` with no owner) is exit 6 "not

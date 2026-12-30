@@ -142,13 +142,15 @@ fn a_molecule_root_is_never_blocked() {
     let root = seed_root(&data, "superpowers-workflow");
     let blocker = seed_plain(&data, "A blocker");
     let blocked_plain = seed_plain(&data, "A plain blocked issue");
+    let gated_plain = seed_plain(&data, "A plain gated issue");
     with_store_write(&data, |conn| {
         dep_add(conn, &blocker, "blocks", &root, "tester", AT)?;
         add_gate(conn, &root, None, "human", "tester", AT)?;
         dep_add(conn, &blocker, "blocks", &blocked_plain, "tester", AT)?;
+        add_gate(conn, &gated_plain, None, "human", "tester", AT)?;
         Ok(())
     })
-    .expect("block and gate the root, and block a plain issue");
+    .expect("block and gate the root, block a plain issue and gate another");
 
     let blocked = blocked_ids(&data);
     assert!(
@@ -158,6 +160,11 @@ fn a_molecule_root_is_never_blocked() {
     assert!(
         blocked.contains(&blocked_plain),
         "a plain blocked issue is still returned: {blocked:?}"
+    );
+    assert!(
+        blocked.contains(&gated_plain),
+        "a plain gated issue is still returned (the gate half has its own \
+         positive control): {blocked:?}"
     );
 
     cleanup(data);

@@ -182,6 +182,21 @@ fn mol_label_filter_applies_and_errors_match_the_store_codes() {
     assert_eq!(labelled["data"]["ready_steps"], 1);
     assert_eq!(labelled["data"]["steps"][0]["id"], format!("{root}.1"));
 
+    // `--label-any` is keyed the same way: once the first step closes, the
+    // second is the ready one and matches on its own `step:` label.
+    run_as(&f, &cwd, &["close", &format!("{root}.1")], "ada").ok();
+    let any = ok_json(
+        &f,
+        &cwd,
+        &["ready", "--mol", &root, "--label-any", "step:b,step:nope"],
+    );
+    assert_eq!(any["data"]["ready_steps"], 1);
+    assert_eq!(any["data"]["steps"][0]["id"], format!("{root}.2"));
+    // `--include-wisps` is a no-op for `--mol`: a wisp carries no `PARENT_OF`
+    // parent, so it is never a step of the molecule.
+    let with_wisps = ok_json(&f, &cwd, &["ready", "--mol", &root, "--include-wisps"]);
+    assert_eq!(with_wisps["data"]["steps"][0]["id"], format!("{root}.2"));
+
     let missing = run_as(&f, &cwd, &["--json", "ready", "--mol", "nope"], "ada");
     missing.failed(3);
     assert_eq!(missing.json()["error"]["code"], "not_found");

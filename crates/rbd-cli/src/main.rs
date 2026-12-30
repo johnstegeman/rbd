@@ -15,14 +15,14 @@ use rbd_core::{
     list_formulas, list_gates, list_issues, list_memories, list_wisps, mol_current, mol_pour,
     mol_ready, mol_show, now_rfc3339_millis, parse_wisp_age, prime, promote_wisp, ready_issues,
     recall, release_issue, remember, reopen_issues, resolve_actor, resolve_gate, resolve_store,
-    run_merge_driver, show_issue, show_wisp, stats, step_key, sync_dry_run, sync_store,
-    update_routed, wisp_gc, with_store_read, with_store_write, CloseWarning, Comment,
-    ConflictRecord, ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest,
-    DoctorOptions, DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate,
-    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, ListFilter, MoleculeShow, NewIssue,
-    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ReadyMolecule,
-    ResolveRequest, Stats, SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp,
-    DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
+    run_merge_driver, show_issue, show_wisp, stats, sync_dry_run, sync_store, update_routed,
+    wisp_gc, with_store_read, with_store_write, CloseWarning, Comment, ConflictRecord,
+    ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GcOutcome,
+    InitOptions, InitOutcome, IssueRow, IssueUpdate, ListFilter, MoleculeShow, NewIssue,
+    PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome, ResolveRequest, Stats,
+    SyncOptions, SyncOutcome, UpdateOutcome, WhereOutput, Wisp, DEFAULT_PRIME_BUDGET,
+    DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE, GATE_TYPES,
 };
 
 #[derive(Parser)]
@@ -1296,11 +1296,14 @@ fn cmd_mol_pour(
     unique_label: Option<String>,
     dry_run: bool,
 ) -> Result<u8, Error> {
+    // The `--var K=V` flags are parsed before the store is resolved, so a
+    // malformed flag is a usage error (exit 2) wherever it is run.
+    let vars = parse_kv_flags("--var", var)?;
     let where_out = resolved(cli)?;
     let request = PourRequest {
         name: name.to_string(),
         file,
-        vars: parse_kv_flags("--var", var)?,
+        vars,
         labels: label.to_vec(),
         unique_label,
         dry_run,
@@ -1401,7 +1404,7 @@ fn print_frames(frames: &[CurrentFrame]) {
     for frame in frames {
         println!("molecule {} {}", frame.molecule_id, frame.molecule_title);
         let key = |row: &Option<IssueRow>| match row {
-            Some(row) => step_key(row).unwrap_or(&row.digest.id).to_string(),
+            Some(row) => row.step_key().unwrap_or(&row.digest.id).to_string(),
             None => "-".to_string(),
         };
         println!("current: {}", key(&frame.current_step));
@@ -1440,7 +1443,12 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
         if cli.json {
             println!("{}", Envelope::success(&ready).to_json());
         } else {
-            print_mol_ready_line(&ready);
+            // The text header: the molecule, then its `ready/total` counts,
+            // above the one digest line per ready step.
+            println!(
+                "molecule: {} — {} · {}/{} ready",
+                ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
+            );
             for digest in &ready.steps {
                 print_digest_line(digest);
             }
@@ -1456,15 +1464,6 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
         }
     }
     Ok(0)
-}
-
-/// The `ready --mol` text header: the molecule, then its `ready/total` counts,
-/// above the one digest line per ready step.
-fn print_mol_ready_line(ready: &ReadyMolecule) {
-    println!(
-        "molecule: {} — {} · {}/{} ready",
-        ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
-    );
 }
 
 /// `rbd blocked`: open digests with their reasons, in `list` order.

@@ -529,28 +529,20 @@ pub fn mol_pour(state: &ServerState, value: Value) -> Result<Value> {
     // A real pour holds the exclusive lock so the `--unique-label` guard
     // reads the store in the same transaction as the new notes; a dry run
     // writes nothing, so it runs under the shared lock as the CLI's does.
+    let pour = |conn: &mut _| {
+        rbd_core::mol_pour(
+            conn,
+            &state.workspace.store,
+            &request,
+            &state.workspace.prefix,
+            &state.actor,
+            &now,
+        )
+    };
     let outcome = if request.dry_run {
-        rbd_core::with_store_read(&state.workspace.data, |conn| {
-            rbd_core::mol_pour(
-                conn,
-                &state.workspace.store,
-                &request,
-                &state.workspace.prefix,
-                &state.actor,
-                &now,
-            )
-        })?
+        rbd_core::with_store_read(&state.workspace.data, pour)?
     } else {
-        rbd_core::with_store_write(&state.workspace.data, |conn| {
-            rbd_core::mol_pour(
-                conn,
-                &state.workspace.store,
-                &request,
-                &state.workspace.prefix,
-                &state.actor,
-                &now,
-            )
-        })?
+        rbd_core::with_store_write(&state.workspace.data, pour)?
     };
     serialize(&outcome)
 }

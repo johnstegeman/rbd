@@ -31,7 +31,7 @@ pub struct ToolSpec {
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "ready",
-        summary: "Return ready open issues (unblocked digests), optionally with wisps (include_wisps) and label filters (label, label_any), paged as {items, next_cursor}; with mol (a molecule root or step) return that molecule as {molecule_id, molecule_title, total_steps, ready_steps, steps}; limit default 50, max 200.",
+        summary: "Return ready open issues (unblocked digests), optionally with wisps (include_wisps) and label filters (label, label_any), paged as {items, next_cursor}; with mol (a molecule root or step) return that molecule as {molecule_id, molecule_title, total_steps, ready_steps, steps} (cursor is not accepted with mol); limit default 50, max 200.",
         hidden: false,
         read_only: true,
         destructive: false,

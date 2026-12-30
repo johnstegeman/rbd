@@ -21,9 +21,9 @@ use crate::formula::{
 use crate::gates::{add_gate, all_gates, update_gate_metadata, Gate};
 use crate::ids::{child_id, generate_id, parse_id, random_nonce};
 use crate::issues::{
-    create_note, list_of_strings, normalise_labels, opt_str, params, read_digest, read_digests,
-    resolve_issue_id, run, text, validate_title, Digest, IdMode, ListFilter, NewIssue, NewNote,
-    DEFAULT_PRIORITY, MOLECULE_TYPE,
+    create_edge, create_note, list_of_strings, normalise_labels, opt_str, params, read_digest,
+    read_digests, resolve_issue_id, run, text, validate_title, Digest, IdMode, ListFilter,
+    NewIssue, NewNote, DEFAULT_PRIORITY, MOLECULE_TYPE,
 };
 use crate::metadata::{apply, diff_props};
 use crate::readiness::{non_closed_reasons_map, ready_issues, Reason};
@@ -105,6 +105,17 @@ struct MoleculeSummary {
     progress: Progress,
 }
 
+impl MoleculeSummary {
+    /// The one line both messages name the molecule by:
+    /// `<root> (<status>, <done>/<total> done)`.
+    fn describe(&self) -> String {
+        format!(
+            "{} ({}, {}/{} done)",
+            self.root, self.status, self.progress.done, self.progress.total
+        )
+    }
+}
+
 /// One step of `mol show`: its digest row, the formula step keys it needs
 /// (ordered by the blockers' dotted numbers) and its newest gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,11 +136,13 @@ pub struct MoleculeShow {
 }
 
 /// A step of the molecule planned in memory: the resolved formula step, the
-/// minted id and the normalised labels.
+/// minted id, the normalised labels and the minted ids of the steps it needs
+/// (resolved during planning, so the write phase only looks them up).
 struct PlannedStep<'a> {
     step: &'a ResolvedStep,
     id: String,
     labels: Vec<String>,
+    needs: Vec<String>,
 }
 
 /// Read (or find and read) the formula, resolve the variables and build the
@@ -155,10 +168,12 @@ pub fn mol_pour(
     // not slip through, and nothing is written under the caller's transaction.
     validate_title(&resolved.name)?;
     for step in &resolved.steps {
-        validate_title(&step.title).map_err(|_| {
+        validate_title(&step.title).map_err(|err| {
             Error::Validation(format!(
-                "formula {}: step {:?}: title must not be empty",
-                resolved.name, step.key
+                "formula {}: step {:?}: {}",
+                resolved.name,
+                step.key,
+                err.message()
             ))
         })?;
     }
@@ -169,7 +184,7 @@ pub fn mol_pour(
         pour_labels.push(unique.clone());
     }
     check_labels(&pour_labels)?;
-    let root_labels = normalise_labels(pour_labels.iter())?;
+    let molecule_labels = normalise_labels(pour_labels.iter())?;
     if let Some(unique) = &req.unique_label {
         check_unique_label(conn, unique)?;
     }
@@ -193,12 +208,41 @@ pub fn mol_pour(
         taken.push(id.clone());
         let mut labels: Vec<String> = vec![format!("{STEP_LABEL_PREFIX}{}", step.key)];
         labels.extend(step.labels.iter().cloned());
-        labels.extend(root_labels.iter().cloned());
+        labels.extend(molecule_labels.iter().cloned());
         planned.push(PlannedStep {
             step,
             id,
             labels: normalise_labels(labels.iter())?,
+            needs: Vec::new(),
         });
+    }
+
+    // Every `needs` key becomes its planned step id here, in the planning
+    // phase: `parse_formula` already refuses an unknown need, so the write
+    // phase below has no validation error path left and "a validation failure
+    // writes nothing" holds by construction.
+    {
+        let id_by_key: BTreeMap<&str, &str> = planned
+            .iter()
+            .map(|planned| (planned.step.key.as_str(), planned.id.as_str()))
+            .collect();
+        let mut needs: Vec<Vec<String>> = Vec::with_capacity(planned.len());
+        for planned in &planned {
+            let mut ids: Vec<String> = Vec::with_capacity(planned.step.needs.len());
+            for need in &planned.step.needs {
+                let needed = id_by_key.get(need.as_str()).ok_or_else(|| {
+                    Error::Validation(format!(
+                        "formula {}: step {:?} needs unknown step {need:?}",
+                        resolved.name, planned.step.key
+                    ))
+                })?;
+                ids.push(needed.to_string());
+            }
+            needs.push(ids);
+        }
+        for (planned, ids) in planned.iter_mut().zip(needs) {
+            planned.needs = ids;
+        }
     }
 
     if req.dry_run {
@@ -224,7 +268,7 @@ pub fn mol_pour(
         resolved.description.as_deref(),
         MOLECULE_TYPE,
         DEFAULT_PRIORITY,
-        &root_labels,
+        &molecule_labels,
         &metadata,
         actor,
         now,
@@ -243,23 +287,13 @@ pub fn mol_pour(
             actor,
             now,
         )?;
-        write_edge(conn, "PARENT_OF", &root, &planned.id, actor, now)?;
+        create_edge(conn, "PARENT_OF", &root, &planned.id, actor, now)?;
     }
 
     // `needs` edges once every step exists, since a step may need a later one.
-    let id_by_key: BTreeMap<&str, &str> = planned
-        .iter()
-        .map(|planned| (planned.step.key.as_str(), planned.id.as_str()))
-        .collect();
     for planned in &planned {
-        for need in &planned.step.needs {
-            let needed = id_by_key.get(need.as_str()).ok_or_else(|| {
-                Error::Validation(format!(
-                    "formula {}: step {:?} needs unknown step {need:?}",
-                    resolved.name, planned.step.key
-                ))
-            })?;
-            write_edge(conn, "BLOCKS", needed, &planned.id, actor, now)?;
+        for needed in &planned.needs {
+            create_edge(conn, "BLOCKS", needed, &planned.id, actor, now)?;
         }
     }
 
@@ -401,7 +435,8 @@ pub struct ReadyMolecule {
 /// closed step is dropped by the open-only ready listing, a step behind an
 /// unmet `needs` or a pending gate is a blocked row, and `filter` still
 /// applies. `filter.limit` truncates `steps` only; `ready_steps` is counted
-/// before it.
+/// before it. `filter.include_wisps` is a no-op here: a wisp carries no
+/// `PARENT_OF` parent, so it is never a step of the molecule.
 pub fn mol_ready(
     conn: &mut Connection,
     target: &str,
@@ -409,7 +444,10 @@ pub fn mol_ready(
 ) -> Result<ReadyMolecule> {
     let root = resolve_molecule_root(conn, target)?;
     let title = read_digest(conn, &root)?.title;
-    let total_steps = ordered_step_ids(conn, &root)?.len();
+    // The same step list `mol show` reports, so `total_steps` and the rows
+    // below can never disagree.
+    let step_ids = ordered_step_ids(conn, &root)?;
+    let total_steps = step_ids.len();
     let ready = ready_issues(
         conn,
         &ListFilter {
@@ -417,9 +455,10 @@ pub fn mol_ready(
             ..filter.clone()
         },
     )?;
+    let step_set: BTreeSet<&str> = step_ids.iter().map(String::as_str).collect();
     let mut steps: Vec<Digest> = ready
         .into_iter()
-        .filter(|digest| digest.parent.as_deref() == Some(root.as_str()))
+        .filter(|digest| step_set.contains(digest.id.as_str()))
         .collect();
     let ready_steps = steps.len();
     if let Some(limit) = filter.limit {
@@ -481,11 +520,13 @@ pub fn mol_current(conn: &mut Connection, target: Option<&str>) -> Result<Vec<Cu
     Ok(vec![current_frame(conn, &root)?])
 }
 
-/// The formula step key a `mol current` row carries in its `step:<key>` label,
-/// `None` when the row has none (a hand-made step). The CLI's text form prints
-/// the key and falls back to the id.
-pub fn step_key(row: &IssueRow) -> Option<&str> {
-    step_label_key(Some(&row.digest))
+impl IssueRow {
+    /// The formula step key the row carries in its `step:<key>` label, `None`
+    /// when the row has none (a hand-made step). The CLI's text form prints
+    /// the key and falls back to the id.
+    pub fn step_key(&self) -> Option<&str> {
+        step_label_key(Some(&self.digest))
+    }
 }
 
 /// The frame of one molecule: its steps in dotted order with their statuses
@@ -505,7 +546,12 @@ fn current_frame(conn: &mut Connection, root: &str) -> Result<CurrentFrame> {
                 .get(id)
                 .expect("every ordered step id was read")
                 .clone(),
-            created_at: created.get(id).cloned().unwrap_or_default(),
+            // The widget sorts on `created_at`, so a step that reached the
+            // frame without one is a bug, not a default.
+            created_at: created
+                .get(id)
+                .cloned()
+                .expect("every ordered step id was read with its created_at"),
         });
     }
     let mut steps: Vec<StepEntry> = Vec::with_capacity(rows.len());
@@ -544,8 +590,10 @@ fn current_frame(conn: &mut Connection, root: &str) -> Result<CurrentFrame> {
 fn unfinished_root(conn: &mut Connection) -> Result<String> {
     let rows = run(
         conn,
-        "MATCH (r:Issue) WHERE r.type = 'molecule' AND r.status <> 'closed' \
-         RETURN r.name, r.title, r.status ORDER BY r.name",
+        &format!(
+            "MATCH (r:Issue) WHERE r.type = '{MOLECULE_TYPE}' AND r.status <> 'closed' \
+             RETURN r.name, r.title, r.status ORDER BY r.name"
+        ),
         BTreeMap::new(),
     )?;
     let mut candidates: Vec<MoleculeSummary> = Vec::new();
@@ -567,18 +615,7 @@ fn unfinished_root(conn: &mut Connection) -> Result<String> {
         )),
         1 => Ok(candidates.remove(0).root),
         _ => {
-            let named: Vec<String> = candidates
-                .iter()
-                .map(|candidate| {
-                    format!(
-                        "{} ({}, {}/{} done)",
-                        candidate.root,
-                        candidate.status,
-                        candidate.progress.done,
-                        candidate.progress.total
-                    )
-                })
-                .collect();
+            let named: Vec<String> = candidates.iter().map(MoleculeSummary::describe).collect();
             Err(Error::Validation(format!(
                 "{} unfinished molecules: {}; name one",
                 candidates.len(),
@@ -823,8 +860,10 @@ fn check_labels(labels: &[String]) -> Result<()> {
 fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
     let rows = run(
         conn,
-        "MATCH (r:Issue) WHERE r.type = 'molecule' AND r.status <> 'closed' \
-         RETURN r.name, r.title, r.status, r.labels ORDER BY r.name",
+        &format!(
+            "MATCH (r:Issue) WHERE r.type = '{MOLECULE_TYPE}' AND r.status <> 'closed' \
+             RETURN r.name, r.title, r.status, r.labels ORDER BY r.name"
+        ),
         BTreeMap::new(),
     )?;
     let mut existing: Vec<MoleculeSummary> = Vec::new();
@@ -846,15 +885,7 @@ fn check_unique_label(conn: &mut Connection, label: &str) -> Result<()> {
     if existing.is_empty() {
         return Ok(());
     }
-    let named: Vec<String> = existing
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} ({}, {}/{} done)",
-                entry.root, entry.status, entry.progress.done, entry.progress.total
-            )
-        })
-        .collect();
+    let named: Vec<String> = existing.iter().map(MoleculeSummary::describe).collect();
     Err(
         Error::MoleculeExists(format!("molecule exists: {}", named.join(", ")))
             .with_details(serde_json::json!({ "existing": existing })),
@@ -921,32 +952,6 @@ fn write_note(
         conn,
         "MATCH (n:Issue {name: $id}) SET n += $props",
         params(&[("id", text(id)), ("props", Value::Map(Arc::new(props)))]),
-    )?;
-    Ok(())
-}
-
-/// One edge of the molecule, with the `created_at`/`created_by` properties
-/// every stored edge carries.
-fn write_edge(
-    conn: &mut Connection,
-    label: &str,
-    from: &str,
-    to: &str,
-    actor: &str,
-    now: &str,
-) -> Result<()> {
-    run(
-        conn,
-        &format!(
-            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
-             CREATE (a)-[:{label} {{created_at: $now, created_by: $actor}}]->(b)"
-        ),
-        params(&[
-            ("from", text(from)),
-            ("to", text(to)),
-            ("now", text(now)),
-            ("actor", text(actor)),
-        ]),
     )?;
     Ok(())
 }

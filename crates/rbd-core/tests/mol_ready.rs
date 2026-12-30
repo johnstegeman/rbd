@@ -188,6 +188,11 @@ fn a_pending_gate_is_never_ready() {
     let outcome = pour(&data, "demo", chain_formula());
     let root = outcome.root.clone().expect("a poured root has an id");
     let gamma = step_id(&outcome, "gamma");
+    let gate_id = outcome.steps[2]
+        .gate_id
+        .clone()
+        .expect("gamma carries a human gate");
+    assert_eq!(gamma, format!("{root}.3"), "the gate sits on gamma");
 
     // Clear gamma's `needs` by closing both earlier steps, leaving only the
     // pending gate in its way.
@@ -206,7 +211,14 @@ fn a_pending_gate_is_never_ready() {
     );
     assert_eq!(gated.ready_steps, 0);
     assert_eq!(gated.total_steps, 3);
-    assert_eq!(format!("{root}.3"), gamma);
+    // Passing that gate is what makes the gated step ready.
+    with_store_write(&data, |conn| resolve_gate(conn, &gate_id, EVEN_LATER))
+        .expect("pass the pending gate");
+    let ungated = with_store_read(&data, |conn| mol_ready(conn, &root, &ListFilter::default()))
+        .expect("ready after passing the gate");
+    assert_eq!(ready_ids(&ungated), vec![gamma]);
+    assert_eq!(ungated.ready_steps, 1);
+    assert_eq!(ungated.total_steps, 3);
 }
 
 #[test]
@@ -290,6 +302,42 @@ fn the_filter_applies() {
     .expect("ready with the step label");
     assert_eq!(ready_ids(&alpha), vec![format!("{root}.1")]);
     assert_eq!(alpha.ready_steps, 1);
+
+    // `--label-any` is keyed the same way: once alpha closes, beta is ready
+    // and matches on its own `step:` label.
+    with_store_write(&data, |conn| {
+        close_issue(conn, &format!("{root}.1"), None, true, LATER)
+    })
+    .expect("close alpha");
+    let any = with_store_read(&data, |conn| {
+        mol_ready(
+            conn,
+            &root,
+            &ListFilter {
+                label_any: vec!["step:beta".to_string(), "step:nope".to_string()],
+                ..ListFilter::default()
+            },
+        )
+    })
+    .expect("ready with --label-any");
+    assert_eq!(ready_ids(&any), vec![format!("{root}.2")]);
+    assert_eq!(any.ready_steps, 1);
+
+    // `include_wisps` is a no-op for `--mol`: a wisp carries no `PARENT_OF`
+    // parent, so it is never a step of the molecule.
+    let with_wisps = with_store_read(&data, |conn| {
+        mol_ready(
+            conn,
+            &root,
+            &ListFilter {
+                include_wisps: true,
+                ..ListFilter::default()
+            },
+        )
+    })
+    .expect("ready including wisps");
+    assert_eq!(ready_ids(&with_wisps), vec![format!("{root}.2")]);
+    assert_eq!(with_wisps.total_steps, 3);
 }
 
 #[test]

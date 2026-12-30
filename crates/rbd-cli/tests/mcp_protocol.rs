@@ -1,44 +1,12 @@
 mod common;
 
-use common::{Fixture, ACTOR_A};
+use common::{call, connect, connect_env, data, Fixture, ACTOR_A};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, GetPromptRequestParams, MetaObject,
     PaginatedRequestParams, ReadResourceRequestParams, RequestMetaObject, Role,
 };
-use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
-use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
-fn mcp_command(
-    f: &Fixture,
-    cwd: &Path,
-    extra: &[&str],
-    env: &[(&str, &str)],
-) -> tokio::process::Command {
-    let mut args: Vec<String> = vec!["mcp".to_string()];
-    args.extend(extra.iter().map(|a| a.to_string()));
-    let env: Vec<(String, String)> = env
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    tokio::process::Command::from(f.rbd_command(&args, cwd, &f.home, &env))
-}
-
-async fn connect_env(
-    f: &Fixture,
-    cwd: &Path,
-    extra: &[&str],
-    env: &[(&str, &str)],
-) -> RunningService<RoleClient, ()> {
-    let transport = TokioChildProcess::new(mcp_command(f, cwd, extra, env)).expect("spawn rbd mcp");
-    ().serve(transport).await.expect("MCP handshake")
-}
-
-async fn connect(f: &Fixture, cwd: &Path, extra: &[&str]) -> RunningService<RoleClient, ()> {
-    connect_env(f, cwd, extra, &[("RBD_ACTOR", ACTOR_A)]).await
-}
 
 fn store(f: &Fixture) -> PathBuf {
     let cwd = f.path("project");
@@ -140,27 +108,6 @@ fn json_flag_is_refused_with_exit_2() {
     let f = Fixture::new("mcp-json-flag").expect("fixture");
     let cwd = store(&f);
     common::run_as(&f, &cwd, &["--json", "mcp"], ACTOR_A).failed(2);
-}
-
-async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
-    let mut params = CallToolRequestParams::new(name.to_string());
-    if let Value::Object(map) = args {
-        params = params.with_arguments(map);
-    }
-    client.call_tool(params).await.expect("tools/call")
-}
-
-fn data(result: &CallToolResult) -> Value {
-    assert_eq!(
-        result.is_error,
-        Some(false),
-        "tool error: {:?}",
-        result.structured_content
-    );
-    result
-        .structured_content
-        .clone()
-        .expect("structuredContent")
 }
 
 /// The `items` array of a paged read tool result.
@@ -1556,7 +1503,7 @@ async fn server_write_waits_for_a_short_lock() {
 /// The four issue-type arguments carry the eight types of `rbd_core::TYPES`
 /// as a JSON Schema `enum` on the `type` property, taken from that one list.
 #[tokio::test]
-async fn type_enum_lists_the_eight_types() {
+async fn type_enum_lists_every_issue_type() {
     let f = Fixture::new("mcp-type-enum").expect("fixture");
     let cwd = store(&f);
     let client = connect(&f, &cwd, &[]).await;
@@ -1564,7 +1511,7 @@ async fn type_enum_lists_the_eight_types() {
         .list_tools(Some(include_hidden_params()))
         .await
         .expect("tools/list with include_hidden");
-    let eight: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
+    let types: Vec<Value> = rbd_core::TYPES.iter().map(|t| json!(t)).collect();
     for name in ["create", "update", "list", "wisp_create"] {
         let tool = list
             .tools
@@ -1575,7 +1522,7 @@ async fn type_enum_lists_the_eight_types() {
         let type_schema = &schema["inputSchema"]["properties"]["type"];
         assert_eq!(
             type_schema["enum"],
-            Value::Array(eight.clone()),
+            Value::Array(types.clone()),
             "{name}: inputSchema.properties.type.enum is {type_schema}"
         );
         assert_eq!(type_schema["type"], "string", "{name}: {type_schema}");

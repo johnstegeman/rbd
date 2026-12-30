@@ -4,13 +4,10 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use common::{Fixture, ACTOR_A};
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use common::{call, connect, connect_env, data, Fixture, ACTOR_A};
 use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::TokioChildProcess;
-use rmcp::ServiceExt;
 use serde_json::{json, Value};
 
 /// The formula the tests pour: three steps, a gate on the last and one
@@ -59,42 +56,6 @@ fn formula_dir(f: &Fixture) -> String {
         .to_str()
         .expect("the formula path is UTF-8")
         .to_string()
-}
-
-/// Start an `rbd mcp` child for this fixture with the actor and any extra
-/// environment, exactly as the other MCP tests do.
-async fn connect(
-    f: &Fixture,
-    cwd: &Path,
-    extra: &[(&str, &str)],
-) -> RunningService<RoleClient, ()> {
-    let mut env: Vec<(String, String)> = vec![("RBD_ACTOR".to_string(), ACTOR_A.to_string())];
-    env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    let command =
-        tokio::process::Command::from(f.rbd_command(&["mcp".to_string()], cwd, &f.home, &env));
-    let transport = TokioChildProcess::new(command).expect("spawn rbd mcp");
-    ().serve(transport).await.expect("MCP handshake")
-}
-
-async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> CallToolResult {
-    let mut params = CallToolRequestParams::new(name.to_string());
-    if let Value::Object(map) = args {
-        params = params.with_arguments(map);
-    }
-    client.call_tool(params).await.expect("tools/call")
-}
-
-fn data(result: &CallToolResult) -> Value {
-    assert_eq!(
-        result.is_error,
-        Some(false),
-        "tool error: {:?}",
-        result.structured_content
-    );
-    result
-        .structured_content
-        .clone()
-        .expect("structuredContent")
 }
 
 /// Pour the fixture formula through MCP and return the root id.
@@ -171,7 +132,13 @@ async fn mol_pour_then_mol_current() {
     let f = Fixture::new("mcp-mol-pour-current").expect("fixture");
     let cwd = store(&f);
     let dir = formula_dir(&f);
-    let client = connect(&f, &cwd, &[("RBD_FORMULA_PATH", dir.as_str())]).await;
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
 
     let poured = data(
         &call(
@@ -236,7 +203,13 @@ async fn ready_with_mol_returns_the_object() {
     let f = Fixture::new("mcp-mol-ready").expect("fixture");
     let cwd = store(&f);
     let dir = formula_dir(&f);
-    let client = connect(&f, &cwd, &[("RBD_FORMULA_PATH", dir.as_str())]).await;
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
     let root = pour(&client, json!({})).await;
 
     let ready = data(&call(&client, "ready", json!({"mol": root})).await);
@@ -270,7 +243,13 @@ async fn second_pour_with_unique_label_is_a_tool_error() {
     let f = Fixture::new("mcp-mol-unique").expect("fixture");
     let cwd = store(&f);
     let dir = formula_dir(&f);
-    let client = connect(&f, &cwd, &[("RBD_FORMULA_PATH", dir.as_str())]).await;
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
     let root = pour(&client, json!({"unique_label": "ws:k"})).await;
 
     let second = call(
@@ -289,5 +268,68 @@ async fn second_pour_with_unique_label_is_a_tool_error() {
     let body = second.structured_content.clone().expect("error body");
     assert_eq!(body["code"], json!("molecule_exists"));
     assert_eq!(body["details"]["existing"][0]["root"], json!(root));
+    client.cancel().await.expect("cancel");
+}
+
+/// The formula for the `ready --mol` limit test: two independent steps, both
+/// ready at once.
+const PARALLEL: &str = r#"
+formula = "par"
+
+[[steps]]
+id = "one"
+title = "One"
+
+[[steps]]
+id = "two"
+title = "Two"
+"#;
+
+#[tokio::test]
+async fn ready_with_mol_and_limit_truncates_steps_not_the_count() {
+    let f = Fixture::new("mcp-mol-ready-limit").expect("fixture");
+    let cwd = store(&f);
+    let dir = formula_dir(&f);
+    f.write("formulas/par.formula.toml", PARALLEL)
+        .expect("write the parallel formula");
+    let client = connect_env(
+        &f,
+        &cwd,
+        &[],
+        &[("RBD_ACTOR", ACTOR_A), ("RBD_FORMULA_PATH", dir.as_str())],
+    )
+    .await;
+
+    let poured = data(&call(&client, "mol_pour", json!({"name": "par"})).await);
+    let root = poured["root"].as_str().expect("root id");
+
+    let all = data(&call(&client, "ready", json!({"mol": root})).await);
+    assert_eq!(all["ready_steps"], json!(2));
+    assert_eq!(all["total_steps"], json!(2));
+    assert_eq!(all["steps"].as_array().expect("steps").len(), 2);
+
+    let limited = data(&call(&client, "ready", json!({"mol": root, "limit": 1})).await);
+    assert_eq!(
+        limited["ready_steps"],
+        json!(2),
+        "the count is taken before the limit: {limited}"
+    );
+    assert_eq!(limited["total_steps"], json!(2));
+    let rows = limited["steps"].as_array().expect("steps");
+    assert_eq!(rows.len(), 1, "the rows are truncated: {rows:?}");
+    assert_eq!(rows[0], all["steps"][0]);
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn formula_list_with_an_unknown_argument_is_a_usage_error() {
+    let f = Fixture::new("mcp-mol-formula-list-args").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let refused = call(&client, "formula_list", json!({"extra": 1})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.expect("error body");
+    assert_eq!(body["code"], json!("usage"), "{body}");
     client.cancel().await.expect("cancel");
 }

@@ -260,7 +260,9 @@ descendants of the named molecule:
 - `steps` is `[{issue, status, is_current}]` in dotted order, closed steps included.
 - `status` is one of `done` (closed), `current` (`in_progress`), `ready` (open and in the ready
   set), `blocked` (open or deferred with a non-closed blocker or a pending gate), `pending`
-  (anything else). `is_current` is true only for the `in_progress` step.
+  (anything else). `is_current` is true only for the `in_progress` step. The code reports
+  `blocked` for any non-closed readiness reason, so a deferred step whose reason is `awaiting`,
+  `ancestor` or `deferred_ancestor` is `blocked` too **(builder call)**.
 - The issue object is the ADR 0015 digest row plus `created_at` (the widget sorts on it), with
   no `issue_type` alias: the widget defaults it to `task`.
 - Each `steps` entry also carries an additive `gate: {id, state}` or null. rbd keeps gates as

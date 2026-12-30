@@ -577,6 +577,32 @@ pub(crate) fn create_note(conn: &mut Connection, note: &NewNote<'_>) -> Result<(
     Ok(())
 }
 
+/// Insert one stored edge `from -[label]-> to` with the `created_at` and
+/// `created_by` properties every stored edge carries (`dep_add`, `mol pour`).
+pub(crate) fn create_edge(
+    conn: &mut Connection,
+    label: &str,
+    from: &str,
+    to: &str,
+    actor: &str,
+    now: &str,
+) -> Result<()> {
+    run(
+        conn,
+        &format!(
+            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
+             CREATE (a)-[:{label} {{created_at: $now, created_by: $actor}}]->(b)"
+        ),
+        params(&[
+            ("from", text(from)),
+            ("to", text(to)),
+            ("now", text(now)),
+            ("actor", text(actor)),
+        ]),
+    )?;
+    Ok(())
+}
+
 /// Create a new issue and return its digest. All reads (existence of the
 /// parent, the issue count, collisions) and the write happen in the caller's
 /// one transaction, so the uniqueness check cannot race the create.

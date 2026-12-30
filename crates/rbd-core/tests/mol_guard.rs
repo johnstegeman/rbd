@@ -243,3 +243,82 @@ fn the_guard_matches_the_root_label_only() {
         pour_with(&data, &req).expect("the root has no label, so the guard does not fire");
     assert!(outcome.root.is_some());
 }
+
+#[test]
+fn the_guard_lists_every_matching_molecule_sorted_by_root() {
+    let data = fresh("mol-guard-many");
+    let path = write_formula(&data, "demo", &demo_formula());
+    // Two unfinished molecules carry the label, neither poured with the guard.
+    let labelled = PourRequest {
+        labels: vec!["ws:k".to_string()],
+        ..request("demo", &path)
+    };
+    let first = pour(&data, &labelled);
+    let second = pour(&data, &labelled);
+    let mut roots = vec![
+        first.root.clone().expect("a first root id"),
+        second.root.clone().expect("a second root id"),
+    ];
+    roots.sort();
+
+    let err = pour_with(
+        &data,
+        &PourRequest {
+            unique_label: Some("ws:k".to_string()),
+            ..request("demo", &path)
+        },
+    )
+    .expect_err("two unfinished molecules carry the label, so the guard refuses");
+
+    assert_eq!(err.exit_code(), 4, "got {err:?}");
+    assert_eq!(err.code(), "molecule_exists");
+    let details = err.details().expect("the refusal carries details");
+    let existing = details["existing"]
+        .as_array()
+        .expect("details.existing is an array");
+    let listed: Vec<&str> = existing
+        .iter()
+        .map(|entry| entry["root"].as_str().expect("a root id"))
+        .collect();
+    let expected: Vec<&str> = roots.iter().map(String::as_str).collect();
+    assert_eq!(
+        listed, expected,
+        "both matches are listed, sorted by root id: {details}"
+    );
+    for root in &roots {
+        assert!(
+            err.message().contains(root),
+            "message {:?} should name the existing root {root}",
+            err.message()
+        );
+    }
+    assert_eq!(issue_count(&data), 6, "the refused pour wrote nothing");
+}
+
+#[test]
+fn the_guard_ignores_a_plain_issue_carrying_the_label() {
+    let data = fresh("mol-guard-plain-label");
+    let path = write_formula(&data, "demo", &demo_formula());
+    with_store_write(&data, |conn| {
+        create_issue(
+            conn,
+            &NewIssue {
+                title: "hand-made".to_string(),
+                labels: vec!["ws:k".to_string()],
+                ..NewIssue::default()
+            },
+            "rbd",
+            ACTOR,
+            AT,
+        )
+    })
+    .expect("create a plain labelled issue");
+
+    let req = PourRequest {
+        unique_label: Some("ws:k".to_string()),
+        ..request("demo", &path)
+    };
+    let outcome = pour_with(&data, &req)
+        .expect("a plain task with the label is not a molecule, so the guard does not fire");
+    assert!(outcome.root.is_some());
+}

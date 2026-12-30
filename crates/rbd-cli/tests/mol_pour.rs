@@ -177,6 +177,38 @@ fn dry_run_writes_nothing_and_prints_dry_run_lines() {
 }
 
 #[test]
+fn dry_run_json_nulls_every_id() {
+    let (f, cwd) = store("mol-pour-dry-run-json");
+    let file = formula_file(&f);
+    let body = ok_json(
+        &f,
+        &cwd,
+        &[
+            "mol",
+            "pour",
+            "demo",
+            "--file",
+            &file,
+            "--var",
+            "topic=widgets",
+            "--dry-run",
+        ],
+    );
+    let data = &body["data"];
+    assert!(data["root"].is_null(), "root is null on a dry run: {data}");
+    assert_eq!(data["formula"], "demo");
+    let steps = data["steps"].as_array().expect("steps is an array");
+    assert_eq!(steps.len(), 3, "three steps: {steps:?}");
+    for step in steps {
+        assert!(step["id"].is_null(), "every step id is null: {step}");
+        assert!(step["gate_id"].is_null(), "no gate is minted: {step}");
+        assert!(step["key"].is_string(), "{step}");
+        assert!(step["title"].is_string(), "{step}");
+    }
+    assert_eq!(steps[2]["title"], "C widgets");
+}
+
+#[test]
 fn var_without_equals_is_exit_2() {
     let (f, cwd) = store("mol-pour-var-usage");
     let file = formula_file(&f);

@@ -8,12 +8,12 @@
 
 mod common;
 
-use common::{ok_json, run_as, sync_ok, two_clones, Fixture, ACTOR_A, ACTOR_B};
+use common::{ok_json, run_as, sync_ok, two_clones, Fixture, Run, ACTOR_A, ACTOR_B};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rbd_core::{read_conflicts, validate_store, with_store_write};
+use rbd_core::{read_conflicts, validate_store, with_store_write, ConflictRecord};
 use serde_json::{json, Value};
 
 /// The real superpowers workflow: 12 steps and 3 human gates.
@@ -24,14 +24,14 @@ fn superpowers_file() -> PathBuf {
 
 /// The records the section 4 validation appends for the store at `store` (the
 /// `.rbd` directory), run the way `rbd sync` runs it inside one write
-/// transaction with the store's `rbd` prefix.
-fn validate(store: &Path) -> Vec<rbd_core::ConflictRecord> {
+/// transaction with `prefix` (the store's own prefix).
+fn validate(store: &Path, prefix: &str) -> Vec<ConflictRecord> {
     let data = store.join("data");
     with_store_write(&data, |conn| {
         validate_store(
             conn,
             &data,
-            "rbd",
+            prefix,
             ACTOR_A,
             "2026-12-30T12:00:00.000Z",
             &BTreeSet::new(),
@@ -69,7 +69,7 @@ fn pour(f: &Fixture, cwd: &Path, actor: &str) -> String {
 }
 
 /// The `error.details.candidates` array of a failed `mol current --json`.
-fn candidates(run: &common::Run) -> Vec<Value> {
+fn candidates(run: &Run) -> Vec<Value> {
     run.json()["error"]["details"]["candidates"]
         .as_array()
         .unwrap_or_else(|| panic!("no candidates in the error: {:?}", run.stdout))
@@ -109,6 +109,27 @@ fn both_clones_pour_the_same_formula_and_both_molecules_survive_sync() {
             labels.iter().any(|label| label == "ws:k"),
             "{name}: the root carries ws:k: {labels:?}"
         );
+    }
+
+    // Neither clone knows the other's molecule before the sync: the other root
+    // is not in the store (exit 3), and `mol current` has exactly one frame.
+    for (name, cwd, own, other) in [("A", &c.a, &root_a, &root_b), ("B", &c.b, &root_b, &root_a)] {
+        let missing = run_as(&f, cwd, &["--json", "mol", "show", other], ACTOR_A);
+        missing.failed(3);
+        assert_eq!(
+            missing.json()["error"]["code"],
+            "not_found",
+            "{name}: the other clone's molecule is not in this store: {:?}",
+            missing.stdout
+        );
+        let frames = ok_json(&f, cwd, &["mol", "current"]);
+        let frames = frames["data"].as_array().expect("frames");
+        assert_eq!(
+            frames.len(),
+            1,
+            "{name}: one unfinished molecule: {frames:?}"
+        );
+        assert_eq!(frames[0]["molecule_id"], own.as_str(), "{name}");
     }
 
     // B publishes its molecule; A merges B's molecule through the driver and
@@ -171,6 +192,19 @@ fn both_clones_pour_the_same_formula_and_both_molecules_survive_sync() {
                 3,
                 "{name}: the three human gates of {root} survive: {steps:?}"
             );
+            let gated_ids: Vec<&str> = gated
+                .iter()
+                .map(|step| step["id"].as_str().expect("a step id"))
+                .collect();
+            let expected: Vec<String> = [4, 7, 11]
+                .iter()
+                .map(|number| format!("{root}.{number}"))
+                .collect();
+            assert_eq!(
+                gated_ids, expected,
+                "{name}: the gates sit on design-approved, spec-approved and \
+                 smoke-test-approved: {steps:?}"
+            );
             for step in gated {
                 assert_eq!(step["gate"]["state"], "pending", "{name}: {step}");
             }
@@ -185,7 +219,7 @@ fn both_clones_pour_the_same_formula_and_both_molecules_survive_sync() {
     // The section 4 validation accepts both stores and appends no record, and
     // neither clone recorded a merge conflict.
     for (name, store) in [("A", &c.store_a), ("B", &c.store_b)] {
-        let records = validate(store);
+        let records = validate(store, "rbd");
         assert!(
             records.is_empty(),
             "{name}: validation accepts the store with two molecules: {records:?}"

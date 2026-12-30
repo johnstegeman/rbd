@@ -31,6 +31,11 @@ use rbd_core::{
 
 use relate::Value;
 
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::TokioChildProcess;
+use rmcp::ServiceExt;
+
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 /// The actor of clone A.
@@ -292,6 +297,73 @@ impl Run {
             .unwrap_or_else(|| panic!("stderr is not an rbd error message: {:?}", self.stderr))
             .to_string()
     }
+}
+
+// --- the MCP test harness --------------------------------------------------
+//
+// `mcp_protocol.rs` and `mcp_molecules.rs` drive the `rbd mcp` server over
+// stdio through a real rmcp client: start the child, open the handshake, call
+// one tool.
+
+/// The `rbd mcp` child for `f` with extra server arguments and environment.
+pub fn mcp_command(
+    f: &Fixture,
+    cwd: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> tokio::process::Command {
+    let mut args: Vec<String> = vec!["mcp".to_string()];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    tokio::process::Command::from(f.rbd_command(&args, cwd, &f.home, &env))
+}
+
+/// Start an `rbd mcp` child with `extra` server arguments and `env`, and open
+/// the handshake.
+pub async fn connect_env(
+    f: &Fixture,
+    cwd: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> RunningService<RoleClient, ()> {
+    let transport = TokioChildProcess::new(mcp_command(f, cwd, extra, env)).expect("spawn rbd mcp");
+    ().serve(transport).await.expect("MCP handshake")
+}
+
+/// Start an `rbd mcp` child for `f` as actor `ada` with extra server arguments.
+pub async fn connect(f: &Fixture, cwd: &Path, extra: &[&str]) -> RunningService<RoleClient, ()> {
+    connect_env(f, cwd, extra, &[("RBD_ACTOR", ACTOR_A)]).await
+}
+
+/// Call one tool by name with a JSON object of arguments.
+pub async fn call(
+    client: &RunningService<RoleClient, ()>,
+    name: &str,
+    args: serde_json::Value,
+) -> CallToolResult {
+    let mut params = CallToolRequestParams::new(name.to_string());
+    if let serde_json::Value::Object(map) = args {
+        params = params.with_arguments(map);
+    }
+    client.call_tool(params).await.expect("tools/call")
+}
+
+/// The `structuredContent` of a successful tool result, panicking on an error
+/// result.
+pub fn data(result: &CallToolResult) -> serde_json::Value {
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "tool error: {:?}",
+        result.structured_content
+    );
+    result
+        .structured_content
+        .clone()
+        .expect("structuredContent")
 }
 
 /// Run `rbd` in `cwd` as `actor`.

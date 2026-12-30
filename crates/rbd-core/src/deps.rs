@@ -16,7 +16,9 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::ids::id_shape_reason;
-use crate::issues::{opt_str, params, read_edges, resolve_id_in, run, text, Edges, IdMode};
+use crate::issues::{
+    create_edge, opt_str, params, read_edges, resolve_id_in, run, text, Edges, IdMode,
+};
 
 /// Sorted adjacency lists: node to its directly following nodes.
 type Adjacency<'a> = BTreeMap<&'a str, Vec<&'a str>>;
@@ -236,19 +238,7 @@ pub fn dep_add(
             return Err(Error::Validation(dependency_cycle_message(&cycle)));
         }
     }
-    run(
-        conn,
-        &format!(
-            "MATCH (a:Issue {{name: $from}}), (b:Issue {{name: $to}}) \
-             CREATE (a)-[:{label} {{created_at: $now, created_by: $actor}}]->(b)"
-        ),
-        params(&[
-            ("from", text(&from)),
-            ("to", text(&to)),
-            ("now", text(now)),
-            ("actor", text(actor)),
-        ]),
-    )?;
+    create_edge(conn, label, &from, &to, actor, now)?;
     touch(conn, &from, now)?;
     Ok(DepEdge {
         from,

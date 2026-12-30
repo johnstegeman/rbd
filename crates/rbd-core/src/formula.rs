@@ -144,6 +144,9 @@ struct RawGate {
 /// Refuse an unknown key at any level before serde does, naming the step id for
 /// a key inside a `[[steps]]` entry or its `[steps.gate]` table (spec "Formula
 /// files": the message names the key and the step id when it is a step key).
+// The key lists below are string literals, so they duplicate the fields of the
+// `Raw*` structs: keep them in step with `RawFormula`, `RawVar`, `RawStep` and
+// `RawGate` (a field added to one must be added here too).
 fn check_unknown_keys(name: &str, value: &toml::Value) -> Result<()> {
     let Some(table) = value.as_table() else {
         return Ok(());
@@ -595,13 +598,21 @@ fn searchable(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok()
 }
 
-/// The directories on [`formula_dirs`] that are readable directories, in
-/// search order.
-fn searched_dirs(store: &Path) -> Vec<PathBuf> {
-    formula_dirs(store)
-        .into_iter()
-        .filter(|dir| searchable(dir))
-        .collect()
+/// The directories on [`formula_dirs`] with duplicates removed: a directory
+/// whose canonical path was already seen is skipped, so the same directory
+/// named twice on the search path (an `RBD_FORMULA_PATH` entry repeated, or
+/// naming `<store>/formulas`) is searched once instead of shadowing itself. A
+/// directory that cannot be canonicalised is keyed by its own path.
+fn unique_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            unique.push(dir);
+        }
+    }
+    unique
 }
 
 /// Search [`formula_dirs`] for `<name>.formula.toml`; the first hit wins. No
@@ -609,19 +620,37 @@ fn searched_dirs(store: &Path) -> Vec<PathBuf> {
 /// was searched.
 pub fn find_formula(store: &Path, name: &str) -> Result<PathBuf> {
     let file = format!("{name}{FORMULA_SUFFIX}");
-    let searched = searched_dirs(store);
+    let candidates = unique_dirs(formula_dirs(store));
+    let searched: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|dir| searchable(dir))
+        .cloned()
+        .collect();
     for dir in &searched {
         let candidate = dir.join(&file);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
-    Err(Error::NotFound(not_found_message(name, &searched)))
+    Err(Error::NotFound(not_found_message(
+        name,
+        &searched,
+        &candidates,
+    )))
 }
 
-fn not_found_message(name: &str, searched: &[PathBuf]) -> String {
+fn not_found_message(name: &str, searched: &[PathBuf], candidates: &[PathBuf]) -> String {
+    let candidates: Vec<String> = candidates
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
     if searched.is_empty() {
-        return format!("formula \"{name}\" not found: no formula directory exists");
+        // Nothing on the search path could be read: name the candidates anyway
+        // so the message still says where the search looked.
+        return format!(
+            "formula \"{name}\" not found: no formula directory exists (looked in: {})",
+            candidates.join(", ")
+        );
     }
     let dirs: Vec<String> = searched
         .iter()
@@ -654,9 +683,10 @@ pub fn read_formula_file(path: &Path, name: &str) -> Result<Formula> {
 /// with a null description and version: this function never fails on a broken
 /// file (the error surfaces when pouring it).
 pub fn list_formulas(store: &Path) -> Result<Vec<FormulaHit>> {
-    // name -> (search position, path) for every file found, one per file.
-    let mut found: BTreeMap<String, Vec<(usize, PathBuf)>> = BTreeMap::new();
-    for (position, dir) in formula_dirs(store).into_iter().enumerate() {
+    // name -> (search position, directory, path) for every file found, one
+    // per file.
+    let mut found: BTreeMap<String, Vec<(usize, PathBuf, PathBuf)>> = BTreeMap::new();
+    for (position, dir) in unique_dirs(formula_dirs(store)).into_iter().enumerate() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -677,23 +707,20 @@ pub fn list_formulas(store: &Path) -> Result<Vec<FormulaHit>> {
             found
                 .entry(name.to_string())
                 .or_default()
-                .push((position, path));
+                .push((position, dir.clone(), path));
         }
     }
 
     let mut hits = Vec::new();
     for (name, mut files) in found {
-        files.sort_by_key(|(position, _)| *position);
-        for (hit_index, (_, path)) in files.into_iter().enumerate() {
+        files.sort_by_key(|(position, _, _)| *position);
+        for (hit_index, (_, dir, path)) in files.into_iter().enumerate() {
             let parsed = read_formula_file(&path, &name).ok();
             hits.push(FormulaHit {
                 name: name.clone(),
                 description: parsed.as_ref().and_then(|f| f.description.clone()),
                 version: parsed.as_ref().and_then(|f| f.version.clone()),
-                source: path
-                    .parent()
-                    .map(|dir| dir.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                source: dir.to_string_lossy().into_owned(),
                 shadowed: hit_index > 0,
             });
         }

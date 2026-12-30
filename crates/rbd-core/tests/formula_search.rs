@@ -149,6 +149,75 @@ fn formula_dirs_orders_the_path_entries_then_the_store_dir_then_the_home_dir() {
 }
 
 #[test]
+fn a_relative_path_entry_resolves_against_the_working_directory() {
+    let _locked = lock();
+    let (store, home) = workspace("formula-relative");
+    let _env = EnvGuard::set(&[
+        ("HOME", Some(home.clone())),
+        ("USERPROFILE", Some(home.clone())),
+        ("RBD_FORMULA_PATH", path_env(Path::new("rel"))),
+    ]);
+
+    let cwd = std::env::current_dir().expect("the current directory");
+    assert_eq!(
+        formula_dirs(&store).first(),
+        Some(&cwd.join("rel")),
+        "a relative entry is resolved against the working directory"
+    );
+}
+
+#[test]
+fn a_directory_named_twice_on_the_path_is_visited_once() {
+    let _locked = lock();
+    let (store, home) = workspace("formula-dedup");
+    let env_dir = store.join("env");
+    let store_dir = store.join("formulas");
+    write(
+        &env_dir,
+        "demo.formula.toml",
+        &formula("demo", "From the env dir", "1"),
+    );
+    write(
+        &store_dir,
+        "other.formula.toml",
+        &formula("other", "From the store dir", "2"),
+    );
+    // The env dir twice, and the store dir named as well although
+    // `<store>/formulas` is on the search path anyway.
+    let path_value = PathBuf::from(format!(
+        "{}:{}:{}",
+        env_dir.display(),
+        env_dir.display(),
+        store_dir.display()
+    ));
+    let _env = EnvGuard::set(&[
+        ("HOME", Some(home.clone())),
+        ("USERPROFILE", Some(home.clone())),
+        ("RBD_FORMULA_PATH", Some(path_value)),
+    ]);
+
+    let hits = list_formulas(&store).expect("list the formulas");
+    assert_eq!(
+        hits,
+        vec![
+            hit("demo", Some("From the env dir"), Some("1"), &env_dir, false),
+            hit(
+                "other",
+                Some("From the store dir"),
+                Some("2"),
+                &store_dir,
+                false
+            ),
+        ],
+        "a directory named twice is visited once, so nothing shadows itself"
+    );
+    assert_eq!(
+        find_formula(&store, "other").expect("other is found"),
+        store_dir.join("other.formula.toml")
+    );
+}
+
+#[test]
 fn find_formula_finds_the_first_hit_and_reports_every_dir_when_missing() {
     let _locked = lock();
     let (store, home) = workspace("formula-find");
@@ -195,6 +264,30 @@ fn find_formula_finds_the_first_hit_and_reports_every_dir_when_missing() {
         assert!(
             err.message().contains(&dir.display().to_string()),
             "message {:?} should name {}",
+            err.message(),
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn find_formula_names_the_candidates_when_none_is_readable() {
+    let _locked = lock();
+    let (store, home) = workspace("formula-none-readable");
+    let _env = EnvGuard::set(&[
+        ("HOME", Some(home.clone())),
+        ("USERPROFILE", Some(home.clone())),
+        ("RBD_FORMULA_PATH", None),
+    ]);
+
+    // Neither candidate exists, so the search can read no directory at all.
+    let err = find_formula(&store, "demo").expect_err("nothing is readable");
+    assert!(matches!(err, Error::NotFound(_)), "got {err:?}");
+    assert_eq!(err.exit_code(), 3);
+    for dir in [store.join("formulas"), home.join(".rbd").join("formulas")] {
+        assert!(
+            err.message().contains(&dir.display().to_string()),
+            "message {:?} should still name {}",
             err.message(),
             dir.display()
         );

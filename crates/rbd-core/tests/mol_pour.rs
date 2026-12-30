@@ -426,6 +426,73 @@ fn pour_a_step_without_type_or_priority_gets_task_and_2() {
 }
 
 #[test]
+fn pour_keeps_an_explicit_step_type_and_priority() {
+    let data = fresh("mol-pour-step-type");
+    let text = r#"
+formula = "typed"
+
+[[steps]]
+id = "only"
+title = "Only"
+type = "bug"
+priority = 0
+"#;
+    let path = write_formula(&data, "typed", text);
+    let outcome = pour(&data, &request("typed", &path, &[]));
+
+    let issues = shown(&data, &step_ids(&outcome));
+    assert_eq!(issues.len(), 1, "one step: {issues:?}");
+    assert_eq!(
+        issues[0].type_, "bug",
+        "the step's own type reaches the note"
+    );
+    assert_eq!(issues[0].priority, 0, "and its priority");
+
+    let root = outcome.root.clone().expect("a root id");
+    let root_issue = shown(&data, &[root]).remove(0);
+    assert_eq!(root_issue.type_, MOLECULE_TYPE, "the root keeps its type");
+    assert_eq!(root_issue.priority, 2, "and the default priority");
+}
+
+#[test]
+fn pour_without_version_or_description_leaves_them_out() {
+    let data = fresh("mol-pour-absent");
+    let text = r#"
+formula = "bare"
+
+[[steps]]
+id = "only"
+title = "Only"
+"#;
+    let path = write_formula(&data, "bare", text);
+    let outcome = pour(&data, &request("bare", &path, &[]));
+    let root = outcome.root.clone().expect("a root id");
+    let mut all_ids = vec![root];
+    all_ids.extend(step_ids(&outcome));
+    let issues = shown(&data, &all_ids);
+
+    // No `version` in the formula: only `mol.formula` in the metadata.
+    for issue in &issues {
+        assert_eq!(
+            issue.metadata,
+            BTreeMap::from([("mol.formula".to_string(), "bare".to_string())]),
+            "no mol.formula_version is written without a version: {issue:?}"
+        );
+    }
+    // No `description` in the formula: the root has none.
+    let root_issue = &issues[0];
+    assert!(
+        root_issue
+            .description
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true),
+        "no formula description leaves the root's empty: {:?}",
+        root_issue.description
+    );
+}
+
+#[test]
 fn pour_uses_the_store_prefix() {
     let data = fresh("mol-pour-prefix");
     let path = write_formula(&data, "demo", &demo());

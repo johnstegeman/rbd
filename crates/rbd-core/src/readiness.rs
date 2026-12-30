@@ -14,6 +14,9 @@ use crate::error::Result;
 use crate::issues::{list_issues, opt_str, run, Digest, ListFilter, MOLECULE_TYPE};
 
 /// The reasons query, copied verbatim from readiness.md 3.1.
+///
+/// [`NON_CLOSED_REASONS_QUERY`] below repeats these five clauses with each
+/// target opened to any non-closed status: keep the two in step.
 const REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue {status: 'open'}) WHERE b.status <> 'closed'
 RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
 UNION ALL
@@ -36,7 +39,8 @@ RETURN DISTINCT i.name AS issue, 'deferred_ancestor' AS kind, p.name AS ref";
 /// The reasons query for every non-closed issue (`mol current`, spec "Reads ->
 /// `mol current`": `blocked` is "open or deferred with a non-closed blocker or
 /// a pending gate"). It is [`REASONS_QUERY`] with each target opened to any
-/// non-closed status; `ready` and `blocked` keep the open-only query.
+/// non-closed status; `ready` and `blocked` keep the open-only query. Every
+/// clause is also in [`REASONS_QUERY`] above: keep the two in step.
 const NON_CLOSED_REASONS_QUERY: &str = r"MATCH (b:Issue)-[:BLOCKS]->(i:Issue) WHERE i.status <> 'closed' AND b.status <> 'closed'
 RETURN i.name AS issue, 'blocker' AS kind, b.name AS ref
 UNION ALL

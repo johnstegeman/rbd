@@ -172,7 +172,14 @@ fn parse_rejects_a_non_human_gate_type() {
 #[test]
 fn parse_rejects_a_duplicate_step_id() {
     let text = demo().replace("id = \"b\"", "id = \"a\"");
-    assert_rejected(&text, "a");
+    // Every message carries the word "formula", so assert the duplicate text
+    // itself, not a letter that any message satisfies.
+    let err = validation_error("demo", &text);
+    assert!(
+        err.message().contains("duplicate step id \"a\""),
+        "message {:?} should refuse the duplicate step id",
+        err.message()
+    );
 }
 
 #[test]
@@ -195,13 +202,8 @@ fn parse_rejects_a_two_step_cycle() {
     );
     let err = validation_error("demo", &text);
     assert!(
-        err.message().contains("\"a\"") || err.message().contains("a ->"),
-        "message {:?} should name a step on the cycle",
-        err.message()
-    );
-    assert!(
-        err.message().contains("b"),
-        "message {:?} should name a step on the cycle",
+        err.message().contains("needs cycle: a -> b"),
+        "message {:?} should name the cycle in order",
         err.message()
     );
 }
@@ -336,19 +338,34 @@ title = "A"
 fn parse_keeps_a_title_with_a_newline_and_non_ascii() {
     let text = r#"
 formula = "demo"
-description = "Line one\nLigne deux — é"
+description = "Line one\nLigne deux — é {{topic}}"
+
+[vars.topic]
 
 [[steps]]
 id = "a"
 title = """First line
-Ünïcødé title"""
+Ünïcødé title {{topic}}"""
 "#;
     let formula = parse_formula("demo", text).expect("newline and non-ASCII are kept");
     assert_eq!(
         formula.description.as_deref(),
-        Some("Line one\nLigne deux — é")
+        Some("Line one\nLigne deux — é {{topic}}")
     );
-    assert_eq!(formula.steps[0].title, "First line\nÜnïcødé title");
+    assert_eq!(
+        formula.steps[0].title,
+        "First line\nÜnïcødé title {{topic}}"
+    );
+
+    // `resolve` keeps both the newline and the non-ASCII text, and substitutes
+    // the variable beside them.
+    let resolved = resolve(&formula, &[("topic".to_string(), "日本語".to_string())])
+        .expect("resolve the unicode formula");
+    assert_eq!(
+        resolved.description.as_deref(),
+        Some("Line one\nLigne deux — é 日本語")
+    );
+    assert_eq!(resolved.steps[0].title, "First line\nÜnïcødé title 日本語");
 }
 
 #[test]
