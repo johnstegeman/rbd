@@ -18,26 +18,35 @@ pub enum Class {
     Infra(String),
     /// An ephemeral bead: becomes an rbd Wisp.
     Wisp,
+    /// A non-template bd molecule root: becomes an Issue of type `molecule`.
+    Molecule,
     /// Everything else: becomes an rbd Issue.
     Issue,
 }
 
 /// The `issue_type` values that are infra beads, never issues.
-const INFRA_TYPES: &[&str] = &[
-    "message", "molecule", "agent", "role", "rig", "convoy", "event",
-];
+const INFRA_TYPES: &[&str] = &["message", "agent", "role", "rig", "convoy", "event"];
 
-/// The bd `issue_type` values `map_type` keeps as rbd types: the original
-/// five, frozen so `convert-from-bd`'s output does not change when rbd's own
-/// list ([`crate::issues::TYPES`]) grows (ADR 0016). A bd `decision`, `spike`
-/// or `story` still becomes `task` plus a `bd-type:<value>` label.
-const BD_KEPT_TYPES: &[&str] = &["task", "bug", "feature", "epic", "chore"];
+/// True when a bd record is a template molecule root: `is_template` set and
+/// `issue_type` `molecule`. Such a record is an Issue (type `epic` with the
+/// labels `template` and `bd-type:molecule`), never a molecule root.
+pub fn is_template_molecule(issue: &BdIssue) -> bool {
+    issue.bool("is_template") && issue.str("issue_type").as_deref() == Some("molecule")
+}
 
 /// Classify a bd issue line in the contract's order: gate, then infra, then
-/// wisp, then issue.
+/// wisp, then molecule root, then issue.
 pub fn classify(issue: &BdIssue) -> Class {
     if issue.str("issue_type").as_deref() == Some("gate") || issue.str("await_type").is_some() {
         return Class::Gate;
+    }
+    // A swarm or patrol molecule is still an infra bead; a molecule whose
+    // `mol_type` is empty or `work` is a molecule root.
+    if issue
+        .str("mol_type")
+        .is_some_and(|mol_type| !mol_type.is_empty() && mol_type != "work")
+    {
+        return Class::Infra("molecule".to_string());
     }
     if let Some(kind) = issue
         .str("issue_type")
@@ -45,14 +54,14 @@ pub fn classify(issue: &BdIssue) -> Class {
     {
         return Class::Infra(kind);
     }
-    if issue.str("mol_type").is_some() {
-        return Class::Infra("molecule".to_string());
-    }
     if issue.str("event_kind").is_some() {
         return Class::Infra("event".to_string());
     }
     if issue.bool("ephemeral") {
         return Class::Wisp;
+    }
+    if issue.str("issue_type").as_deref() == Some("molecule") && !is_template_molecule(issue) {
+        return Class::Molecule;
     }
     Class::Issue
 }
@@ -123,13 +132,14 @@ pub fn map_status(bd_status: Option<&str>, has_assignee: bool) -> StatusMapping 
     }
 }
 
-/// Map a bd `issue_type` onto rbd's: a kept type passes through, absent or
-/// empty becomes [`DEFAULT_TYPE`], and any other value becomes
-/// [`DEFAULT_TYPE`] plus the label `bd-type:<value>` to carry it.
+/// Map a bd `issue_type` onto rbd's: a type in [`crate::issues::TYPES`]
+/// passes through, absent or empty becomes [`DEFAULT_TYPE`], and any other
+/// value becomes [`DEFAULT_TYPE`] plus the label `bd-type:<value>` to carry
+/// it.
 pub fn map_type(issue_type: Option<&str>) -> (String, Option<String>) {
     match issue_type {
         None | Some("") => (DEFAULT_TYPE.to_string(), None),
-        Some(kind) if BD_KEPT_TYPES.contains(&kind) => (kind.to_string(), None),
+        Some(kind) if crate::issues::TYPES.contains(&kind) => (kind.to_string(), None),
         Some(other) => (DEFAULT_TYPE.to_string(), Some(format!("bd-type:{other}"))),
     }
 }
@@ -195,11 +205,9 @@ const DROPPED_FIELDS: &[&str] = &[
     "heartbeat_at",
     "lease_expires_at",
     "lease_owner",
-    "metadata",
     "no_history",
     "owner",
     "sender",
-    "source_formula",
     "source_location",
     "source_system",
     "spec_id",
@@ -284,14 +292,59 @@ mod tests {
 
     #[test]
     fn classify_names_every_infra_type() {
-        for kind in [
-            "message", "molecule", "agent", "role", "rig", "convoy", "event",
-        ] {
+        for kind in ["message", "agent", "role", "rig", "convoy", "event"] {
             assert!(
                 matches!(classify(&issue(&[("issue_type", s(kind))])), Class::Infra(k) if k == kind),
                 "issue_type {kind}"
             );
         }
+    }
+
+    #[test]
+    fn classify_molecule_shapes() {
+        // A molecule with mol_type absent or `work` is a molecule root.
+        assert_eq!(
+            classify(&issue(&[("issue_type", s("molecule"))])),
+            Class::Molecule
+        );
+        assert_eq!(
+            classify(&issue(&[
+                ("issue_type", s("molecule")),
+                ("mol_type", s("work"))
+            ])),
+            Class::Molecule
+        );
+        // A swarm or patrol molecule is still an infra bead.
+        assert_eq!(
+            classify(&issue(&[
+                ("issue_type", s("molecule")),
+                ("mol_type", s("swarm"))
+            ])),
+            Class::Infra("molecule".to_string())
+        );
+        assert_eq!(
+            classify(&issue(&[
+                ("issue_type", s("molecule")),
+                ("mol_type", s("patrol"))
+            ])),
+            Class::Infra("molecule".to_string())
+        );
+        // A template molecule is an ordinary Issue (but is a template molecule).
+        let template = issue(&[
+            ("issue_type", s("molecule")),
+            ("is_template", serde_json::Value::Bool(true)),
+        ]);
+        assert_eq!(classify(&template), Class::Issue);
+        assert!(is_template_molecule(&template));
+        assert!(!is_template_molecule(&issue(&[(
+            "issue_type",
+            s("molecule")
+        )])));
+        // The infra types keep their order before molecule.
+        assert_eq!(
+            classify(&issue(&[("issue_type", s("message"))])),
+            Class::Infra("message".to_string())
+        );
     }
 
     // --- status table (one test per row) --------------------------------
@@ -414,29 +467,25 @@ mod tests {
 
     #[test]
     fn map_type_keeps_the_rbd_types() {
-        for kept in ["task", "bug", "feature", "epic", "chore"] {
-            assert_eq!(map_type(Some(kept)), (kept.to_string(), None), "{kept}");
+        for kept in crate::issues::TYPES {
+            assert_eq!(map_type(Some(kept)), ((*kept).to_string(), None), "{kept}");
         }
     }
 
     #[test]
-    fn map_type_unmapped_is_task_with_a_bd_type_label() {
+    fn map_type_keeps_the_real_types_and_labels_unknown_ones() {
+        assert_eq!(map_type(Some("decision")), ("decision".to_string(), None));
+        assert_eq!(map_type(Some("spike")), ("spike".to_string(), None));
+        assert_eq!(map_type(Some("story")), ("story".to_string(), None));
         assert_eq!(
-            map_type(Some("decision")),
-            ("task".to_string(), Some("bd-type:decision".to_string()))
+            map_type(Some("milestone")),
+            ("task".to_string(), Some("bd-type:milestone".to_string()))
         );
         assert_eq!(
-            map_type(Some("spike")),
-            ("task".to_string(), Some("bd-type:spike".to_string()))
+            map_type(Some("mystery")),
+            ("task".to_string(), Some("bd-type:mystery".to_string()))
         );
-    }
-
-    #[test]
-    fn bd_story_still_maps_to_task_plus_label() {
-        assert_eq!(
-            map_type(Some("story")),
-            ("task".to_string(), Some("bd-type:story".to_string()))
-        );
+        assert_eq!(map_type(Some("")), ("task".to_string(), None));
     }
 
     // --- priority table -------------------------------------------------
@@ -531,7 +580,6 @@ mod tests {
     fn dropped_fields_lists_the_present_dropped_names_sorted() {
         let issue = issue(&[
             ("owner", s("someone")),
-            ("metadata", json!({})),
             ("spec_id", s("spec-1")),
             ("lease_expires_at", s("2026-12-28T19:00:59Z")),
             ("compaction_level", json!(2)),
@@ -547,11 +595,16 @@ mod tests {
                 "compaction_level".to_string(),
                 "heartbeat_at".to_string(),
                 "lease_expires_at".to_string(),
-                "metadata".to_string(),
                 "owner".to_string(),
                 "spec_id".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn metadata_and_source_formula_are_no_longer_dropped_fields() {
+        let issue = issue(&[("metadata", json!({"a": "1"})), ("source_formula", s("f"))]);
+        assert!(dropped_fields(&issue).is_empty());
     }
 
     // --- fixture coverage -----------------------------------------------

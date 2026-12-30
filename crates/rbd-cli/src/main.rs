@@ -2479,12 +2479,14 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         list_or_none(&report.source.prefixes)
     );
     println!(
-        "created: issues={} wisps={} gates={} comments={} memories={} edges=BLOCKS={} WAITS_FOR={} PARENT_OF={} RELATED={} DISCOVERED_FROM={}",
+        "created: issues={} wisps={} gates={} comments={} memories={} molecules={} molecule_steps={} edges=BLOCKS={} WAITS_FOR={} PARENT_OF={} RELATED={} DISCOVERED_FROM={}",
         report.created.issues,
         report.created.wisps,
         report.created.gates,
         report.created.comments,
         report.created.memories,
+        report.created.molecules,
+        report.created.molecule_steps,
         report.created.edges.blocks,
         report.created.edges.waits_for,
         report.created.edges.parent_of,
@@ -2512,7 +2514,7 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         pairs_or_none(&report.gates.by_await_type)
     );
     println!(
-        "dropped: edges=dangling={} wisp={} identity={} self={} duplicate={} fields={} labels={} comments={}",
+        "dropped: edges=dangling={} wisp={} identity={} self={} duplicate={} fields={} labels={} comments={} metadata_keys={}",
         report.dropped.edges.dangling,
         report.dropped.edges.wisp,
         report.dropped.edges.identity,
@@ -2520,7 +2522,8 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         report.dropped.edges.duplicate,
         pairs_or_none(&report.dropped.fields),
         report.dropped.labels,
-        report.dropped.comments
+        report.dropped.comments,
+        pairs_or_none(&report.dropped.metadata_keys)
     );
     println!(
         "notes: blocked_to_open={} in_progress_unclaimed={} extra_parent={} cycle_downgraded={} unknown_status={} unknown_dep_type={} memory_key_changed={} empty_title={}",

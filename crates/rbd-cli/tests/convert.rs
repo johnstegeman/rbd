@@ -218,6 +218,8 @@ fn a_second_run_reports_existing_and_changes_nothing() {
             "gates": 0,
             "comments": 0,
             "memories": 0,
+            "molecules": 0,
+            "molecule_steps": 0,
             "edges": {
                 "BLOCKS": 0,
                 "WAITS_FOR": 0,
@@ -346,6 +348,8 @@ fn preflight_failure_exits_6_prints_the_report_and_writes_the_report_file() {
             "gates": 0,
             "comments": 0,
             "memories": 0,
+            "molecules": 0,
+            "molecule_steps": 0,
             "edges": {
                 "BLOCKS": 0,
                 "WAITS_FOR": 0,

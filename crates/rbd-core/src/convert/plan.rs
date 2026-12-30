@@ -17,9 +17,10 @@ use super::edges::{
 };
 use super::gates::{plan_gates, GateOutcome, PlannedGate};
 use super::mapping::{
-    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_priority,
-    title_of, Class,
+    classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
+    normalise_ts, parse_priority, title_of, Class,
 };
+use super::metadata::convert_metadata;
 use super::reader::{BdIssue, Record, CONVERSION_TAG};
 
 /// The derived rbd Comment id for one bd comment: `cmt-` plus the last
@@ -74,7 +75,8 @@ pub struct PlannedNote {
     pub status: String,
     /// The priority, 0 to 4.
     pub priority: i64,
-    /// The rbd type (`task`, `bug`, `feature`, `epic` or `chore`).
+    /// The rbd type (`task`, `bug`, `feature`, `epic`, `chore`, `decision`,
+    /// `spike`, `story` or `molecule`).
     pub type_: String,
     /// The assignee, when bd had one.
     pub assignee: Option<String>,
@@ -105,6 +107,8 @@ pub struct PlannedNote {
     pub acceptance: Option<String>,
     /// The bd `notes` body.
     pub notes: Option<String>,
+    /// The flat metadata map of the note (ADR 0016), empty when bd had none.
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// One rbd Comment the conversion will create (contract section 8): a bd
@@ -191,6 +195,11 @@ pub struct CreatedReport {
     pub comments: usize,
     /// Memories created.
     pub memories: usize,
+    /// Molecule roots created (Issue notes of type `molecule`).
+    pub molecules: usize,
+    /// Created Issue notes that are direct `PARENT_OF` children of a converted
+    /// molecule root.
+    pub molecule_steps: usize,
     /// Edges created, by label.
     pub edges: EdgeCounts,
 }
@@ -267,6 +276,8 @@ pub struct DroppedReport {
     pub labels: usize,
     /// Comments dropped (empty texts, or on records that do not carry them).
     pub comments: usize,
+    /// Dropped metadata keys, counted by key name.
+    pub metadata_keys: BTreeMap<String, usize>,
 }
 
 /// The `notes` block of the conversion report (contract section 8, plus
@@ -396,6 +407,8 @@ struct Planner<'a> {
     planned_wisp_bd_labels: BTreeSet<String>,
     planned_comment_ids: BTreeSet<String>,
     planned_memory_texts: BTreeMap<String, String>,
+    /// Converted ids of the molecule roots this plan creates.
+    molecule_root_ids: BTreeSet<String>,
 }
 
 /// Plan one conversion over the parsed bd export records (contract sections 3
@@ -428,6 +441,7 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
         planned_wisp_bd_labels: BTreeSet::new(),
         planned_comment_ids: BTreeSet::new(),
         planned_memory_texts: BTreeMap::new(),
+        molecule_root_ids: BTreeSet::new(),
     };
     planner.report.source.records = records.len();
     for record in records {
@@ -448,6 +462,7 @@ impl Planner<'_> {
                 Class::Gate => self.gate(issue),
                 Class::Infra(kind) => self.infra(issue, &kind),
                 Class::Wisp => self.wisp(issue),
+                Class::Molecule => self.molecule(issue),
                 Class::Issue => self.issue(issue),
             },
         }
@@ -539,6 +554,16 @@ impl Planner<'_> {
     /// An Issue-classified record: preflight, then a planned note unless the
     /// store already holds the id. Its comments are planned either way.
     fn issue(&mut self, issue: &BdIssue) {
+        self.issue_record(issue, false);
+    }
+
+    /// A molecule root: an Issue-classified record whose note has type
+    /// `molecule`, counted under `created.molecules`.
+    fn molecule(&mut self, issue: &BdIssue) {
+        self.issue_record(issue, true);
+    }
+
+    fn issue_record(&mut self, issue: &BdIssue, molecule: bool) {
         self.prefixes.insert(report_prefix(&issue.id).to_string());
         let mut problems = Vec::new();
         if let Some(reason) = label_shape_reason("Issue", &issue.id, self.prefix) {
@@ -588,6 +613,10 @@ impl Planner<'_> {
         );
         self.notes.push(note);
         self.planned_issue_ids.insert(issue.id.clone());
+        if molecule {
+            self.molecule_root_ids.insert(issue.id.clone());
+            self.report.created.molecules += 1;
+        }
         self.report.created.issues += 1;
         self.comments_for(issue, &created_at);
     }
@@ -758,7 +787,11 @@ impl Planner<'_> {
                 status = "deferred".to_string();
             }
         }
-        let (type_, bd_type_label) = map_type(issue.str("issue_type").as_deref());
+        let (type_, bd_type_label) = if is_template_molecule(issue) {
+            ("epic".to_string(), Some("bd-type:molecule".to_string()))
+        } else {
+            map_type(issue.str("issue_type").as_deref())
+        };
         let updated_at = issue
             .str("updated_at")
             .as_deref()
@@ -808,6 +841,16 @@ impl Planner<'_> {
         for field in dropped_fields(issue) {
             *self.report.dropped.fields.entry(field).or_insert(0) += 1;
         }
+        let metadata = if label == "Wisp" {
+            self.drop_metadata(issue);
+            BTreeMap::new()
+        } else {
+            convert_metadata(
+                issue.metadata(),
+                issue.source_formula().as_deref(),
+                &mut self.report.dropped.metadata_keys,
+            )
+        };
         PlannedNote {
             label,
             id,
@@ -829,6 +872,25 @@ impl Planner<'_> {
             design: issue.str("design"),
             acceptance: issue.str("acceptance_criteria"),
             notes: issue.str("notes"),
+            metadata,
+        }
+    }
+
+    /// A Wisp carries no metadata (rbd has none on a wisp), so its converted
+    /// metadata keys are dropped and counted under `dropped.metadata_keys`.
+    fn drop_metadata(&mut self, issue: &BdIssue) {
+        let converted = convert_metadata(
+            issue.metadata(),
+            issue.source_formula().as_deref(),
+            &mut self.report.dropped.metadata_keys,
+        );
+        for key in converted.keys() {
+            *self
+                .report
+                .dropped
+                .metadata_keys
+                .entry(key.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -966,6 +1028,16 @@ impl Planner<'_> {
             &wisp_endpoints,
         );
         self.report.created.edges = edge_counts;
+        let molecule_steps: BTreeSet<&String> = planned_edges
+            .iter()
+            .filter(|edge| {
+                edge.type_ == "PARENT_OF"
+                    && self.molecule_root_ids.contains(&edge.from)
+                    && self.planned_issue_ids.contains(&edge.to)
+            })
+            .map(|edge| &edge.to)
+            .collect();
+        self.report.created.molecule_steps = molecule_steps.len();
         self.report.existing_skipped.edges = edges_existing_skipped;
         self.report.dropped.edges.dangling = dangling;
         self.report.dropped.edges.wisp = wisp;
@@ -1919,7 +1991,6 @@ mod tests {
             outcome.report.dropped.fields,
             BTreeMap::from([
                 ("compaction_level".to_string(), 1),
-                ("metadata".to_string(), 1),
                 ("owner".to_string(), 2),
                 ("spec_id".to_string(), 1),
                 ("started_at".to_string(), 1),
@@ -2032,12 +2103,13 @@ mod tests {
             concat!(
                 r#"{"mode":"","source":{"kind":"","records":0,"prefixes":[]},"#,
                 r#""created":{"issues":0,"wisps":0,"gates":0,"comments":0,"memories":0,"#,
+                r#""molecules":0,"molecule_steps":0,"#,
                 r#""edges":{"BLOCKS":0,"WAITS_FOR":0,"PARENT_OF":0,"RELATED":0,"DISCOVERED_FROM":0}},"#,
                 r#""existing_skipped":{"issues":0,"wisps":0,"gates":0,"comments":0,"memories":0,"edges":0},"#,
                 r#""skipped":{"infra":{"total":0,"by_type":{}},"orphan_gates":[],"unknown_type":0},"#,
                 r#""gates":{"by_await_type":{}},"#,
                 r#""dropped":{"edges":{"dangling":0,"wisp":0,"identity":0,"self":0,"duplicate":0},"#,
-                r#""fields":{},"labels":0,"comments":0},"#,
+                r#""fields":{},"labels":0,"comments":0,"metadata_keys":{}},"#,
                 r#""notes":{"blocked_to_open":0,"in_progress_unclaimed":0,"extra_parent":0,"#,
                 r#""cycle_downgraded":[],"unknown_status":{},"unknown_dep_type":{},"#,
                 r#""memory_key_changed":[],"empty_title":0},"#,
@@ -2219,7 +2291,7 @@ mod tests {
         let note = &outcome.notes[0];
         assert_eq!(note.label, "Issue");
         assert_eq!(note.status, "in_progress");
-        assert_eq!(note.type_, "task");
+        assert_eq!(note.type_, "decision");
         assert_eq!(note.priority, 1);
         assert_eq!(note.assignee.as_deref(), Some("dev"));
         assert_eq!(note.claimed_by.as_deref(), Some("dev"));
@@ -2238,7 +2310,6 @@ mod tests {
             note.labels,
             vec![
                 "alpha".to_string(),
-                "bd-type:decision".to_string(),
                 "beta".to_string(),
                 "pinned".to_string(),
             ]
@@ -2469,5 +2540,137 @@ mod tests {
         .expect("query the rolled-back store");
         assert_eq!(counts, vec![0, 0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_molecule_root_converts_to_type_molecule_and_counts_its_steps() {
+        let records = [
+            record(
+                "bd-molr",
+                &[
+                    ("title", s("superpowers-workflow")),
+                    ("issue_type", s("molecule")),
+                    ("status", s("open")),
+                    ("labels", json!(["ws:aa"])),
+                ],
+            ),
+            record(
+                "bd-step1",
+                &[
+                    ("title", s("Step one")),
+                    ("issue_type", s("task")),
+                    (
+                        "dependencies",
+                        json!([
+                            {
+                                "issue_id": "bd-step1",
+                                "depends_on_id": "bd-molr",
+                                "type": "parent-child",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            },
+                            {
+                                "issue_id": "bd-step1",
+                                "depends_on_id": "bd-gate1",
+                                "type": "blocks",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            }
+                        ]),
+                    ),
+                ],
+            ),
+            record(
+                "bd-gate1",
+                &[
+                    ("title", s("Gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let root = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-molr")
+            .expect("molecule root note");
+        assert_eq!(root.type_, "molecule");
+        assert_eq!(root.label, "Issue");
+        assert!(
+            root.labels.contains(&"ws:aa".to_string()),
+            "{:?}",
+            root.labels
+        );
+        assert_eq!(outcome.report.created.molecules, 1);
+        assert_eq!(outcome.report.created.molecule_steps, 1);
+        assert_eq!(outcome.report.created.gates, 1);
+    }
+
+    #[test]
+    fn a_template_molecule_becomes_an_epic_with_bd_type_molecule() {
+        let records = [record(
+            "bd-proto",
+            &[
+                ("title", s("proto")),
+                ("issue_type", s("molecule")),
+                ("is_template", json!(true)),
+                ("status", s("open")),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        let note = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-proto")
+            .expect("template molecule note");
+        assert_eq!(note.type_, "epic");
+        assert!(
+            note.labels.contains(&"template".to_string()),
+            "{:?}",
+            note.labels
+        );
+        assert!(
+            note.labels.contains(&"bd-type:molecule".to_string()),
+            "{:?}",
+            note.labels
+        );
+        assert_eq!(note.status, "deferred");
+        assert_eq!(outcome.report.templates, 1);
+        assert_eq!(outcome.report.created.molecules, 0);
+    }
+
+    #[test]
+    fn metadata_maps_onto_the_planned_note_and_dropped_keys_are_counted() {
+        let records = [record(
+            "bd-meta1",
+            &[
+                ("title", s("T")),
+                ("metadata", json!({"review.verdict": "done", "bad key": 1})),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        let note = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-meta1")
+            .expect("note");
+        assert_eq!(
+            note.metadata,
+            BTreeMap::from([("review.verdict".to_string(), "done".to_string())])
+        );
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1)])
+        );
+        assert!(!outcome.report.dropped.fields.contains_key("metadata"));
+        assert!(!outcome.report.dropped.fields.contains_key("source_formula"));
     }
 }

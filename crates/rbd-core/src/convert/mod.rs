@@ -36,8 +36,8 @@ pub use gates::{gate_id, gate_reason, plan_gates, GateOutcome, PlannedGate};
 pub use metadata::convert_metadata;
 
 pub use mapping::{
-    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_priority,
-    title_of, Class, StatusMapping,
+    classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
+    normalise_ts, parse_priority, title_of, Class, StatusMapping,
 };
 
 pub use plan::{

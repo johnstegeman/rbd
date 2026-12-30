@@ -360,7 +360,27 @@ fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
     push_opt(&mut props, "design", &note.design);
     push_opt(&mut props, "acceptance", &note.acceptance);
     push_opt(&mut props, "notes", &note.notes);
-    create_node(conn, note.label, &props)
+    if note.metadata.is_empty() {
+        create_node(conn, note.label, &props)?;
+        return Ok(());
+    }
+    let (assignments, mut bound) = props_clause(&props);
+    bound.insert(
+        "props".to_string(),
+        relate::Value::Map(Arc::new(crate::metadata::diff_props(
+            &BTreeMap::new(),
+            &note.metadata,
+        ))),
+    );
+    run(
+        conn,
+        &format!(
+            "CREATE (n:{} {{{assignments}}}) SET n += $props",
+            note.label
+        ),
+        bound,
+    )?;
+    Ok(())
 }
 
 /// Write one Gate note and its `GATES` edge to the converted issue (no edge
@@ -753,5 +773,50 @@ mod tests {
         let err = convert_from_bd(&request).expect_err("invalid json");
         assert_eq!(err.exit_code(), 6, "{err:?}");
         assert!(err.message().contains("line 2"), "{}", err.message());
+    }
+
+    #[test]
+    fn the_metadata_round_trips_as_meta_properties() {
+        let root =
+            std::env::temp_dir().join(format!("rbd-convert-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp store");
+        std::fs::write(
+            data.join(crate::init::ONTOLOGY_FILE),
+            crate::init::DATA_ONTOLOGY,
+        )
+        .expect("write the ontology");
+        let export = root.join("export.jsonl");
+        std::fs::write(
+            &export,
+            r#"{"id":"bd-meta1","title":"T","status":"open","issue_type":"task","created_at":"2026-12-28T18:00:00Z","metadata":{"review.verdict":"done"}}"#,
+        )
+        .expect("write the export");
+        let request = ConvertRequest {
+            data: data.clone(),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(export),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let outcome = convert_from_bd(&request).expect("the conversion succeeds");
+        assert_eq!(outcome.report.created.issues, 1);
+
+        let properties = crate::store::with_store_read(&data, |conn| {
+            let rows = conn
+                .query("MATCH (n:Issue {name: 'bd-meta1'}) RETURN properties(n)")
+                .map_err(|err| Error::Unexpected(err.to_string()))?;
+            Ok(rows.rows.first().and_then(|row| row.first()).cloned())
+        })
+        .expect("read the converted note");
+        let properties = properties.expect("the note exists");
+        let metadata = crate::metadata::from_properties(&properties);
+        assert_eq!(
+            metadata.get("review.verdict").map(String::as_str),
+            Some("done")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

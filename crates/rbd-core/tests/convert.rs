@@ -269,11 +269,11 @@ fn convert_the_fixture_and_read_it_back() {
     assert_eq!(issue("bd-jjjj")["labels"], json!(["pinned"]));
     assert_eq!(issue("bd-kkkk")["status"], "open");
 
-    // A bd type rbd does not keep becomes `task` plus a `bd-type:` label.
-    assert_eq!(issue("bd-llll")["issue_type"], "task");
-    assert_eq!(issue("bd-llll")["labels"], json!(["bd-type:decision"]));
-    assert_eq!(issue("bd-mmmm")["issue_type"], "task");
-    assert_eq!(issue("bd-mmmm")["labels"], json!(["bd-type:spike"]));
+    // `decision` and `spike` are real rbd types now: kept with no extra label.
+    assert_eq!(issue("bd-llll")["issue_type"], "decision");
+    assert_eq!(issue("bd-llll")["labels"], json!([]));
+    assert_eq!(issue("bd-mmmm")["issue_type"], "spike");
+    assert_eq!(issue("bd-mmmm")["labels"], json!([]));
 
     // The template tree: the parent becomes a deferred template-labelled issue.
     assert_eq!(issue("bd-tmpl")["status"], "deferred");
