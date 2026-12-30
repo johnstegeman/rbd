@@ -12,6 +12,7 @@ pub mod driver;
 pub mod envelope;
 pub mod error;
 pub mod export;
+pub mod formula;
 pub mod gates;
 mod git;
 pub mod ids;
@@ -62,6 +63,9 @@ pub use driver::{read_note, render_note, run_merge_driver};
 pub use envelope::{Envelope, ErrorBody, Failure, Success};
 pub use error::{Error, Result};
 pub use export::export_lines;
+pub use formula::{
+    parse_formula, resolve, Formula, GateSpec, ResolvedFormula, ResolvedStep, Step, VarDef,
+};
 pub use gates::{
     add_gate, list_gates, resolve_gate, update_gate_metadata, Gate, GateResolution, GATE_TYPES,
 };
