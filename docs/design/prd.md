@@ -119,7 +119,7 @@ flowchart LR
  I1 -- PARENT_OF --> I4["Issue (child)"]
  I1 -- DISCOVERED_FROM --> I3["Issue"]
  C["Comment"] -- ON --> I1
- G["Gate: human, gh:pr, gh:run"] -- GATES --> I2
+ G["Gate: human, timer, gh:pr, gh:run"] -- GATES --> I2
  W["Wisp (local only)"] -. "promote" .-> I1
  Me["Memory"]
 ```

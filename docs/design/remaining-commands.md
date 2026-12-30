@@ -9,7 +9,7 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 | MCP SDK | `rmcp`, official, stdio only (ADR 0012). |
 | Wisp cleanup | Explicit `wisp gc` only; never automatic. |
 | Memories | Derived key (or `--key`), 2,048 bytes each, prime cap; no corpus budget. |
-| Gates | Human gates only in v0.1. `gh:pr`, `gh:run`, timer and bead gates, and `gate check`, are not built (ADR 0013). No `gh` dependency, no fake-`gh` seam. |
+| Gates | Built after v0.1 (ADR 0020, bead rbd-rx1a): `gate add --type human\|timer\|gh:run\|gh:pr [--timeout d] [--await-id text]`; stored and resolved by callers, never evaluated; no `gate check` (ADR 0020). |
 | Release | Archives, checksums and install scripts built by a mise task; no Homebrew tap, no crates.io publish (ADR 0013). |
 | `stale`, `lint` | Built after v0.1 (ADR 0019, bead rbd-wg15): `rbd stale [--days n] [--status s] [--limit n] [--label l]... [--label-any l]...` and `rbd lint [ids...] [--status s] [--type t]`, both read-only and behind `discover_tools` in MCP. The contract is ADR 0019 and the implementation spec (section 5, command table). |
 | Formulas and molecules | Built after v0.1 (ADR 0018, bead rbd-h5g0): `mol pour`, `mol show`, `mol current`, `ready --mol` and `formula list`; the contract is ADR 0018 and the implementation spec. Formulas are searched in `RBD_FORMULA_PATH`, `<store>/formulas/` and `~/.rbd/formulas/`; a name that is empty, holds `/` or `\`, is `.` or `..`, or has a character outside ASCII letters, digits, `.`, `_` and `-` is exit 2 (`usage`); a name no directory holds is exit 3 (`not_found`) naming every directory searched, and the opt-in `--unique-label` guard refuses with exit 4 (`molecule_exists`). `mol show` returns `{root, steps, progress}`, which differs from bd's `{root, issues, dependencies, ...}` subgraph. |
@@ -53,7 +53,7 @@ Comments are immutable in v0.1: no edit, no delete. Validation already deletes s
 
 ## 3. Gates
 
-A gate holds an issue until a person says it may proceed (review, a decision, a deploy window). It is a `Gate` note with a `GATES` edge to the issue; readiness already treats a gate whose state is not `passed` as a `gate` reason (readiness.md, ADR 0006), so nothing in readiness changes.
+A gate holds an issue until someone resolves it (a review, a decision, a deploy window). It is a `Gate` note with a `GATES` edge to the issue; readiness already treats a gate whose state is not `passed` as a `gate` reason (readiness.md, ADR 0006), so nothing in readiness changes.
 
 Properties: `name`, `type` (`human`, `timer`, `gh:run`, `gh:pr`), `state` (`pending`, `passed`), `reason` (optional text), `timeout` (a duration of `s`/`m`/`h`/`d` segments stored as typed; required on `timer`, refused on the other three), `await_id` (1 to 256 bytes of free text with no control characters, stored as typed; required on `gh:run` and `gh:pr`, refused on `human` and `timer`), `checked_at` (set when the gate passes, otherwise absent), `created_at`, `updated_at`, `created_by`. `timeout` and `await_id` are written on the note only when set, never as nulls, and are fixed at creation. `failed`, `repo` and `target` are reserved and never written. The sync group for gates stays (`state`, `checked_at`) taken together (sync.md section 2); `type`, `timeout` and `await_id` are plain scalars (ADR 0020), so the resolver needs no change.
 
