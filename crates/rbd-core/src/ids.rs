@@ -63,6 +63,154 @@ pub fn id_shape_reason(id: &str) -> Option<&'static str> {
     None
 }
 
+/// The longest store prefix rbd accepts (ADR 0017): one or more segments of
+/// `[a-z0-9]+` joined by single dashes, at most this many characters.
+pub const MAX_PREFIX_LEN: usize = 32;
+
+/// Why `prefix` is not a valid store prefix, or `None` when it is: one or more
+/// segments of `[a-z0-9]+` joined by single dashes, at most [`MAX_PREFIX_LEN`]
+/// characters, and not reserved — the whole prefix `gate` or `cmt`, or any
+/// prefix whose last dash segment is `w` (ADR 0017).
+pub fn prefix_reason(prefix: &str) -> Option<&'static str> {
+    if prefix.is_empty() {
+        return Some("the prefix is empty");
+    }
+    if !prefix.chars().all(|ch| is_base36(ch) || ch == '-') {
+        return Some("a prefix uses only lowercase letters, digits and `-`");
+    }
+    if prefix.starts_with('-') || prefix.ends_with('-') || prefix.contains("--") {
+        return Some("a prefix has no empty `-` segments");
+    }
+    if prefix.chars().count() > MAX_PREFIX_LEN {
+        return Some("a prefix is longer than 32 characters");
+    }
+    if prefix == "gate" {
+        return Some("the prefix `gate` is reserved");
+    }
+    if prefix == "cmt" {
+        return Some("the prefix `cmt` is reserved");
+    }
+    if prefix.rsplit('-').next() == Some("w") {
+        return Some("a prefix may not end in `w`");
+    }
+    None
+}
+
+/// What an id names: the label of the note it can be (ADR 0017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdKind {
+    Issue,
+    Wisp,
+    Gate,
+    Comment,
+}
+
+/// The parts of a well-formed id, parsed from the right by [`parse_id`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdShape<'a> {
+    /// What the id names.
+    pub kind: IdKind,
+    /// Issue and Wisp: the prefix part; Gate and Comment: `gate` or `cmt`.
+    pub prefix: &'a str,
+    /// The lowercase base-36 hash, without any child suffix.
+    pub hash: &'a str,
+    /// Issue only: the `.1` / `.1.2` suffix, dot included.
+    pub child: Option<&'a str>,
+}
+
+/// Parse `name` from the right into the one label its parts describe (ADR
+/// 0017), or return the reason it is not a well-formed id of any kind.
+///
+/// In order: the charset and [`MAX_ID_LEN`] check ([`id_shape_reason`]); the
+/// short `gate-<8>` and `cmt-<8>` ids; then the last dash segment is the hash,
+/// with any dotted child suffix stripped, and the rest the prefix part. A
+/// prefix part whose last dash segment is `w` makes the id a Wisp with the
+/// prefix without that `-w`, which may not carry a child suffix; otherwise it
+/// is an Issue. The prefix part must pass [`prefix_reason`] and its reason is
+/// returned on failure. There is no hash-length floor here: the label checks
+/// apply their own floors.
+pub fn parse_id(name: &str) -> std::result::Result<IdShape<'_>, &'static str> {
+    if let Some(reason) = id_shape_reason(name) {
+        return Err(reason);
+    }
+    for (kind, prefix) in [(IdKind::Gate, "gate"), (IdKind::Comment, "cmt")] {
+        let Some(hash) = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+        else {
+            continue;
+        };
+        if hash.chars().count() == SHORT_ID_LEN && hash.chars().all(is_base36) {
+            return Ok(IdShape {
+                kind,
+                prefix,
+                hash,
+                child: None,
+            });
+        }
+    }
+    let Some((head, tail)) = name.rsplit_once('-') else {
+        return Err("an id has no prefix");
+    };
+    if head.is_empty() {
+        return Err("an id has no prefix");
+    }
+    let (hash, child) = match tail.find('.') {
+        Some(dot) => (&tail[..dot], Some(&tail[dot..])),
+        None => (tail, None),
+    };
+    if hash.is_empty() || !hash.chars().all(is_base36) {
+        return Err("the hash is not lowercase base 36");
+    }
+    if head == "w" || head.ends_with("-w") {
+        if child.is_some() {
+            return Err("a Wisp id has no child suffix");
+        }
+        // `head == "w"` leaves an empty prefix, which `prefix_reason` refuses.
+        let prefix = head.strip_suffix("-w").unwrap_or("");
+        if let Some(reason) = prefix_reason(prefix) {
+            return Err(reason);
+        }
+        return Ok(IdShape {
+            kind: IdKind::Wisp,
+            prefix,
+            hash,
+            child: None,
+        });
+    }
+    if let Some(reason) = prefix_reason(head) {
+        return Err(reason);
+    }
+    Ok(IdShape {
+        kind: IdKind::Issue,
+        prefix: head,
+        hash,
+        child,
+    })
+}
+
+/// Split a wisp abbreviation argument — `w-<hash>`, `-w-<hash>` or
+/// `<partial>-w-<hash>` — into its prefix part, empty for the first two forms,
+/// and its hash abbreviation. `None` unless the hash part is non-empty
+/// lowercase base 36 with no `-` and a `<partial>` is non-empty.
+pub fn wisp_suffix(input: &str) -> Option<(&str, &str)> {
+    let (prefix_part, hash) = if let Some(rest) = input.strip_prefix("-w-") {
+        ("", rest)
+    } else if let Some(rest) = input.strip_prefix("w-") {
+        ("", rest)
+    } else {
+        let (prefix_part, hash) = input.rsplit_once("-w-")?;
+        if prefix_part.is_empty() {
+            return None;
+        }
+        (prefix_part, hash)
+    };
+    if hash.is_empty() || !hash.chars().all(is_base36) {
+        return None;
+    }
+    Some((prefix_part, hash))
+}
+
 /// The longest Memory key (`docs/design/remaining-commands.md` section 1).
 pub const MAX_MEMORY_KEY_LEN: usize = 60;
 
@@ -975,5 +1123,164 @@ mod tests {
         );
         assert_eq!(domain_digest_suffix(&["a"], 0, 0).len(), 1);
         assert_eq!(domain_digest_suffix(&["a"], 0, 100).len(), 50);
+    }
+
+    #[test]
+    fn prefix_reason_accepts_dashed_and_refuses_reserved() {
+        for ok in [
+            "rbd",
+            "pi-rex",
+            "my-proj",
+            "a-b-c",
+            "snow",
+            "show",
+            "gate-x",
+            "foo-w-bar",
+            "abcdefghij0123456789abcdefghij01", // 32 characters
+        ] {
+            assert_eq!(prefix_reason(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "a--b",
+            "a_b",
+            "A",
+            "gate",
+            "cmt",
+            "w",
+            "foo-w",
+            "abcdefghij0123456789abcdefghij012", // 33 characters
+        ] {
+            assert!(prefix_reason(bad).is_some(), "{bad}");
+        }
+        assert_eq!(prefix_reason("gate"), Some("the prefix `gate` is reserved"));
+        assert_eq!(prefix_reason("cmt"), Some("the prefix `cmt` is reserved"));
+        assert_eq!(prefix_reason("foo-w"), Some("a prefix may not end in `w`"));
+    }
+
+    #[test]
+    fn parse_id_splits_from_the_right() {
+        let issue = parse_id("pi-rex-8qpl").expect("issue");
+        assert_eq!(
+            (issue.kind, issue.prefix, issue.hash, issue.child),
+            (IdKind::Issue, "pi-rex", "8qpl", None)
+        );
+        let child = parse_id("pi-rex-8qpl.1.2").expect("child");
+        assert_eq!(
+            (child.kind, child.prefix, child.hash, child.child),
+            (IdKind::Issue, "pi-rex", "8qpl", Some(".1.2"))
+        );
+        let wisp = parse_id("pi-rex-w-8qpl").expect("wisp");
+        assert_eq!(
+            (wisp.kind, wisp.prefix, wisp.hash, wisp.child),
+            (IdKind::Wisp, "pi-rex", "8qpl", None)
+        );
+        let gate = parse_id("gate-12345678").expect("gate");
+        assert_eq!(
+            (gate.kind, gate.prefix, gate.hash),
+            (IdKind::Gate, "gate", "12345678")
+        );
+        let cmt = parse_id("cmt-12345678").expect("comment");
+        assert_eq!(
+            (cmt.kind, cmt.prefix, cmt.hash),
+            (IdKind::Comment, "cmt", "12345678")
+        );
+        let single = parse_id("rbd-8qpl").expect("single segment");
+        assert_eq!((single.kind, single.prefix), (IdKind::Issue, "rbd"));
+        let single_wisp = parse_id("rbd-w-8qpl").expect("single-segment wisp");
+        assert_eq!(
+            (single_wisp.kind, single_wisp.prefix),
+            (IdKind::Wisp, "rbd")
+        );
+        let foo_wisp = parse_id("foo-w-bar").expect("wisp of foo");
+        assert_eq!(
+            (foo_wisp.kind, foo_wisp.prefix, foo_wisp.hash),
+            (IdKind::Wisp, "foo", "bar")
+        );
+        let foo_issue = parse_id("foo-w-bar-8qpl").expect("issue of foo-w-bar");
+        assert_eq!(
+            (foo_issue.kind, foo_issue.prefix),
+            (IdKind::Issue, "foo-w-bar")
+        );
+        for id in [
+            "snow-8qpl",
+            "show-8qpl",
+            "a-b-c-8qpl",
+            "gate-x-12345678",
+            "cmt-x-12345678",
+        ] {
+            assert_eq!(parse_id(id).expect(id).kind, IdKind::Issue, "{id}");
+        }
+        assert_eq!(
+            parse_id("gate-x-12345678").expect("gate-x").prefix,
+            "gate-x"
+        );
+        assert_eq!(parse_id("guard-9").expect("short hash parses").hash, "9");
+        assert_eq!(
+            parse_id("pi-rex-w")
+                .expect("short final segment is an Issue")
+                .hash,
+            "w"
+        );
+    }
+
+    #[test]
+    fn parse_id_refuses_malformed_ids() {
+        for bad in [
+            "",
+            "8qpl",
+            "-8qpl",
+            "gate-1234567",
+            "gate-123456789",
+            "gate-12345678.1",
+            "pi-rex-w-8qpl.1",
+            "w-8qpl",
+            "gate-12345678x",
+            "pi--x-8qpl",
+            "pi-rex-8QPL",
+            "pi-rex-.1",
+        ] {
+            assert!(parse_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wisp_suffix_reads_the_abbreviation_forms() {
+        assert_eq!(wisp_suffix("w-8qpl"), Some(("", "8qpl")));
+        assert_eq!(wisp_suffix("-w-8qpl"), Some(("", "8qpl")));
+        assert_eq!(wisp_suffix("rex-w-8qpl"), Some(("rex", "8qpl")));
+        assert_eq!(wisp_suffix("pi-rex-w-8q"), Some(("pi-rex", "8q")));
+        assert_eq!(wisp_suffix("foo-w-bar-8qpl"), None);
+        assert_eq!(wisp_suffix("w-"), None);
+        assert_eq!(wisp_suffix("-w-"), None);
+        assert_eq!(wisp_suffix("pi-rex"), None);
+        assert_eq!(wisp_suffix("8qpl"), None);
+    }
+
+    #[test]
+    fn minted_ids_with_dashed_and_long_prefixes_parse() {
+        let no_collision = |_: &str| Ok(false);
+        let at = "2026-12-30T10:00:00.000Z";
+        let long = "abcdefghij0123456789abcdefghij01";
+        for prefix in ["pi-rex", long] {
+            let id = generate_id(prefix, "T", at, &[1u8; 16], 0, &no_collision).expect("issue id");
+            let shape = parse_id(&id).expect("minted issue id parses");
+            assert_eq!((shape.kind, shape.prefix), (IdKind::Issue, prefix));
+            assert!(id.chars().count() <= MAX_ID_LEN, "{id}");
+            let wisp =
+                generate_wisp_id(prefix, "T", at, &[1u8; 16], 0, &no_collision).expect("wisp id");
+            let shape = parse_id(&wisp).expect("minted wisp id parses");
+            assert_eq!((shape.kind, shape.prefix), (IdKind::Wisp, prefix));
+            assert!(shape.hash.chars().count() >= MIN_HASH_LEN, "{wisp}");
+            let child = child_id(&id, &[]).expect("child id");
+            let shape = parse_id(&child).expect("child id parses");
+            assert_eq!((shape.kind, shape.prefix), (IdKind::Issue, prefix));
+            assert!(shape.child.is_some(), "{child}");
+        }
+        let full = format!("pi-rex-{}", "a".repeat(57));
+        assert_eq!(full.chars().count(), 64);
+        assert!(matches!(child_id(&full, &[]), Err(Error::Validation(_))));
     }
 }
