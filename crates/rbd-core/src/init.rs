@@ -1592,7 +1592,7 @@ mod tests {
 
     #[test]
     fn invalid_prefixes_are_rejected() {
-        for bad in ["a-b", "AB", "", "abc-", "has space"] {
+        for bad in ["gate", "a--b", "AB", "", "abc-", "has space"] {
             assert!(
                 validate_prefix(bad).is_err(),
                 "validate_prefix must reject {bad:?}"

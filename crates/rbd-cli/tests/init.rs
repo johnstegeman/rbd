@@ -1110,7 +1110,10 @@ fn a_first_run_with_an_explicit_prefix_reports_the_flag_source() {
 
 #[test]
 fn t4_invalid_prefixes_are_usage_and_create_nothing() {
-    for (index, prefix) in ["a-b", "AB", "", "abc-", "has space"].iter().enumerate() {
+    for (index, prefix) in ["gate", "a--b", "AB", "", "abc-", "has space"]
+        .iter()
+        .enumerate()
+    {
         let f = Fixture::new(&format!("t4-{index}")).expect("fixture");
         layout_a(&f).expect("layout");
         let run = run_in(&f, "A/sub", &["init", "--prefix", prefix]);
