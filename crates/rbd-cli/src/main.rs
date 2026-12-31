@@ -26,6 +26,12 @@ use rbd_core::{
     WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
     STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
+use text::ColorChoice;
+
+// The text renderers arrive in later commits; until they call in, the module's
+// interfaces are exercised only by its unit tests.
+#[allow(dead_code)]
+mod text;
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +56,10 @@ struct Cli {
     /// The actor recorded on changes (default RBD_ACTOR, then git user name).
     #[arg(long, global = true, value_name = "NAME")]
     actor: Option<String>,
+
+    /// When to colourise and glyph text output (default auto: only on a terminal that supports it).
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -2660,5 +2670,20 @@ fn main() -> ExitCode {
             report(&err, json);
             ExitCode::from(err.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn color_flag_parses_the_three_choices() {
+        let cli = Cli::try_parse_from(["rbd", "--color", "never", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Never);
+        let cli = Cli::try_parse_from(["rbd", "--color", "always", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Always);
+        let cli = Cli::try_parse_from(["rbd", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Auto);
     }
 }
