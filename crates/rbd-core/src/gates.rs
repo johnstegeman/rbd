@@ -74,6 +74,22 @@ pub struct GateResolution {
     pub issue_ready: bool,
 }
 
+/// The gate properties `timeout` and `await_id` a [`GateFields`] sets, in
+/// that order, each present only when it is `Some` (never as a null).
+///
+/// The one place the two property rules live: [`add_gate_fields`] and the
+/// bd conversion's gate writer both build their properties from it.
+pub(crate) fn gate_field_values(fields: &GateFields) -> Vec<(&'static str, String)> {
+    let mut values = Vec::new();
+    if let Some(timeout) = &fields.timeout {
+        values.push(("timeout", timeout.clone()));
+    }
+    if let Some(await_id) = &fields.await_id {
+        values.push(("await_id", await_id.clone()));
+    }
+    values
+}
+
 /// Create a pending gate on an open issue inside the caller's write
 /// transaction, with the fields [`validate_fields`] accepts.
 ///
@@ -105,13 +121,13 @@ pub fn add_gate_fields(
         if gate_exists(conn, &id)? {
             continue;
         }
-        let mut props = vec![
-            "name: $name",
-            "type: $type",
-            "state: 'pending'",
-            "created_at: $created_at",
-            "updated_at: $updated_at",
-            "created_by: $created_by",
+        let mut props: Vec<String> = vec![
+            "name: $name".to_string(),
+            "type: $type".to_string(),
+            "state: 'pending'".to_string(),
+            "created_at: $created_at".to_string(),
+            "updated_at: $updated_at".to_string(),
+            "created_by: $created_by".to_string(),
         ];
         let mut bound = params(&[
             ("issue", str_value(&issue_id)),
@@ -122,16 +138,12 @@ pub fn add_gate_fields(
             ("created_by", str_value(actor)),
         ]);
         if let Some(reason) = reason {
-            props.push("reason: $reason");
+            props.push("reason: $reason".to_string());
             bound.insert("reason".to_string(), str_value(reason));
         }
-        if let Some(timeout) = &fields.timeout {
-            props.push("timeout: $timeout");
-            bound.insert("timeout".to_string(), str_value(timeout));
-        }
-        if let Some(await_id) = &fields.await_id {
-            props.push("await_id: $await_id");
-            bound.insert("await_id".to_string(), str_value(await_id));
+        for (key, value) in gate_field_values(fields) {
+            props.push(format!("{key}: ${key}"));
+            bound.insert(key.to_string(), str_value(&value));
         }
         let cypher = format!(
             "MATCH (i:Issue {{name: $issue}}) \

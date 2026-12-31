@@ -122,6 +122,15 @@ fn converts_the_fixture_and_exports_it_back() {
         "the report counts the records read: {:?}",
         run.stdout
     );
+    // The `gates:` text line: the await types, the rbd types written on the
+    // Gate notes and the count of gates whose type degraded (the mail gate).
+    assert_eq!(
+        report_line(&run, "gates: "),
+        "gates: await_type=gh:pr=2,gh:run=1,human=2,mail=1,timer=1 \
+         rbd_type=gh:pr=2,gh:run=1,human=3,timer=1 degraded=1",
+        "{:?}",
+        run.stdout
+    );
 
     // `rbd export --include-wisps` carries the fixture's issues, gates,
     // comments, memories and wisps.
@@ -151,7 +160,22 @@ fn converts_the_fixture_and_exports_it_back() {
 
     let gates = of_kind("gate");
     assert_eq!(gates.len(), 7, "one gate per (gate, gated issue) pair");
-    assert!(gates.iter().all(|gate| gate["type"] == "human"));
+    let gate_type = |issue: &str| -> &str {
+        gates
+            .iter()
+            .find(|gate| gate["issue"] == issue)
+            .unwrap_or_else(|| panic!("the gate on {issue}"))["type"]
+            .as_str()
+            .expect("gate type")
+    };
+    assert_eq!(gate_type("bd-gat1"), "human");
+    assert_eq!(gate_type("bd-gat2"), "gh:pr");
+    assert_eq!(gate_type("bd-gat3"), "gh:pr");
+    assert_eq!(gate_type("bd-gat4"), "gh:run");
+    assert_eq!(gate_type("bd-gat5"), "timer");
+    // The mail gate has no rbd type: it degrades to a human gate.
+    assert_eq!(gate_type("bd-gat6"), "human");
+    assert_eq!(gate_type("bd-gat7"), "human");
     let passed: Vec<&&Value> = gates
         .iter()
         .filter(|gate| gate["state"] == "passed")
@@ -218,6 +242,8 @@ fn a_second_run_reports_existing_and_changes_nothing() {
             "gates": 0,
             "comments": 0,
             "memories": 0,
+            "molecules": 0,
+            "molecule_steps": 0,
             "edges": {
                 "BLOCKS": 0,
                 "WAITS_FOR": 0,
@@ -261,9 +287,8 @@ fn json_output_is_the_report_object() {
     let envelope = run.json();
     assert_eq!(envelope["ok"], json!(true), "{envelope}");
     let data = envelope["data"].as_object().expect("data is an object");
-    let keys: Vec<&str> = data.keys().map(String::as_str).collect();
     assert_eq!(
-        keys,
+        json_keys(&envelope["data"]),
         vec![
             "mode",
             "source",
@@ -273,6 +298,7 @@ fn json_output_is_the_report_object() {
             "gates",
             "dropped",
             "notes",
+            "minted",
             "templates",
             "problems",
             "conflicts"
@@ -287,6 +313,60 @@ fn json_output_is_the_report_object() {
     assert_eq!(data["problems"], json!([]));
     assert_eq!(data["conflicts"], json!([]));
     assert_eq!(data["notes"]["empty_title"], json!(1));
+}
+
+#[test]
+fn the_report_counts_neutralised_body_marker_lines() {
+    // The markers fixture: bd-mark1 (description and comment), bd-mark2, the
+    // wisp, the gate record and the memory line carry body-section marker
+    // lines, so the text `notes:` line ends in `heading_escaped=5` and the
+    // JSON report carries the same figure.
+    let fixture = fixture_arg("markers.jsonl");
+    let (f, cwd) = store("convert-markers-text");
+    let run = run_as(&f, &cwd, &["convert-from-bd", "--from", &fixture], ACTOR_A);
+    run.ok();
+    let notes = run
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("notes: "))
+        .unwrap_or_else(|| panic!("no notes line: {:?}", run.stdout));
+    assert_eq!(
+        notes,
+        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=5",
+        "{:?}",
+        run.stdout
+    );
+
+    // A dry run reports the same figure on the same line.
+    let (dry_f, dry_cwd) = store("convert-markers-dry");
+    let dry = run_as(
+        &dry_f,
+        &dry_cwd,
+        &["convert-from-bd", "--dry-run", "--from", &fixture],
+        ACTOR_A,
+    );
+    dry.ok();
+    let dry_notes = dry
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("notes: "))
+        .unwrap_or_else(|| panic!("no notes line: {:?}", dry.stdout));
+    assert_eq!(dry_notes, notes, "{:?}", dry.stdout);
+
+    let (json_f, json_cwd) = store("convert-markers-json");
+    let json_run = run_as(
+        &json_f,
+        &json_cwd,
+        &["--json", "convert-from-bd", "--from", &fixture],
+        ACTOR_A,
+    );
+    json_run.ok();
+    let envelope = json_run.json();
+    assert_eq!(
+        envelope["data"]["notes"]["heading_escaped"],
+        json!(5),
+        "{envelope}"
+    );
 }
 
 #[test]
@@ -336,24 +416,15 @@ fn preflight_failure_exits_6_prints_the_report_and_writes_the_report_file() {
             detail.contains("\"bd\"") && detail.contains("\"rbd\""),
             "the detail names both prefixes: {detail:?}"
         );
+        assert!(
+            detail.contains("rbd init --prefix bd"),
+            "the detail carries the rbd init --prefix hint: {detail:?}"
+        );
     }
 
     assert_eq!(
         report["created"],
-        json!({
-            "issues": 0,
-            "wisps": 0,
-            "gates": 0,
-            "comments": 0,
-            "memories": 0,
-            "edges": {
-                "BLOCKS": 0,
-                "WAITS_FOR": 0,
-                "PARENT_OF": 0,
-                "RELATED": 0,
-                "DISCOVERED_FROM": 0,
-            },
-        }),
+        zero_created(),
         "a blocked real conversion reports no created counts: {report}"
     );
 
@@ -415,6 +486,19 @@ fn skip_invalid_converts_the_rest_and_names_the_dropped_count() {
             .iter()
             .any(|line| line.starts_with("bad_id: rbd-mix1, rbd-mix2")),
         "the dropped records stay listed: {:?}",
+        run.stdout
+    );
+    let minted = lines
+        .iter()
+        .position(|line| *line == "minted: count=0 by_reason=none")
+        .unwrap_or_else(|| panic!("the minted line is printed: {:?}", run.stdout));
+    let templates = lines
+        .iter()
+        .position(|line| line.starts_with("templates: "))
+        .expect("the templates line is printed");
+    assert!(
+        minted < templates,
+        "the minted line comes before templates: {:?}",
         run.stdout
     );
 
@@ -1031,5 +1115,555 @@ fn converts_a_real_bd_export_dry_run() {
             .expect("the record count")
             > 0,
         "the checkout's bd export has records: {envelope}"
+    );
+}
+
+/// The text report line starting with `prefix`.
+fn report_line<'a>(run: &'a Run, prefix: &str) -> &'a str {
+    run.stdout
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} line in the report: {:?}", run.stdout))
+}
+
+/// The keys of a JSON object in the order the report printed them:
+/// `serde_json`'s `preserve_order` feature is on in this build (relate enables
+/// it), so a parsed object keeps the order the binary printed rather than
+/// sorting the keys.
+fn json_keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .unwrap_or_else(|| panic!("not a JSON object: {value}"))
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The `created` block of a conversion that created nothing.
+fn zero_created() -> Value {
+    json!({
+        "issues": 0,
+        "wisps": 0,
+        "gates": 0,
+        "comments": 0,
+        "memories": 0,
+        "molecules": 0,
+        "molecule_steps": 0,
+        "edges": {
+            "BLOCKS": 0,
+            "WAITS_FOR": 0,
+            "PARENT_OF": 0,
+            "RELATED": 0,
+            "DISCOVERED_FROM": 0,
+        },
+    })
+}
+
+#[test]
+fn report_text_carries_the_new_count_lines() {
+    let (f, cwd) = store("convert-report-text-new");
+    let run = run_as(
+        &f,
+        &cwd,
+        &["convert-from-bd", "--from", &fixture_arg("molecules.jsonl")],
+        ACTOR_A,
+    );
+    run.ok();
+    let lines: Vec<&str> = run.stdout.lines().collect();
+
+    // The molecule counts sit between `memories` and `edges` on the created line.
+    assert_eq!(
+        report_line(&run, "created: "),
+        "created: issues=11 wisps=0 gates=1 comments=0 memories=0 molecules=2 molecule_steps=4 \
+         edges=BLOCKS=0 WAITS_FOR=0 PARENT_OF=7 RELATED=0 DISCOVERED_FROM=0",
+        "{:?}",
+        run.stdout
+    );
+    // The gate line carries the await type, the rbd type and the degraded count.
+    assert_eq!(
+        report_line(&run, "gates: "),
+        "gates: await_type=human=1 rbd_type=human=1 degraded=0",
+        "{:?}",
+        run.stdout
+    );
+    // The dropped line ends with the metadata key counts, `none` when there are none.
+    assert_eq!(
+        report_line(&run, "dropped: "),
+        "dropped: edges=dangling=1 wisp=0 identity=0 self=0 duplicate=0 fields=none labels=0 \
+         comments=0 metadata_keys=none",
+        "{:?}",
+        run.stdout
+    );
+    // The minted line sits immediately before `templates`.
+    let minted = lines
+        .iter()
+        .position(|line| line.starts_with("minted: "))
+        .unwrap_or_else(|| panic!("the minted line is printed: {:?}", run.stdout));
+    assert_eq!(
+        lines[minted],
+        "minted: count=8 by_reason=issue=2,molecule_descendant=1,molecule_root=2,molecule_step=3",
+        "{:?}",
+        run.stdout
+    );
+    assert!(
+        lines[minted + 1].starts_with("templates: "),
+        "the minted line sits immediately before templates: {:?}",
+        run.stdout
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("converted; run rbd sync to publish"),
+        "{:?}",
+        run.stdout
+    );
+
+    // Dropped metadata keys print as sorted `key=count` pairs, and an empty
+    // minted map as `none`.
+    let (m, m_cwd) = store("convert-report-text-metadata");
+    let run = run_as(
+        &m,
+        &m_cwd,
+        &["convert-from-bd", "--from", &fixture_arg("metadata.jsonl")],
+        ACTOR_A,
+    );
+    run.ok();
+    let dropped = report_line(&run, "dropped: ");
+    assert!(
+        dropped.ends_with(" metadata_keys=a.b=1,bad key=1,big=1,k256=1,k257=1,k258=1,k259=1,w.k=1"),
+        "the dropped metadata keys print as sorted pairs: {dropped:?}"
+    );
+    assert_eq!(
+        report_line(&run, "minted: "),
+        "minted: count=0 by_reason=none",
+        "{:?}",
+        run.stdout
+    );
+}
+
+#[test]
+fn report_json_carries_the_new_fields() {
+    let (f, cwd) = store("convert-report-json-new");
+    let run = run_as(
+        &f,
+        &cwd,
+        &[
+            "--json",
+            "convert-from-bd",
+            "--from",
+            &fixture_arg("typed-gates.jsonl"),
+        ],
+        ACTOR_A,
+    );
+    run.ok();
+    let envelope = run.json();
+    let data = &envelope["data"];
+
+    // The new fields keep their documented place inside each block.
+    assert_eq!(
+        json_keys(&data["created"]),
+        vec![
+            "issues",
+            "wisps",
+            "gates",
+            "comments",
+            "memories",
+            "molecules",
+            "molecule_steps",
+            "edges"
+        ],
+        "{envelope}"
+    );
+    assert_eq!(data["created"]["gates"], json!(16), "{envelope}");
+    assert_eq!(data["created"]["molecules"], json!(0), "{envelope}");
+    assert_eq!(data["created"]["molecule_steps"], json!(0), "{envelope}");
+
+    assert_eq!(
+        json_keys(&data["gates"]),
+        vec!["by_await_type", "by_rbd_type", "degraded"],
+        "{envelope}"
+    );
+    assert_eq!(
+        data["gates"]["by_rbd_type"],
+        json!({"gh:pr": 1, "gh:run": 1, "human": 11, "timer": 3}),
+        "{envelope}"
+    );
+    assert_eq!(data["gates"]["degraded"], json!(6), "{envelope}");
+    // The by-type maps print sorted by key.
+    assert_eq!(
+        json_keys(&data["gates"]["by_await_type"]),
+        vec!["bead", "gh:pr", "gh:run", "human", "timer"],
+        "{envelope}"
+    );
+    assert_eq!(
+        json_keys(&data["gates"]["by_rbd_type"]),
+        vec!["gh:pr", "gh:run", "human", "timer"],
+        "{envelope}"
+    );
+
+    assert_eq!(
+        json_keys(&data["dropped"]),
+        vec!["edges", "fields", "labels", "comments", "metadata_keys"],
+        "{envelope}"
+    );
+    assert_eq!(
+        data["dropped"]["metadata_keys"],
+        json!({}),
+        "a copied gate record key is never dropped: {envelope}"
+    );
+
+    assert_eq!(
+        json_keys(&data["minted"]),
+        vec!["count", "by_reason"],
+        "{envelope}"
+    );
+    assert_eq!(
+        data["minted"],
+        json!({"count": 0, "by_reason": {}}),
+        "{envelope}"
+    );
+    assert_eq!(data["templates"], json!(0), "{envelope}");
+
+    // A non-empty dropped metadata map carries one count per key, sorted by key.
+    let (m, m_cwd) = store("convert-report-json-metadata");
+    let run = run_as(
+        &m,
+        &m_cwd,
+        &[
+            "--json",
+            "convert-from-bd",
+            "--from",
+            &fixture_arg("metadata.jsonl"),
+        ],
+        ACTOR_A,
+    );
+    run.ok();
+    let envelope = run.json();
+    let data = &envelope["data"];
+    assert_eq!(
+        json_keys(&data["dropped"]["metadata_keys"]),
+        vec!["a.b", "bad key", "big", "k256", "k257", "k258", "k259", "w.k"],
+        "{envelope}"
+    );
+    assert_eq!(data["dropped"]["metadata_keys"]["bad key"], json!(1));
+}
+
+#[test]
+fn dashed_prefix_conversion_reports_minted_ids() {
+    let (f, cwd) = store_with_prefix("convert-dashed-report", "pi-rex");
+    let dashed = fixture_arg("dashed-prefix.jsonl");
+    let run = run_as(&f, &cwd, &["convert-from-bd", "--from", &dashed], ACTOR_A);
+    run.ok();
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(
+        report_line(&run, "minted: "),
+        "minted: count=2 by_reason=issue=1,molecule_root=1",
+        "{:?}",
+        run.stdout
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("converted; run rbd sync to publish"),
+        "{:?}",
+        run.stdout
+    );
+
+    // The kept ids stay untouched; the minted notes carry their `bd-id:` labels.
+    let exported = run_as(&f, &cwd, &["export"], ACTOR_A);
+    exported.ok();
+    let values: Vec<Value> = exported
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an export line is JSON"))
+        .collect();
+    let issues: Vec<&Value> = values
+        .iter()
+        .filter(|line| line["kind"] == "issue")
+        .collect();
+    let ids: Vec<&str> = issues
+        .iter()
+        .map(|line| line["id"].as_str().expect("an issue id"))
+        .collect();
+    for kept in ["pi-rex-8qpl", "pi-rex-8qpl.1"] {
+        let line = issues
+            .iter()
+            .find(|line| line["id"] == kept)
+            .unwrap_or_else(|| panic!("the kept id {kept} is in {ids:?}"));
+        assert_eq!(
+            line["labels"],
+            json!([]),
+            "{kept} is kept, with no bd-id label"
+        );
+    }
+    let by_bd_id = |bd_id: &str| -> &Value {
+        let label = format!("bd-id:{bd_id}");
+        issues
+            .iter()
+            .find(|line| {
+                line["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.iter().any(|l| l == &json!(label)))
+            })
+            .unwrap_or_else(|| panic!("no note labelled {label} in {ids:?}"))
+    };
+    let root = by_bd_id("pi-rex-mol-2j7d");
+    assert_ne!(root["id"], json!("pi-rex-mol-2j7d"), "{root}");
+    assert_eq!(root["issue_type"], json!("molecule"), "{root}");
+    let proto = by_bd_id("pi-rex-proto-3k9x");
+    assert_ne!(proto["id"], json!("pi-rex-proto-3k9x"), "{proto}");
+    assert_eq!(proto["issue_type"], json!("epic"), "{proto}");
+    for expected in ["bd-id:pi-rex-proto-3k9x", "bd-type:molecule", "template"] {
+        assert!(
+            proto["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .any(|label| label == &json!(expected)),
+            "{expected} missing from {:?}",
+            proto["labels"]
+        );
+    }
+
+    // A fresh store, the JSON report: minted count and reasons, no problems.
+    let (j, j_cwd) = store_with_prefix("convert-dashed-report-json", "pi-rex");
+    let run = run_as(
+        &j,
+        &j_cwd,
+        &["--json", "convert-from-bd", "--from", &dashed],
+        ACTOR_A,
+    );
+    run.ok();
+    let envelope = run.json();
+    let data = &envelope["data"];
+    assert_eq!(
+        data["minted"],
+        json!({"count": 2, "by_reason": {"issue": 1, "molecule_root": 1}}),
+        "{envelope}"
+    );
+    assert_eq!(data["problems"], json!([]), "{envelope}");
+    assert_eq!(data["created"]["issues"], json!(4), "{envelope}");
+    assert_eq!(data["created"]["molecules"], json!(1), "{envelope}");
+}
+
+/// The problems of a report as `code:id`, one per problem, in report order.
+fn problem_class(report: &Value) -> Vec<String> {
+    report["problems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("problems is not an array: {report}"))
+        .iter()
+        .map(|problem| {
+            format!(
+                "{}:{}",
+                problem["code"].as_str().expect("a problem code"),
+                problem["id"].as_str().expect("a problem id")
+            )
+        })
+        .collect()
+}
+
+/// A blocked run of `foreign-prefix.jsonl` into a `pi-rex` store: nothing is
+/// planned, so both the dry run and the real run carry zero counts, exit 6,
+/// the `bad_id` problems and no store change.
+#[test]
+fn blocked_foreign_fixture_zeroes_both_runs() {
+    let (f, cwd) = store_with_prefix("convert-blocked-foreign", "pi-rex");
+    let data = data_dir(&f);
+    let before = read_tree(&data);
+    let foreign = fixture_arg("foreign-prefix.jsonl");
+    let dry = run_as(
+        &f,
+        &cwd,
+        &["--json", "convert-from-bd", "--from", &foreign, "--dry-run"],
+        ACTOR_A,
+    );
+    dry.failed(6);
+    let dry_report = dry.json()["data"].clone();
+    assert_eq!(dry_report["mode"], json!("dry_run"), "{dry_report}");
+    assert_eq!(dry_report["created"], zero_created(), "{dry_report}");
+    assert_eq!(
+        dry_report["minted"],
+        json!({"count": 0, "by_reason": {}}),
+        "{dry_report}"
+    );
+    assert_eq!(
+        dry_report["gates"],
+        json!({"by_await_type": {}, "by_rbd_type": {}, "degraded": 0}),
+        "{dry_report}"
+    );
+    assert_eq!(dry_report["templates"], json!(0), "{dry_report}");
+    assert_eq!(
+        problem_class(&dry_report),
+        vec!["bad_id:bd-frgn1", "bad_id:bd-frgn2"],
+        "{dry_report}"
+    );
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a blocked dry run writes nothing to the store"
+    );
+
+    let real = run_as(
+        &f,
+        &cwd,
+        &["--json", "convert-from-bd", "--from", &foreign],
+        ACTOR_A,
+    );
+    real.failed(6);
+    let real_report = real.json()["data"].clone();
+    assert_eq!(real_report["mode"], json!("convert"), "{real_report}");
+    assert_eq!(real_report["created"], zero_created(), "{real_report}");
+    assert_eq!(
+        real_report["minted"],
+        json!({"count": 0, "by_reason": {}}),
+        "{real_report}"
+    );
+    assert_eq!(
+        real_report["gates"],
+        json!({"by_await_type": {}, "by_rbd_type": {}, "degraded": 0}),
+        "{real_report}"
+    );
+    assert_eq!(real_report["templates"], json!(0), "{real_report}");
+    assert_eq!(
+        problem_class(&real_report),
+        vec!["bad_id:bd-frgn1", "bad_id:bd-frgn2"],
+        "{real_report}"
+    );
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a blocked real run writes nothing to the store"
+    );
+}
+
+/// A blocked conversion of the molecules fixture plus one foreign-prefix
+/// record: the blocked dry run keeps every count it would have written, and
+/// the blocked real run zeroes them.
+#[test]
+fn blocked_dry_run_keeps_counts_and_blocked_real_run_zeroes_them() {
+    let (m, m_cwd) = store("convert-blocked-mixed");
+    let m_data = data_dir(&m);
+    let m_before = read_tree(&m_data);
+    let fixture =
+        std::fs::read_to_string(fixture_path("molecules.jsonl")).expect("the molecules fixture");
+    let extra = concat!(
+        r#"{"_type":"issue","id":"rbd-mix1","title":"Wrong prefix","status":"open","priority":2,"#,
+        r#""issue_type":"task","created_at":"2026-12-28T19:00:00Z","updated_at":"2026-12-28T19:00:00Z","#,
+        r#""created_by":"jstegeman"}"#,
+        "\n",
+    );
+    let mixed = m.path("mixed.jsonl");
+    std::fs::write(&mixed, format!("{fixture}{extra}")).expect("write the mixed input");
+    let mixed_arg = mixed.display().to_string();
+
+    let dry = run_as(
+        &m,
+        &m_cwd,
+        &[
+            "--json",
+            "convert-from-bd",
+            "--from",
+            &mixed_arg,
+            "--dry-run",
+        ],
+        ACTOR_A,
+    );
+    dry.failed(6);
+    let dry_report = dry.json()["data"].clone();
+    assert_eq!(dry_report["mode"], json!("dry_run"), "{dry_report}");
+    assert_eq!(
+        dry_report["created"],
+        json!({
+            "issues": 11,
+            "wisps": 0,
+            "gates": 1,
+            "comments": 0,
+            "memories": 0,
+            "molecules": 2,
+            "molecule_steps": 4,
+            "edges": {
+                "BLOCKS": 0,
+                "WAITS_FOR": 0,
+                "PARENT_OF": 7,
+                "RELATED": 0,
+                "DISCOVERED_FROM": 0,
+            },
+        }),
+        "a blocked dry run keeps its created counts: {dry_report}"
+    );
+    assert_eq!(
+        dry_report["minted"],
+        json!({
+            "count": 8,
+            "by_reason": {
+                "issue": 2,
+                "molecule_descendant": 1,
+                "molecule_root": 2,
+                "molecule_step": 3,
+            },
+        }),
+        "a blocked dry run keeps its minted ids: {dry_report}"
+    );
+    assert_eq!(
+        dry_report["gates"],
+        json!({
+            "by_await_type": {"human": 1},
+            "by_rbd_type": {"human": 1},
+            "degraded": 0,
+        }),
+        "a blocked dry run keeps its gate counts: {dry_report}"
+    );
+    assert_eq!(
+        dry_report["templates"],
+        json!(2),
+        "a blocked dry run keeps its template count: {dry_report}"
+    );
+    assert_eq!(
+        problem_class(&dry_report),
+        vec!["bad_id:rbd-mix1"],
+        "{dry_report}"
+    );
+    assert_eq!(
+        read_tree(&m_data),
+        m_before,
+        "a blocked dry run writes nothing to the store"
+    );
+
+    let real = run_as(
+        &m,
+        &m_cwd,
+        &["--json", "convert-from-bd", "--from", &mixed_arg],
+        ACTOR_A,
+    );
+    real.failed(6);
+    let real_report = real.json()["data"].clone();
+    assert_eq!(real_report["mode"], json!("convert"), "{real_report}");
+    assert_eq!(
+        real_report["created"],
+        zero_created(),
+        "a blocked real run zeroes its created counts: {real_report}"
+    );
+    assert_eq!(
+        real_report["minted"],
+        json!({"count": 0, "by_reason": {}}),
+        "a blocked real run zeroes its minted ids: {real_report}"
+    );
+    assert_eq!(
+        real_report["gates"],
+        json!({"by_await_type": {}, "by_rbd_type": {}, "degraded": 0}),
+        "a blocked real run zeroes its gate counts: {real_report}"
+    );
+    assert_eq!(
+        real_report["templates"],
+        json!(0),
+        "a blocked real run zeroes its template count: {real_report}"
+    );
+    assert_eq!(
+        problem_class(&real_report),
+        vec!["bad_id:rbd-mix1"],
+        "{real_report}"
+    );
+    assert_eq!(
+        read_tree(&m_data),
+        m_before,
+        "a blocked real run writes nothing to the store"
     );
 }

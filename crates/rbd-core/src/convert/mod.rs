@@ -13,13 +13,17 @@
 //!
 //! The implementation is split by layer: `reader` reads and parses the export,
 //! `mapping` holds the issue tables, `edges` the dependency mapping and the six
-//! edge rules, `gates` the derived gates, `plan` the derived ids, the report
-//! types and the planner, and `store` the store reader and writer and the `bd
-//! export` subprocess.
+//! edge rules, `gates` the derived gates, `metadata` the bd metadata
+//! flattening, `ids` the keep-or-mint id map, `markers` the body-section
+//! marker-line rule, `plan` the report types and the planner, and `store` the
+//! store reader and writer and the `bd export` subprocess.
 
 mod edges;
 mod gates;
+mod ids;
 mod mapping;
+mod markers;
+mod metadata;
 mod plan;
 mod reader;
 mod store;
@@ -39,8 +43,8 @@ pub use mapping::{
 pub use plan::{
     comment_id, plan, wisp_id, ConversionOutcome, ConversionReport, CreatedReport, DroppedEdges,
     DroppedReport, ExistingSkippedReport, GatesReport, InfraSkipped, MemoryConflict,
-    MemoryKeyChange, NotesReport, Plan, PlannedComment, PlannedMemory, PlannedNote, Problem,
-    SkippedReport, SourceReport,
+    MemoryKeyChange, MintedReport, NotesReport, Plan, PlannedComment, PlannedMemory, PlannedNote,
+    Problem, SkippedReport, SourceReport,
 };
 
 pub use reader::{parse_export, BdComment, BdDependency, BdIssue, Record, CONVERSION_TAG};

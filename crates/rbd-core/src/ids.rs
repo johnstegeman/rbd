@@ -522,13 +522,14 @@ fn generate_hashed_id(
     }
 }
 
-/// The longest hash that still fits in [`MAX_ID_LEN`] beside `prefix-` and `tag`.
-fn max_hash_len(prefix: &str, tag: &str) -> usize {
+/// The longest hash that still fits in [`MAX_ID_LEN`] beside `prefix-` and
+/// `tag`: the one home of the `MAX_ID_LEN` arithmetic for minted ids, shared
+/// with the `convert-from-bd` id planner.
+pub(crate) fn max_hash_len(prefix: &str, tag: &str) -> usize {
     MAX_ID_LEN
         .saturating_sub(prefix.chars().count())
         .saturating_sub(1 + tag.chars().count())
 }
-
 /// The next child id, `<parent>.<n>`: `n` is the largest existing child
 /// number plus one (1 when there are no children yet). Ids longer than 64
 /// characters are refused.

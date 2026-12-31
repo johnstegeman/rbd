@@ -127,6 +127,27 @@ All notable changes to rbd are recorded in this file. The format is based on
   prefix refusal (grammar, over 32 characters, reserved) is exit 2 with a message naming the
   rule; previously any `[a-z0-9]+` prefix of any length was accepted, so a long explicit prefix
   is no longer accepted.
+- `rbd convert-from-bd` converts molecules, metadata, typed gates and dashed prefixes (ADR 0021).
+  A non-template bd `molecule` issue with `mol_type` empty or `work` becomes an rbd molecule root
+  with its parent-child descendants as steps (`step:` and `ws:` labels, statuses and closed state
+  kept; closed molecules convert), a template molecule root becomes an `epic` labelled `template`
+  and `bd-type:molecule`, and `mol_type` swarm or patrol stays skipped. bd issue `metadata` becomes
+  the flat string metadata map (`meta.<key>`), with `source_formula` setting `mol.formula` and
+  entries that break the grammar or limits dropped and counted under `dropped.metadata_keys`.
+  Gates are typed: `timer` with its `timeout` (an integer in nanoseconds or a Go duration string,
+  written in whole seconds as `1d`, `1h30m`, `30m`), `gh:run` and `gh:pr` with `await_id`, `human`
+  as human; anything else degrades to a human gate with the condition in its reason and counts
+  under `gates.degraded`. `decision`, `spike` and `story` are real types now and `bd-type:<value>`
+  is written only for types rbd still lacks. A dashed store prefix equal to the bd prefix works; an
+  id that is not a valid rbd Issue id for the store prefix is minted deterministically from the
+  export's record count (with a `bd-id:<old id>` label, so a re-run finds it and never duplicates
+  it), and an id with any other prefix is still a `bad_id` preflight problem with the
+  `rbd init --prefix` hint. The report gains `created.molecules`, `created.molecule_steps`,
+  `minted` (`count` and `by_reason`), `gates.by_rbd_type`, `gates.degraded` and
+  `dropped.metadata_keys`, and a blocked run zeroes them. A body text carrying a line
+  relate's codec would read as a `## description`, `## design`, `## acceptance` or
+  `## notes` section heading gets one leading space (so the codec reads it as prose),
+  and the affected records count under `notes.heading_escaped`.
 
 ## [0.2.0] - 2026-12-29
 

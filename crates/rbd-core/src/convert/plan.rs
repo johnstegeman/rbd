@@ -6,8 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ids::{
-    domain_digest_suffix, hash_length, label_shape_reason, report_prefix, MAX_ID_LEN,
-    PADDED_BASE36_LEN, SHORT_ID_LEN,
+    domain_digest_suffix, hash_length, report_prefix, PADDED_BASE36_LEN, SHORT_ID_LEN,
 };
 use crate::issues::DEFAULT_PRIORITY;
 use crate::memories::{derive_key, is_valid_key, truncate_key, MAX_MEMORY_BYTES, SUFFIX_BASE_LEN};
@@ -16,10 +15,13 @@ use super::edges::{
     plan_edges, DependencyCandidate, EdgeCounts, EdgeOutcome, PlannedEdge, StoreState,
 };
 use super::gates::{plan_gates, GateOutcome, PlannedGate};
+use super::ids::{plan_ids, IdOutcome};
 use super::mapping::{
-    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_priority,
-    title_of, Class,
+    classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
+    normalise_ts, parse_priority, title_of, Class,
 };
+use super::markers::escape_marker_lines;
+use super::metadata::convert_metadata;
 use super::reader::{BdIssue, Record, CONVERSION_TAG};
 
 /// The derived rbd Comment id for one bd comment: `cmt-` plus the last
@@ -53,12 +55,28 @@ pub fn wisp_id(prefix: &str, bd_id: &str, length: usize) -> String {
 
 /// The longest hash a converted wisp id can use for `prefix`: the padded
 /// digest's width ([`PADDED_BASE36_LEN`], past which [`wisp_id`] repeats the
-/// same digest) and the room left inside [`MAX_ID_LEN`] beside `<prefix>-w-`,
+/// same digest) and the room left inside [`crate::ids::MAX_ID_LEN`] beside `<prefix>-w-`,
 /// whichever is smaller. A collision search beyond it cannot find a new id.
 fn max_wisp_hash_len(prefix: &str) -> usize {
-    let room = MAX_ID_LEN.saturating_sub(prefix.chars().count() + "-w-".len());
-    room.min(PADDED_BASE36_LEN)
+    crate::ids::max_hash_len(prefix, "w-").min(PADDED_BASE36_LEN)
 }
+
+/// Escape the body marker lines of one planned body text (contract section
+/// 4): `None` stays absent, and the flag says whether any line was changed.
+fn escape_body(text: Option<String>) -> (Option<String>, bool) {
+    let Some(text) = text else {
+        return (None, false);
+    };
+    let (escaped, count) = escape_marker_lines(&text);
+    (Some(escaped), count > 0)
+}
+
+/// The note label a converted Issue writes as [`PlannedNote::label`]: the
+/// Cypher node label and the report's note kind.
+const ISSUE_LABEL: &str = "Issue";
+/// The note label a converted bd ephemeral record writes: a wisp, which
+/// carries no metadata (rbd has none on a wisp).
+const WISP_LABEL: &str = "Wisp";
 
 /// One Issue or Wisp note the conversion will create (contract sections 4 and
 /// 7): every property the note carries, with timestamps in rbd's stored form.
@@ -66,7 +84,8 @@ fn max_wisp_hash_len(prefix: &str) -> usize {
 pub struct PlannedNote {
     /// The relate label: `Issue` or `Wisp`.
     pub label: &'static str,
-    /// The note name: the bd id for an Issue, the [`wisp_id`] for a Wisp.
+    /// The note name: the mapped Issue id for an Issue, the [`wisp_id`] for a
+    /// Wisp.
     pub id: String,
     /// The title; `(untitled)` when bd's was empty or blank.
     pub title: String,
@@ -74,7 +93,8 @@ pub struct PlannedNote {
     pub status: String,
     /// The priority, 0 to 4.
     pub priority: i64,
-    /// The rbd type (`task`, `bug`, `feature`, `epic` or `chore`).
+    /// The rbd type (`task`, `bug`, `feature`, `epic`, `chore`, `decision`,
+    /// `spike`, `story` or `molecule`).
     pub type_: String,
     /// The assignee, when bd had one.
     pub assignee: Option<String>,
@@ -105,6 +125,8 @@ pub struct PlannedNote {
     pub acceptance: Option<String>,
     /// The bd `notes` body.
     pub notes: Option<String>,
+    /// The flat metadata map of the note (ADR 0016), empty when bd had none.
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// One rbd Comment the conversion will create (contract section 8): a bd
@@ -191,6 +213,11 @@ pub struct CreatedReport {
     pub comments: usize,
     /// Memories created.
     pub memories: usize,
+    /// Molecule roots created (Issue notes of type `molecule`).
+    pub molecules: usize,
+    /// Created Issue notes that are direct `PARENT_OF` children of a converted
+    /// molecule root.
+    pub molecule_steps: usize,
     /// Edges created, by label.
     pub edges: EdgeCounts,
 }
@@ -238,6 +265,11 @@ pub struct GatesReport {
     /// Created gates, counted by the bd gate's `await_type` (`none` for a bare
     /// gate).
     pub by_await_type: BTreeMap<String, usize>,
+    /// Created gates, counted by the rbd gate type written on the note
+    /// (`human`, `timer`, `gh:run`, `gh:pr`).
+    pub by_rbd_type: BTreeMap<String, usize>,
+    /// Created gates whose type degraded to `human`.
+    pub degraded: usize,
 }
 
 /// The `dropped.edges` block of the conversion report (contract section 8).
@@ -267,6 +299,8 @@ pub struct DroppedReport {
     pub labels: usize,
     /// Comments dropped (empty texts, or on records that do not carry them).
     pub comments: usize,
+    /// Dropped metadata keys, counted by key name.
+    pub metadata_keys: BTreeMap<String, usize>,
 }
 
 /// The `notes` block of the conversion report (contract section 8, plus
@@ -290,6 +324,21 @@ pub struct NotesReport {
     pub memory_key_changed: Vec<MemoryKeyChange>,
     /// Empty or blank bd titles that became `(untitled)`.
     pub empty_title: usize,
+    /// Records whose body text had body-section marker lines neutralised
+    /// (section 4 of the contract): one bd issue line, gate record or memory
+    /// line counted once however many of its texts were changed.
+    pub heading_escaped: usize,
+}
+
+/// The `minted` block of the conversion report: the Issue ids minted in this
+/// run, by reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MintedReport {
+    /// Ids minted in this run (the sum of `by_reason`).
+    pub count: usize,
+    /// Ids minted in this run, counted by mint reason (`issue`,
+    /// `molecule_root`, `molecule_step`, `molecule_descendant`), sorted.
+    pub by_reason: BTreeMap<String, usize>,
 }
 
 /// The conversion report: the `--json` `data` object of contract section 8,
@@ -312,6 +361,8 @@ pub struct ConversionReport {
     pub dropped: DroppedReport,
     /// Mapping notes.
     pub notes: NotesReport,
+    /// Issue ids minted in this run, by reason.
+    pub minted: MintedReport,
     /// Templates converted to plain `deferred` issues.
     pub templates: usize,
     /// Preflight problems, sorted by code then id.
@@ -322,12 +373,15 @@ pub struct ConversionReport {
 
 impl ConversionReport {
     /// Zero the counts of what a blocked real conversion would have created:
-    /// the `created` block, the created gates by await type and the template
-    /// count. A blocked dry run keeps them, since it reports what it would
-    /// have made.
+    /// the `created` block, the created gates (by await type, by rbd type and
+    /// degraded), the minted ids and the template count. A blocked dry run
+    /// keeps them, since it reports what it would have made.
     pub fn zero_blocked_counts(&mut self) {
         self.created = CreatedReport::default();
         self.gates.by_await_type.clear();
+        self.gates.by_rbd_type.clear();
+        self.gates.degraded = 0;
+        self.minted = MintedReport::default();
         self.templates = 0;
     }
 }
@@ -382,6 +436,14 @@ pub struct ConversionOutcome {
 struct Planner<'a> {
     prefix: &'a str,
     state: &'a StoreState,
+    /// The bd id -> converted Issue id map this pass reads.
+    id_map: BTreeMap<String, String>,
+    /// The bd ids minted in this run, with their mint reasons.
+    id_minted: BTreeMap<String, &'static str>,
+    /// The `bad_id` problems the id rules raised, in plan order: an id can
+    /// carry more than one (a duplicated foreign-prefix record), so every
+    /// matching problem is pushed.
+    id_problems: Vec<Problem>,
     report: ConversionReport,
     notes: Vec<PlannedNote>,
     comments: Vec<PlannedComment>,
@@ -396,6 +458,8 @@ struct Planner<'a> {
     planned_wisp_bd_labels: BTreeSet<String>,
     planned_comment_ids: BTreeSet<String>,
     planned_memory_texts: BTreeMap<String, String>,
+    /// Converted ids of the molecule roots this plan creates.
+    molecule_root_ids: BTreeSet<String>,
 }
 
 /// Plan one conversion over the parsed bd export records (contract sections 3
@@ -411,9 +475,27 @@ struct Planner<'a> {
 /// [`ConversionOutcome::blocked`]. `report.mode` and `report.source.kind`
 /// stay empty for the caller to set.
 pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: bool) -> Plan {
+    let inputs = id_inputs(records);
+    let IdOutcome {
+        map: id_map,
+        minted: id_minted,
+        problems: id_problems,
+    } = plan_ids(
+        &inputs.records,
+        &inputs.molecule_roots,
+        &inputs.parent,
+        &inputs.needs,
+        prefix,
+        records.len(),
+        &state.issue_ids,
+        &inverse(&state.issue_bd_ids),
+    );
     let mut planner = Planner {
         prefix,
         state,
+        id_map,
+        id_minted,
+        id_problems,
         report: ConversionReport::default(),
         notes: Vec::new(),
         comments: Vec::new(),
@@ -428,6 +510,7 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
         planned_wisp_bd_labels: BTreeSet::new(),
         planned_comment_ids: BTreeSet::new(),
         planned_memory_texts: BTreeMap::new(),
+        molecule_root_ids: BTreeSet::new(),
     };
     planner.report.source.records = records.len();
     for record in records {
@@ -436,6 +519,145 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
     let mut plan = planner.finish();
     plan.blocked = !plan.report.problems.is_empty() && !skip_invalid;
     plan
+}
+
+/// The inputs [`plan_ids`] reads from the export records, gathered in one
+/// pass: the Issue-classified records in export order, the bd ids of the
+/// molecule roots, the parent edge rule 3 keeps for each child, and each
+/// record's blocking `needs`.
+struct IdInputs<'a> {
+    /// The `Class::Issue` and `Class::Molecule` records, in export order.
+    records: Vec<&'a BdIssue>,
+    /// The bd ids of the molecule roots among them.
+    molecule_roots: BTreeSet<String>,
+    /// bd child id -> the bd parent rule 3 keeps.
+    parent: BTreeMap<String, String>,
+    /// bd id -> the bd blockers of its `blocks` dependencies.
+    needs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// One bd record's dependencies as [`DependencyCandidate`]s, before the edge
+/// rules: every dependency with a `depends_on_id` and a `dep_type`, its
+/// `issue_id` falling back to the owning record's id and its `created_at` to
+/// the owning record's normalised `created_at`. The id pass and
+/// [`Planner::gather_candidates`] both read this, so the two cannot drift.
+fn dependency_candidates(issue: &BdIssue) -> Vec<DependencyCandidate> {
+    let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
+    issue
+        .dependencies()
+        .into_iter()
+        .filter_map(|dependency| {
+            let created_at = dependency
+                .created_at
+                .as_deref()
+                .and_then(normalise_ts)
+                .or_else(|| owner_created_at.clone())
+                .unwrap_or_default();
+            Some(DependencyCandidate {
+                issue_id: dependency.issue_id.unwrap_or_else(|| issue.id.clone()),
+                depends_on_id: dependency.depends_on_id?,
+                dep_type: dependency.dep_type?,
+                created_at,
+                created_by: dependency.created_by,
+                metadata: dependency.metadata,
+            })
+        })
+        .collect()
+}
+
+/// Gather the [`IdInputs`] of `records` for [`plan_ids`].
+fn id_inputs(records: &[Record]) -> IdInputs<'_> {
+    let mut inputs = IdInputs {
+        records: Vec::new(),
+        molecule_roots: BTreeSet::new(),
+        parent: BTreeMap::new(),
+        needs: BTreeMap::new(),
+    };
+    let mut issue_ids: BTreeSet<String> = BTreeSet::new();
+    for record in records {
+        if let Record::Issue(issue) = record {
+            match classify(issue) {
+                Class::Issue => {
+                    issue_ids.insert(issue.id.clone());
+                    inputs.records.push(issue);
+                }
+                Class::Molecule => {
+                    issue_ids.insert(issue.id.clone());
+                    inputs.molecule_roots.insert(issue.id.clone());
+                    inputs.records.push(issue);
+                }
+                _ => {}
+            }
+        }
+    }
+    // The parent-child candidates and the blocking needs of the records that
+    // convert, read through the same `dependency_candidates` pass the edge
+    // planner uses, so the id map and the edge rules see the same edges.
+    let mut parents: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for record in records {
+        let Record::Issue(issue) = record else {
+            continue;
+        };
+        for candidate in dependency_candidates(issue) {
+            if !issue_ids.contains(&candidate.issue_id) {
+                continue;
+            }
+            if candidate.dep_type == "parent-child" {
+                parents
+                    .entry(candidate.issue_id)
+                    .or_default()
+                    .push((candidate.created_at, candidate.depends_on_id));
+            } else if candidate.dep_type == "blocks" && issue_ids.contains(&candidate.depends_on_id)
+            {
+                inputs
+                    .needs
+                    .entry(candidate.issue_id)
+                    .or_default()
+                    .insert(candidate.depends_on_id);
+            }
+        }
+    }
+    for (child, candidates) in parents {
+        let named = child.rsplit_once('.').map(|(parent, _)| parent);
+        let chosen = candidates
+            .iter()
+            .find(|(_, parent)| Some(parent.as_str()) == named)
+            .map(|(_, parent)| parent.clone())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                    .map(|(_, parent)| parent.clone())
+            });
+        if let Some(parent) = chosen {
+            inputs.parent.insert(child, parent);
+        }
+    }
+    inputs
+}
+
+/// The bd id -> existing note name map [`plan_ids`] reads (`existing_minted`),
+/// built from the store's `bd-id:` labels: [`StoreState::issue_bd_ids`] is
+/// keyed by the whole label, as `wisp_bd_ids` is.
+fn inverse(issue_bd_ids: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    issue_bd_ids
+        .iter()
+        .filter_map(|(label, name)| {
+            label
+                .strip_prefix("bd-id:")
+                .map(|bd_id| (bd_id.to_string(), name.clone()))
+        })
+        .collect()
+}
+
+/// Whether an Issue-classified record is a plain issue or a molecule root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueKind {
+    /// An ordinary Issue note.
+    Plain,
+    /// A molecule root: its note carries type `molecule` and counts under
+    /// `created.molecules`.
+    MoleculeRoot,
 }
 
 impl Planner<'_> {
@@ -448,6 +670,7 @@ impl Planner<'_> {
                 Class::Gate => self.gate(issue),
                 Class::Infra(kind) => self.infra(issue, &kind),
                 Class::Wisp => self.wisp(issue),
+                Class::Molecule => self.molecule(issue),
                 Class::Issue => self.issue(issue),
             },
         }
@@ -465,34 +688,13 @@ impl Planner<'_> {
             .entry(kind.to_string())
             .or_insert(0) += 1;
         self.report.dropped.comments += issue.comments().len();
+        self.drop_metadata(issue, issue.source_formula().as_deref());
         self.gather_candidates(issue);
     }
 
-    /// Gather the dependency candidates of one issue record. A dependency's
-    /// `created_at` falls back to the owning record's normalised `created_at`.
+    /// Gather the dependency candidates of one issue record.
     fn gather_candidates(&mut self, issue: &BdIssue) {
-        let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
-        for dependency in issue.dependencies() {
-            let (Some(depends_on_id), Some(dep_type)) =
-                (dependency.depends_on_id, dependency.dep_type)
-            else {
-                continue;
-            };
-            let created_at = dependency
-                .created_at
-                .as_deref()
-                .and_then(normalise_ts)
-                .or_else(|| owner_created_at.clone())
-                .unwrap_or_default();
-            self.candidates.push(DependencyCandidate {
-                issue_id: dependency.issue_id.unwrap_or_else(|| issue.id.clone()),
-                depends_on_id,
-                dep_type,
-                created_at,
-                created_by: dependency.created_by,
-                metadata: dependency.metadata,
-            });
-        }
+        self.candidates.extend(dependency_candidates(issue));
     }
 
     /// Check and map a bd priority; an invalid one is a `bad_priority`
@@ -539,19 +741,26 @@ impl Planner<'_> {
     /// An Issue-classified record: preflight, then a planned note unless the
     /// store already holds the id. Its comments are planned either way.
     fn issue(&mut self, issue: &BdIssue) {
+        self.issue_record(issue, IssueKind::Plain);
+    }
+
+    /// A molecule root: an Issue-classified record whose note has type
+    /// `molecule`, counted under `created.molecules`.
+    fn molecule(&mut self, issue: &BdIssue) {
+        self.issue_record(issue, IssueKind::MoleculeRoot);
+    }
+
+    fn issue_record(&mut self, issue: &BdIssue, kind: IssueKind) {
         self.prefixes.insert(report_prefix(&issue.id).to_string());
         let mut problems = Vec::new();
-        if let Some(reason) = label_shape_reason("Issue", &issue.id, self.prefix) {
-            let export_prefix = report_prefix(&issue.id);
-            problems.push(Problem {
-                code: "bad_id",
-                id: issue.id.clone(),
-                detail: format!(
-                    "bd id {:?} cannot be kept in a store with prefix {:?}: {reason}; the export uses the prefix {export_prefix:?} (create the store with `rbd init --prefix {export_prefix}`)",
-                    issue.id, self.prefix
-                ),
-            });
-        }
+        // Every `bad_id` problem the id rules raised for this record: a
+        // duplicated foreign-prefix id carries one from each occurrence.
+        problems.extend(
+            self.id_problems
+                .iter()
+                .filter(|problem| problem.id == issue.id)
+                .cloned(),
+        );
         if !self.seen_issue_ids.insert(issue.id.clone()) {
             problems.push(Problem {
                 code: "duplicate_id",
@@ -567,29 +776,61 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.gather_candidates(issue);
             return;
         }
         self.gather_candidates(issue);
         let priority = priority.unwrap_or(DEFAULT_PRIORITY);
         let created_at = created_at.unwrap_or_default();
-        if self.state.issue_ids.contains(&issue.id) {
+        let mapped_id = self
+            .id_map
+            .get(&issue.id)
+            .cloned()
+            .unwrap_or_else(|| issue.id.clone());
+        if self.state.issue_ids.contains(&mapped_id)
+            || self
+                .state
+                .issue_bd_ids
+                .contains_key(&format!("bd-id:{}", issue.id))
+        {
             self.report.existing_skipped.issues += 1;
-            self.comments_for(issue, &created_at);
+            if self.comments_for(issue, &mapped_id, &created_at) {
+                self.report.notes.heading_escaped += 1;
+            }
             return;
         }
-        let note = self.build_note(
+        let mut extra_labels = Vec::new();
+        if mapped_id != issue.id {
+            extra_labels.push(format!("bd-id:{}", issue.id));
+            if let Some(reason) = self.id_minted.get(&issue.id) {
+                *self
+                    .report
+                    .minted
+                    .by_reason
+                    .entry((*reason).to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+        let (note, mut escaped) = self.build_note(
             issue,
-            issue.id.clone(),
-            "Issue",
-            Vec::new(),
+            mapped_id.clone(),
+            ISSUE_LABEL,
+            extra_labels,
             priority,
             created_at.clone(),
         );
         self.notes.push(note);
-        self.planned_issue_ids.insert(issue.id.clone());
+        self.planned_issue_ids.insert(mapped_id.clone());
+        if kind == IssueKind::MoleculeRoot {
+            self.molecule_root_ids.insert(mapped_id.clone());
+            self.report.created.molecules += 1;
+        }
         self.report.created.issues += 1;
-        self.comments_for(issue, &created_at);
+        escaped |= self.comments_for(issue, &mapped_id, &created_at);
+        if escaped {
+            self.report.notes.heading_escaped += 1;
+        }
     }
 
     /// An ephemeral record: a Wisp with a minted id, unless the store already
@@ -603,6 +844,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.gather_candidates(issue);
             return;
         }
@@ -632,6 +874,9 @@ impl Planner<'_> {
             }
         };
         let Some(id) = id else {
+            // No note is created, so the wisp's metadata keys are dropped and
+            // counted like any other record that writes nothing.
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.report.problems.push(Problem {
                 code: "bad_id",
                 id: issue.id.clone(),
@@ -643,27 +888,31 @@ impl Planner<'_> {
             return;
         };
         self.planned_wisp_ids.insert(id.clone());
-        let note = self.build_note(
+        let (note, escaped) = self.build_note(
             issue,
             id,
-            "Wisp",
+            WISP_LABEL,
             vec![bd_label],
             priority.unwrap_or(DEFAULT_PRIORITY),
             created_at.unwrap_or_default(),
         );
         self.notes.push(note);
         self.report.created.wisps += 1;
+        if escaped {
+            self.report.notes.heading_escaped += 1;
+        }
     }
 
-    /// A gate record: preflight, then handed to [`plan_gates`]. Its comments
-    /// and labels are counted there (or dropped here when the record cannot
-    /// convert), and an empty title counts under `notes.empty_title`.
+    /// A gate record: preflight, then handed to [`plan_gates`]. Its comments,
+    /// labels and metadata are counted there (or dropped here when the record
+    /// cannot convert), and an empty title counts under `notes.empty_title`.
     fn gate(&mut self, issue: &BdIssue) {
         let mut problems = Vec::new();
         let _ = self.checked_created_at(issue, &mut problems);
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
+            self.drop_metadata(issue, None);
             self.gather_candidates(issue);
             return;
         }
@@ -680,7 +929,10 @@ impl Planner<'_> {
     /// [`PlannedComment`]s. A bd comment with no id is hashed with its
     /// 0-based index on the issue (`#idx-<index>`, which no bd comment id
     /// can be) so two id-less comments on one issue get distinct ids.
-    fn comments_for(&mut self, issue: &BdIssue, issue_created_at: &str) {
+    /// Returns true when a planned comment's text had a body marker line
+    /// escaped (the caller counts the issue record once).
+    fn comments_for(&mut self, issue: &BdIssue, issue_id: &str, issue_created_at: &str) -> bool {
+        let mut escaped = false;
         for (index, comment) in issue.comments().into_iter().enumerate() {
             if comment.text.trim().is_empty() {
                 self.report.dropped.comments += 1;
@@ -690,7 +942,7 @@ impl Planner<'_> {
                 Some(id) => id.clone(),
                 None => format!("#idx-{index}"),
             };
-            let id = comment_id(&issue.id, &bd_comment_id, 0);
+            let id = comment_id(issue_id, &bd_comment_id, 0);
             if self.state.comment_ids.contains(&id) || self.planned_comment_ids.contains(&id) {
                 self.report.existing_skipped.comments += 1;
                 continue;
@@ -704,16 +956,19 @@ impl Planner<'_> {
                 .as_deref()
                 .and_then(normalise_ts)
                 .unwrap_or_else(|| issue_created_at.to_string());
+            let (text, changed) = escape_marker_lines(&comment.text);
+            escaped |= changed > 0;
             self.planned_comment_ids.insert(id.clone());
             self.comments.push(PlannedComment {
                 id,
-                issue: issue.id.clone(),
+                issue: issue_id.to_string(),
                 author,
                 created_at,
-                text: comment.text,
+                text,
             });
             self.report.created.comments += 1;
         }
+        escaped
     }
 
     /// Build one Issue or Wisp note from a validated bd record, applying the
@@ -729,7 +984,7 @@ impl Planner<'_> {
         extra_labels: Vec<String>,
         priority: i64,
         created_at: String,
-    ) -> PlannedNote {
+    ) -> (PlannedNote, bool) {
         let (title, untitled) = title_of(issue);
         if untitled {
             self.report.notes.empty_title += 1;
@@ -758,7 +1013,11 @@ impl Planner<'_> {
                 status = "deferred".to_string();
             }
         }
-        let (type_, bd_type_label) = map_type(issue.str("issue_type").as_deref());
+        let (type_, bd_type_label) = if is_template_molecule(issue) {
+            ("epic".to_string(), Some("bd-type:molecule".to_string()))
+        } else {
+            map_type(issue.str("issue_type").as_deref())
+        };
         let updated_at = issue
             .str("updated_at")
             .as_deref()
@@ -808,27 +1067,71 @@ impl Planner<'_> {
         for field in dropped_fields(issue) {
             *self.report.dropped.fields.entry(field).or_insert(0) += 1;
         }
-        PlannedNote {
-            label,
-            id,
-            title,
-            status,
-            priority,
-            type_,
-            assignee,
-            labels,
-            created_at,
-            updated_at,
-            created_by: issue.str("created_by"),
-            closed_at,
-            close_reason,
-            claimed_by,
-            claimed_at,
-            external_ref: issue.str("external_ref"),
-            description: issue.str("description"),
-            design: issue.str("design"),
-            acceptance: issue.str("acceptance_criteria"),
-            notes: issue.str("notes"),
+        let metadata = if label == WISP_LABEL {
+            self.drop_metadata(issue, issue.source_formula().as_deref());
+            BTreeMap::new()
+        } else {
+            convert_metadata(
+                issue.metadata(),
+                issue.source_formula().as_deref(),
+                &mut self.report.dropped.metadata_keys,
+            )
+        };
+        // Every body text the note carries goes through the body-section
+        // marker rule (contract section 4): a line the markdown codec would
+        // read as a `## <property>` section heading gets one leading space.
+        let (description, description_changed) = escape_body(issue.str("description"));
+        let (design, design_changed) = escape_body(issue.str("design"));
+        let (acceptance, acceptance_changed) = escape_body(issue.str("acceptance_criteria"));
+        let (notes, notes_changed) = escape_body(issue.str("notes"));
+        let escaped = description_changed || design_changed || acceptance_changed || notes_changed;
+        (
+            PlannedNote {
+                label,
+                id,
+                title,
+                status,
+                priority,
+                type_,
+                assignee,
+                labels,
+                created_at,
+                updated_at,
+                created_by: issue.str("created_by"),
+                closed_at,
+                close_reason,
+                claimed_by,
+                claimed_at,
+                external_ref: issue.str("external_ref"),
+                description,
+                design,
+                acceptance,
+                notes,
+                metadata,
+            },
+            escaped,
+        )
+    }
+
+    /// A Wisp carries no metadata (rbd has none on a wisp), and a record that
+    /// creates no note carries none either, so its converted metadata keys are
+    /// dropped and counted under `dropped.metadata_keys`. `source_formula` is
+    /// the formula the conversion would have applied (the record's own for an
+    /// Issue or wisp record) and `None` for a gate record, whose metadata
+    /// `plan_gates` converts without one.
+    fn drop_metadata(&mut self, issue: &BdIssue, source_formula: Option<&str>) {
+        let converted = convert_metadata(
+            issue.metadata(),
+            source_formula,
+            &mut self.report.dropped.metadata_keys,
+        );
+        for key in converted.keys() {
+            *self
+                .report
+                .dropped
+                .metadata_keys
+                .entry(key.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -837,6 +1140,12 @@ impl Planner<'_> {
     /// report a different text as a conflict, and record a derived key under
     /// `notes.memory_key_changed`.
     fn memory(&mut self, key: &str, value: &str) {
+        // The text the memory is stored with is compared with the store's
+        // memory text and derived from, so a re-run finds the escaped memory
+        // it wrote; the escape is applied before the length limit, which the
+        // stored text must obey.
+        let (value, escaped) = escape_marker_lines(value);
+        let value = value.as_str();
         if value.len() > MAX_MEMORY_BYTES {
             self.report.problems.push(Problem {
                 code: "bad_text",
@@ -891,6 +1200,9 @@ impl Planner<'_> {
                     text: value.to_string(),
                 });
                 self.report.created.memories += 1;
+                if escaped > 0 {
+                    self.report.notes.heading_escaped += 1;
+                }
             }
         }
     }
@@ -946,6 +1258,24 @@ impl Planner<'_> {
                 wisp_endpoints.insert(bd_id.to_string());
             }
         }
+        self.report.minted.count = self.report.minted.by_reason.values().sum();
+        let candidates: Vec<DependencyCandidate> = self
+            .candidates
+            .iter()
+            .map(|candidate| DependencyCandidate {
+                issue_id: self
+                    .id_map
+                    .get(&candidate.issue_id)
+                    .cloned()
+                    .unwrap_or_else(|| candidate.issue_id.clone()),
+                depends_on_id: self
+                    .id_map
+                    .get(&candidate.depends_on_id)
+                    .cloned()
+                    .unwrap_or_else(|| candidate.depends_on_id.clone()),
+                ..candidate.clone()
+            })
+            .collect();
         let EdgeOutcome {
             edges: planned_edges,
             created: edge_counts,
@@ -959,13 +1289,23 @@ impl Planner<'_> {
             cycle_downgraded,
             unknown_dep_type,
         } = plan_edges(
-            &self.candidates,
+            &candidates,
             self.state,
             &converted_issues,
             &converted_gates,
             &wisp_endpoints,
         );
         self.report.created.edges = edge_counts;
+        let molecule_steps: BTreeSet<&str> = planned_edges
+            .iter()
+            .filter(|edge| {
+                edge.type_ == "PARENT_OF"
+                    && self.molecule_root_ids.contains(&edge.from)
+                    && self.planned_issue_ids.contains(&edge.to)
+            })
+            .map(|edge| edge.to.as_str())
+            .collect();
+        self.report.created.molecule_steps = molecule_steps.len();
         self.report.existing_skipped.edges = edges_existing_skipped;
         self.report.dropped.edges.dangling = dangling;
         self.report.dropped.edges.wisp = wisp;
@@ -984,11 +1324,15 @@ impl Planner<'_> {
             existing_skipped: gates_existing_skipped,
             orphans,
             by_await_type,
+            by_rbd_type,
+            degraded,
             dropped_labels,
             dropped_comments,
+            dropped_metadata_keys,
+            heading_escaped: gates_heading_escaped,
         } = plan_gates(
             &self.gate_records,
-            &self.candidates,
+            &candidates,
             &converted_issues,
             self.state,
         );
@@ -998,8 +1342,14 @@ impl Planner<'_> {
         orphans.sort();
         self.report.skipped.orphan_gates = orphans;
         self.report.gates.by_await_type = by_await_type;
+        self.report.gates.by_rbd_type = by_rbd_type;
+        self.report.gates.degraded = degraded;
         self.report.dropped.labels += dropped_labels;
         self.report.dropped.comments += dropped_comments;
+        for (key, count) in dropped_metadata_keys {
+            *self.report.dropped.metadata_keys.entry(key).or_insert(0) += count;
+        }
+        self.report.notes.heading_escaped += gates_heading_escaped;
 
         self.report
             .problems
@@ -1419,7 +1769,11 @@ mod tests {
         }
         let records = [record(
             "bd-wisp-ddt",
-            &[("title", s("eph")), ("ephemeral", json!(true))],
+            &[
+                ("title", s("eph")),
+                ("ephemeral", json!(true)),
+                ("metadata", json!({"k": "v"})),
+            ],
         )];
         let outcome = plan_of(&records, &state, false);
         assert!(outcome.notes.is_empty());
@@ -1427,6 +1781,13 @@ mod tests {
         assert_eq!(outcome.report.problems.len(), 1);
         assert_eq!(outcome.report.problems[0].code, "bad_id");
         assert_eq!(outcome.report.problems[0].id, "bd-wisp-ddt");
+        // No wisp note is written, so its metadata key is dropped and counted
+        // like any other record that writes nothing.
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("k".to_string(), 1)]),
+            "the exhausted wisp's metadata key is counted as dropped"
+        );
     }
 
     #[test]
@@ -1604,15 +1965,28 @@ mod tests {
         );
         assert!(outcome.notes.is_empty());
 
-        // A 2-character hash is a bad_id problem; a 3-character one passes.
+        // An in-namespace id whose hash is too short is minted with a
+        // `bd-id:` label; a 3-character hash is kept as it is.
         let short = [record("bd-ab", &[("title", s("Short"))])];
         let outcome = plan_of(&short, &StoreState::default(), false);
-        assert_eq!(outcome.report.problems.len(), 1);
-        assert_eq!(outcome.report.problems[0].code, "bad_id");
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 1);
+        assert_ne!(outcome.notes[0].id, "bd-ab");
+        assert!(outcome.notes[0].labels.contains(&"bd-id:bd-ab".to_string()));
+        assert_eq!(
+            outcome.report.minted.by_reason,
+            BTreeMap::from([("issue".to_string(), 1)])
+        );
         let ok = [record("bd-abc", &[("title", s("Bd lci"))])];
         let outcome = plan_of(&ok, &StoreState::default(), false);
         assert!(outcome.report.problems.is_empty());
         assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.notes[0].id, "bd-abc");
+        assert_eq!(outcome.report.minted.count, 0);
     }
 
     #[test]
@@ -1827,7 +2201,7 @@ mod tests {
             record("bd-ccc", &[("title", s("C")), ("priority", json!(9))]),
             record("bd-aaa", &[("title", s("A")), ("priority", json!(9))]),
             record("bd-bbb", &[("title", s("B")), ("created_at", s("nope"))]),
-            record("bd-x", &[("title", s("X"))]),
+            record("zz-x", &[("title", s("X"))]),
             record("bd-eee", &[("title", s("E"))]),
             record("bd-eee", &[("title", s("E again"))]),
         ];
@@ -1841,7 +2215,7 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                ("bad_id", "bd-x"),
+                ("bad_id", "zz-x"),
                 ("bad_priority", "bd-aaa"),
                 ("bad_priority", "bd-ccc"),
                 ("bad_timestamp", "bd-bbb"),
@@ -1919,7 +2293,6 @@ mod tests {
             outcome.report.dropped.fields,
             BTreeMap::from([
                 ("compaction_level".to_string(), 1),
-                ("metadata".to_string(), 1),
                 ("owner".to_string(), 2),
                 ("spec_id".to_string(), 1),
                 ("started_at".to_string(), 1),
@@ -1969,7 +2342,7 @@ mod tests {
     #[test]
     fn a_dashed_bd_prefix_against_another_store_prefix_reports_that_prefix() {
         let records = [record("pi-rex-8qpl", &[("title", s("T"))])];
-        let outcome = plan(&records, &StoreState::default(), "pi", false);
+        let outcome = plan(&records, &StoreState::default(), "rbd", false);
         assert_eq!(outcome.report.problems.len(), 1);
         assert_eq!(outcome.report.problems[0].code, "bad_id");
         assert!(
@@ -2032,15 +2405,17 @@ mod tests {
             concat!(
                 r#"{"mode":"","source":{"kind":"","records":0,"prefixes":[]},"#,
                 r#""created":{"issues":0,"wisps":0,"gates":0,"comments":0,"memories":0,"#,
+                r#""molecules":0,"molecule_steps":0,"#,
                 r#""edges":{"BLOCKS":0,"WAITS_FOR":0,"PARENT_OF":0,"RELATED":0,"DISCOVERED_FROM":0}},"#,
                 r#""existing_skipped":{"issues":0,"wisps":0,"gates":0,"comments":0,"memories":0,"edges":0},"#,
                 r#""skipped":{"infra":{"total":0,"by_type":{}},"orphan_gates":[],"unknown_type":0},"#,
-                r#""gates":{"by_await_type":{}},"#,
+                r#""gates":{"by_await_type":{},"by_rbd_type":{},"degraded":0},"#,
                 r#""dropped":{"edges":{"dangling":0,"wisp":0,"identity":0,"self":0,"duplicate":0},"#,
-                r#""fields":{},"labels":0,"comments":0},"#,
+                r#""fields":{},"labels":0,"comments":0,"metadata_keys":{}},"#,
                 r#""notes":{"blocked_to_open":0,"in_progress_unclaimed":0,"extra_parent":0,"#,
                 r#""cycle_downgraded":[],"unknown_status":{},"unknown_dep_type":{},"#,
-                r#""memory_key_changed":[],"empty_title":0},"#,
+                r#""memory_key_changed":[],"empty_title":0,"heading_escaped":0},"#,
+                r#""minted":{"count":0,"by_reason":{}},"#,
                 r#""templates":0,"problems":[],"conflicts":[]}"#
             )
         );
@@ -2132,6 +2507,17 @@ mod tests {
             ])
         );
 
+        assert_eq!(
+            outcome.report.gates.by_rbd_type,
+            BTreeMap::from([
+                ("gh:pr".to_string(), 2),
+                ("gh:run".to_string(), 1),
+                ("human".to_string(), 3),
+                ("timer".to_string(), 1),
+            ])
+        );
+        assert_eq!(outcome.report.gates.degraded, 1);
+
         assert_eq!(outcome.report.dropped.edges.dangling, 1);
         assert_eq!(outcome.report.dropped.edges.wisp, 0);
         assert_eq!(outcome.report.dropped.edges.identity, 4);
@@ -2219,7 +2605,7 @@ mod tests {
         let note = &outcome.notes[0];
         assert_eq!(note.label, "Issue");
         assert_eq!(note.status, "in_progress");
-        assert_eq!(note.type_, "task");
+        assert_eq!(note.type_, "decision");
         assert_eq!(note.priority, 1);
         assert_eq!(note.assignee.as_deref(), Some("dev"));
         assert_eq!(note.claimed_by.as_deref(), Some("dev"));
@@ -2238,7 +2624,6 @@ mod tests {
             note.labels,
             vec![
                 "alpha".to_string(),
-                "bd-type:decision".to_string(),
                 "beta".to_string(),
                 "pinned".to_string(),
             ]
@@ -2469,5 +2854,720 @@ mod tests {
         .expect("query the rolled-back store");
         assert_eq!(counts, vec![0, 0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_molecule_root_converts_to_type_molecule_and_counts_its_steps() {
+        let records = [
+            record(
+                "bd-molr",
+                &[
+                    ("title", s("superpowers-workflow")),
+                    ("issue_type", s("molecule")),
+                    ("status", s("open")),
+                    ("labels", json!(["ws:aa"])),
+                ],
+            ),
+            record(
+                "bd-step1",
+                &[
+                    ("title", s("Step one")),
+                    ("issue_type", s("task")),
+                    (
+                        "dependencies",
+                        json!([
+                            {
+                                "issue_id": "bd-step1",
+                                "depends_on_id": "bd-molr",
+                                "type": "parent-child",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            },
+                            {
+                                "issue_id": "bd-step1",
+                                "depends_on_id": "bd-gate1",
+                                "type": "blocks",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            }
+                        ]),
+                    ),
+                ],
+            ),
+            record(
+                "bd-deep1",
+                &[
+                    ("title", s("Deep step")),
+                    ("issue_type", s("task")),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-deep1",
+                            "depends_on_id": "bd-step1",
+                            "type": "parent-child",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+            record(
+                "bd-gate1",
+                &[
+                    ("title", s("Gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let root = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-molr")
+            .expect("molecule root note");
+        assert_eq!(root.type_, "molecule");
+        assert_eq!(root.label, "Issue");
+        assert!(
+            root.labels.contains(&"ws:aa".to_string()),
+            "{:?}",
+            root.labels
+        );
+        // The grandchild is an ordinary issue (its id is kept, being valid):
+        // only the direct children of the root are steps.
+        let grandchild = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-deep1")
+            .expect("the grandchild is planned");
+        assert_eq!(grandchild.type_, "task");
+        assert_eq!(outcome.report.created.issues, 3);
+        assert_eq!(outcome.report.created.molecules, 1);
+        assert_eq!(outcome.report.created.molecule_steps, 1);
+        assert_eq!(outcome.report.created.gates, 1);
+    }
+
+    #[test]
+    fn a_template_molecule_becomes_an_epic_with_bd_type_molecule() {
+        let records = [record(
+            "bd-proto",
+            &[
+                ("title", s("proto")),
+                ("issue_type", s("molecule")),
+                ("is_template", json!(true)),
+                ("status", s("open")),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        let note = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-proto")
+            .expect("template molecule note");
+        assert_eq!(note.type_, "epic");
+        assert!(
+            note.labels.contains(&"template".to_string()),
+            "{:?}",
+            note.labels
+        );
+        assert!(
+            note.labels.contains(&"bd-type:molecule".to_string()),
+            "{:?}",
+            note.labels
+        );
+        assert_eq!(note.status, "deferred");
+        assert_eq!(outcome.report.templates, 1);
+        assert_eq!(outcome.report.created.molecules, 0);
+    }
+
+    #[test]
+    fn metadata_maps_onto_the_planned_note_and_dropped_keys_are_counted() {
+        let records = [record(
+            "bd-meta1",
+            &[
+                ("title", s("T")),
+                ("metadata", json!({"review.verdict": "done", "bad key": 1})),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        let note = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-meta1")
+            .expect("note");
+        assert_eq!(
+            note.metadata,
+            BTreeMap::from([("review.verdict".to_string(), "done".to_string())])
+        );
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1)])
+        );
+        assert!(!outcome.report.dropped.fields.contains_key("metadata"));
+        assert!(!outcome.report.dropped.fields.contains_key("source_formula"));
+    }
+
+    #[test]
+    fn a_wisp_drops_its_metadata_keys() {
+        let records = [record(
+            "bd-wisp-meta",
+            &[
+                ("title", s("Wisp")),
+                ("ephemeral", json!(true)),
+                ("metadata", json!({"w.k": "v", "bad key": 1})),
+            ],
+        )];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 1);
+        assert_eq!(outcome.notes[0].label, "Wisp");
+        assert!(outcome.notes[0].metadata.is_empty());
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1), ("w.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn skipped_infra_and_preflight_problem_metadata_keys_are_counted() {
+        let records = [
+            record(
+                "bd-msg1",
+                &[
+                    ("title", s("Message")),
+                    ("issue_type", s("message")),
+                    ("metadata", json!({"m.k": "v"})),
+                ],
+            ),
+            record(
+                "bd-badp",
+                &[
+                    ("title", s("Bad priority")),
+                    ("priority", json!(9)),
+                    ("metadata", json!({"p.k": "v"})),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_priority");
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("m.k".to_string(), 1), ("p.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_gate_record_that_fails_preflight_counts_its_metadata_keys_once() {
+        let gate = [record(
+            "bd-gate1",
+            &[
+                ("title", s("G")),
+                ("issue_type", s("gate")),
+                ("await_type", s("human")),
+                ("created_at", s("nope")),
+                ("metadata", json!({"gm.k": "v"})),
+                // A gate record's metadata is converted without its
+                // `source_formula` (as `plan_gates` converts a converted
+                // gate's), so no `mol.formula` is counted here either.
+                ("source_formula", s("superpowers-workflow")),
+            ],
+        )];
+        let outcome = plan_of(&gate, &StoreState::default(), false);
+        assert_eq!(outcome.report.problems.len(), 1);
+        assert_eq!(outcome.report.problems[0].code, "bad_timestamp");
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("gm.k".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_converted_gate_carries_its_typed_fields_and_metadata() {
+        let records = [
+            record(
+                "bd-gt1",
+                &[
+                    ("title", s("Timer")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("timer")),
+                    ("timeout", s("30m")),
+                    ("metadata", json!({"gm.k": "v", "bad key": "x"})),
+                ],
+            ),
+            record(
+                "bd-aaa",
+                &[
+                    ("title", s("Gated")),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-aaa",
+                            "depends_on_id": "bd-gt1",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert_eq!(outcome.report.created.gates, 1);
+        assert_eq!(
+            outcome.report.gates.by_rbd_type,
+            BTreeMap::from([("timer".to_string(), 1)])
+        );
+        assert_eq!(outcome.report.gates.degraded, 0);
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("bad key".to_string(), 1)])
+        );
+        let planned = &outcome.gates[0];
+        assert_eq!(planned.fields.type_, "timer");
+        assert_eq!(planned.fields.timeout.as_deref(), Some("30m"));
+        assert_eq!(
+            planned.metadata,
+            BTreeMap::from([("gm.k".to_string(), "v".to_string())])
+        );
+    }
+
+    #[test]
+    fn minted_ids_reach_notes_edges_comments_and_gates() {
+        let records = [
+            record(
+                "pi-rex-mol-aa",
+                &[("title", s("A molecule")), ("issue_type", s("molecule"))],
+            ),
+            record(
+                "pi-rex-mol-bb",
+                &[
+                    ("title", s("A step")),
+                    ("issue_type", s("task")),
+                    (
+                        "comments",
+                        json!([{
+                            "id": "c0",
+                            "author": "ada",
+                            "text": "hi",
+                            "created_at": RAW_T1
+                        }]),
+                    ),
+                    (
+                        "dependencies",
+                        json!([
+                            {
+                                "issue_id": "pi-rex-mol-bb",
+                                "depends_on_id": "pi-rex-mol-aa",
+                                "type": "parent-child",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            },
+                            {
+                                "issue_id": "pi-rex-mol-bb",
+                                "depends_on_id": "pi-rex-gt",
+                                "type": "blocks",
+                                "created_at": RAW_T1,
+                                "created_by": "ada",
+                                "metadata": "{}"
+                            }
+                        ]),
+                    ),
+                ],
+            ),
+            record(
+                "pi-rex-gt",
+                &[
+                    ("title", s("Gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                ],
+            ),
+        ];
+        let outcome = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        assert_eq!(outcome.notes.len(), 2);
+        let root = outcome
+            .notes
+            .iter()
+            .find(|note| note.labels.contains(&"bd-id:pi-rex-mol-aa".to_string()))
+            .expect("the molecule root note");
+        let step = outcome
+            .notes
+            .iter()
+            .find(|note| note.labels.contains(&"bd-id:pi-rex-mol-bb".to_string()))
+            .expect("the step note");
+        assert_ne!(root.id, "pi-rex-mol-aa");
+        assert_ne!(step.id, "pi-rex-mol-bb");
+        assert_eq!(root.type_, "molecule");
+        assert_eq!(
+            step.labels
+                .iter()
+                .filter(|l| *l == "bd-id:pi-rex-mol-bb")
+                .count(),
+            1
+        );
+
+        let parent_of = outcome
+            .edges
+            .iter()
+            .find(|edge| edge.type_ == "PARENT_OF")
+            .expect("a PARENT_OF edge");
+        assert_eq!(parent_of.from, root.id);
+        assert_eq!(parent_of.to, step.id);
+
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].id, comment_id(&step.id, "c0", 0));
+        assert_eq!(outcome.comments[0].issue, step.id);
+
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(
+            outcome.gates[0].id,
+            crate::convert::gate_id("pi-rex-gt", &step.id, 0)
+        );
+        assert_eq!(outcome.gates[0].issue, step.id);
+
+        assert_eq!(outcome.report.minted.count, 2);
+        assert_eq!(
+            outcome.report.minted.by_reason,
+            BTreeMap::from([
+                ("molecule_root".to_string(), 1),
+                ("molecule_step".to_string(), 1),
+            ])
+        );
+        assert_eq!(outcome.report.created.molecules, 1);
+        assert_eq!(outcome.report.created.molecule_steps, 1);
+    }
+
+    #[test]
+    fn a_rerun_finds_minted_records_by_their_bd_id_label() {
+        let mut state = StoreState::default();
+        state
+            .issue_bd_ids
+            .insert("bd-id:pi-rex-mol-aa".to_string(), "pi-rex-zz11".to_string());
+        let records = [record(
+            "pi-rex-mol-aa",
+            &[
+                ("title", s("A molecule")),
+                ("issue_type", s("molecule")),
+                (
+                    "comments",
+                    json!([{
+                        "id": "c0",
+                        "author": "ada",
+                        "text": "hi",
+                        "created_at": RAW_T1
+                    }]),
+                ),
+            ],
+        )];
+        let outcome = plan(&records, &state, "pi-rex", false);
+        assert!(outcome.report.problems.is_empty());
+        assert!(outcome.notes.is_empty());
+        assert_eq!(outcome.report.existing_skipped.issues, 1);
+        assert_eq!(outcome.report.minted.count, 0);
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].issue, "pi-rex-zz11");
+        assert_eq!(outcome.comments[0].id, comment_id("pi-rex-zz11", "c0", 0));
+    }
+
+    #[test]
+    fn a_rerun_into_a_grown_store_mints_the_same_ids() {
+        let records = [record(
+            "pi-rex-mol-aa",
+            &[("title", s("A molecule")), ("issue_type", s("molecule"))],
+        )];
+        let empty = plan(&records, &StoreState::default(), "pi-rex", false);
+        let mut grown = StoreState::default();
+        for index in 0..2_000 {
+            grown.issue_ids.insert(format!("pi-rex-x{index:04}"));
+        }
+        let rerun = plan(&records, &grown, "pi-rex", false);
+        assert_eq!(empty.notes.len(), 1);
+        assert_eq!(rerun.notes.len(), 1);
+        assert_eq!(rerun.notes[0].id, empty.notes[0].id);
+        assert_ne!(rerun.notes[0].id, "pi-rex-mol-aa");
+
+        // The combined case: the grown store also holds the note the first
+        // run minted, found by its `bd-id:` label, so the re-run creates
+        // nothing and skips it as existing.
+        let minted = empty.notes[0].id.clone();
+        grown.issue_ids.insert(minted.clone());
+        grown
+            .issue_bd_ids
+            .insert("bd-id:pi-rex-mol-aa".to_string(), minted);
+        let again = plan(&records, &grown, "pi-rex", false);
+        assert!(again.notes.is_empty(), "{:?}", again.notes);
+        assert_eq!(again.report.existing_skipped.issues, 1);
+        assert_eq!(again.report.minted.count, 0);
+    }
+
+    #[test]
+    fn a_foreign_prefix_is_a_bad_id_problem_and_nothing_is_created() {
+        let records = [record("bd-abc", &[("title", s("Foreign"))])];
+        let blocked = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert_eq!(blocked.report.problems.len(), 1);
+        assert_eq!(blocked.report.problems[0].code, "bad_id");
+        assert_eq!(blocked.report.problems[0].id, "bd-abc");
+        assert!(
+            blocked.report.problems[0]
+                .detail
+                .contains("rbd init --prefix bd"),
+            "{}",
+            blocked.report.problems[0].detail
+        );
+        assert!(blocked.blocked);
+        assert!(blocked.notes.is_empty());
+        assert_eq!(blocked.report.created.issues, 0);
+        assert_eq!(blocked.report.minted.count, 0);
+
+        let skipped = plan(&records, &StoreState::default(), "pi-rex", true);
+        assert!(!skipped.blocked);
+        assert!(skipped.notes.is_empty());
+        assert_eq!(skipped.report.problems.len(), 1);
+    }
+
+    #[test]
+    fn zero_blocked_counts_zeroes_minted() {
+        let mut report = ConversionReport {
+            created: CreatedReport {
+                issues: 3,
+                molecules: 1,
+                molecule_steps: 1,
+                ..CreatedReport::default()
+            },
+            minted: MintedReport {
+                count: 3,
+                by_reason: BTreeMap::from([
+                    ("issue".to_string(), 1),
+                    ("molecule_root".to_string(), 1),
+                    ("molecule_step".to_string(), 1),
+                ]),
+            },
+            templates: 1,
+            ..ConversionReport::default()
+        };
+        report.zero_blocked_counts();
+        assert_eq!(report.created, CreatedReport::default());
+        assert_eq!(report.minted, MintedReport::default());
+        assert_eq!(report.minted.count, 0);
+        assert!(report.minted.by_reason.is_empty());
+        assert_eq!(report.templates, 0);
+    }
+
+    #[test]
+    fn body_marker_lines_are_escaped_in_every_written_body_text_and_counted_per_record() {
+        let records = [
+            record(
+                "pi-rex-b9y",
+                &[
+                    ("title", s("Review the flow")),
+                    ("description", s("## Acceptance criteria\nbody")),
+                    ("acceptance_criteria", s("acc")),
+                    (
+                        "comments",
+                        json!([{
+                            "id": "c0",
+                            "author": "ada",
+                            "text": "## notes\nc",
+                            "created_at": "2026-12-28T18:56:06Z"
+                        }]),
+                    ),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "pi-rex-b9y",
+                            "depends_on_id": "pi-rex-gt1",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+            record(
+                "pi-rex-ve8",
+                &[
+                    ("title", s("Second")),
+                    ("description", s("## Acceptance\nbody")),
+                    ("acceptance_criteria", s("acc")),
+                ],
+            ),
+            record(
+                "pi-rex-gt1",
+                &[
+                    ("title", s("A gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                    ("description", s("Intro\n## notes\ngate notes")),
+                ],
+            ),
+            memory("pi-rex-mem", "## design\nmem"),
+        ];
+        let outcome = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let note = |id: &str| -> &PlannedNote {
+            outcome
+                .notes
+                .iter()
+                .find(|note| note.id == id)
+                .unwrap_or_else(|| panic!("note {id} planned: {:?}", outcome.notes))
+        };
+        let b9y = note("pi-rex-b9y");
+        assert_eq!(
+            b9y.description.as_deref(),
+            Some(" ## Acceptance criteria\nbody")
+        );
+        assert_eq!(b9y.acceptance.as_deref(), Some("acc"));
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].text, " ## notes\nc");
+        assert_eq!(
+            note("pi-rex-ve8").description.as_deref(),
+            Some(" ## Acceptance\nbody")
+        );
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(
+            outcome.gates[0].reason,
+            "A gate\n\nIntro\n ## notes\ngate notes\n\nbd gate pi-rex-gt1: await_type=human"
+        );
+        assert_eq!(outcome.memories.len(), 1);
+        assert_eq!(outcome.memories[0].text, " ## design\nmem");
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 4,
+            "two issues, the gate record and the memory line: {:?}",
+            outcome.report.notes
+        );
+    }
+
+    #[test]
+    fn every_body_field_of_a_note_and_a_wisp_is_escaped() {
+        let records = [
+            record(
+                "bd-flds",
+                &[
+                    ("title", s("All four")),
+                    ("description", s("## description\nd")),
+                    ("design", s("## design\ng")),
+                    ("acceptance_criteria", s("## acceptance\na")),
+                    ("notes", s("## NOTES\nn")),
+                ],
+            ),
+            record(
+                "bd-wisp-m",
+                &[
+                    ("title", s("Wisp body")),
+                    ("ephemeral", json!(true)),
+                    ("description", s("# heading\n## notes\nw")),
+                    ("design", s("### Acceptance\nkept")),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let issue = &outcome.notes[0];
+        assert_eq!(issue.description.as_deref(), Some(" ## description\nd"));
+        assert_eq!(issue.design.as_deref(), Some(" ## design\ng"));
+        assert_eq!(issue.acceptance.as_deref(), Some(" ## acceptance\na"));
+        assert_eq!(issue.notes.as_deref(), Some(" ## NOTES\nn"));
+        let wisp = outcome
+            .notes
+            .iter()
+            .find(|note| note.label == "Wisp")
+            .expect("the wisp note");
+        assert_eq!(wisp.description.as_deref(), Some("# heading\n ## notes\nw"));
+        assert_eq!(wisp.design.as_deref(), Some("### Acceptance\nkept"));
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 2,
+            "{:?}",
+            outcome.report.notes
+        );
+    }
+
+    #[test]
+    fn records_that_write_nothing_new_count_no_escaped_heading() {
+        let state = StoreState {
+            issue_ids: id_set(&["bd-old"]),
+            wisp_bd_ids: BTreeMap::from([("bd-id:bd-w-old".to_string(), "bd-w-abc".to_string())]),
+            memory_texts: BTreeMap::from([("bd-known".to_string(), " ## design\nmem".to_string())]),
+            ..StoreState::default()
+        };
+        let records = [
+            // Skipped as existing with no new text to write.
+            record(
+                "bd-old",
+                &[("title", s("Old")), ("description", s("## notes\nbody"))],
+            ),
+            // A repeated wisp, skipped as existing.
+            record(
+                "bd-w-old",
+                &[
+                    ("title", s("Old wisp")),
+                    ("ephemeral", json!(true)),
+                    ("description", s("## notes\nwisp")),
+                ],
+            ),
+            // An orphan gate: no converted issue depends on it.
+            record(
+                "bd-orphan-gate",
+                &[
+                    ("title", s("Orphan")),
+                    ("issue_type", s("gate")),
+                    ("description", s("Intro\n## notes\nbody")),
+                ],
+            ),
+            // A preflight problem record (bad priority).
+            record(
+                "bd-badpri",
+                &[
+                    ("title", s("Bad priority")),
+                    ("priority", json!(9)),
+                    ("description", s("## notes\nbody")),
+                ],
+            ),
+            // A memory whose escaped text is already in the store.
+            memory("bd-known", "## design\nmem"),
+        ];
+        let outcome = plan_of(&records, &state, false);
+        assert_eq!(
+            outcome.report.problems.len(),
+            1,
+            "{:?}",
+            outcome.report.problems
+        );
+        assert!(outcome.notes.is_empty());
+        assert!(outcome.gates.is_empty());
+        assert!(outcome.memories.is_empty());
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 0,
+            "{:?}",
+            outcome.report.notes
+        );
     }
 }

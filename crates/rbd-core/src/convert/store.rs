@@ -171,8 +171,8 @@ fn read_export_stream<R: Read>(mut reader: R) -> Result<String> {
     decode(&bytes)
 }
 
-/// Read the store state the plan needs: existing note names, the wisp
-/// `bd-id:` labels, each gate's issue and reason, the memories, the
+/// Read the store state the plan needs: existing note names, the wisp and
+/// Issue `bd-id:` labels, each gate's issue and reason, the memories, the
 /// Issue-to-Issue edges, the existing `PARENT_OF` parents and the blocking
 /// precedence pairs.
 fn read_state(conn: &mut Connection) -> Result<StoreState> {
@@ -188,7 +188,7 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
 
     let wisps = run(
         conn,
-        "MATCH (w:Wisp) RETURN w.name, w.labels",
+        "MATCH (w:Wisp) RETURN w.name, w.labels ORDER BY w.name",
         BTreeMap::new(),
     )?;
     for row in &wisps.rows {
@@ -197,10 +197,30 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
         };
         for label in row.get(1).map(list_of_strings).unwrap_or_default() {
             if label.starts_with("bd-id:") {
-                state.wisp_bd_ids.insert(label, name.clone());
+                // Ordered by note name and first-one-wins, so a label two
+                // wisps carry resolves to the same note every run.
+                state.wisp_bd_ids.entry(label).or_insert(name.clone());
             }
         }
         state.wisp_ids.insert(name);
+    }
+
+    let issues = run(
+        conn,
+        "MATCH (i:Issue) RETURN i.name, i.labels ORDER BY i.name",
+        BTreeMap::new(),
+    )?;
+    for row in &issues.rows {
+        let Some(name) = row.first().and_then(opt_str) else {
+            continue;
+        };
+        for label in row.get(1).map(list_of_strings).unwrap_or_default() {
+            if label.starts_with("bd-id:") {
+                // Ordered by note name and first-one-wins, as for wisps: a
+                // repeated `bd-id:` label always maps to the same note.
+                state.issue_bd_ids.entry(label).or_insert(name.clone());
+            }
+        }
     }
 
     let gates = run(
@@ -324,12 +344,33 @@ fn props_clause(props: &[(&str, relate::Value)]) -> (String, BTreeMap<String, re
     (assignments.join(", "), bound)
 }
 
-/// Write one new node of `label` with the given properties.
-fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value)]) -> Result<()> {
-    let (assignments, bound) = props_clause(props);
+/// Write one new node of `label` with the given properties, and, when
+/// `metadata` is given, its converted flat metadata map as `meta.<key>`
+/// properties through `SET n += $props` (the one `CREATE` form both notes
+/// with metadata and without go through).
+fn create_node(
+    conn: &mut Connection,
+    label: &str,
+    props: &[(&str, relate::Value)],
+    metadata: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    let (assignments, mut bound) = props_clause(props);
+    let metadata_clause = match metadata {
+        Some(metadata) => {
+            bound.insert(
+                "props".to_string(),
+                relate::Value::Map(Arc::new(crate::metadata::diff_props(
+                    &BTreeMap::new(),
+                    metadata,
+                ))),
+            );
+            " SET n += $props"
+        }
+        None => "",
+    };
     run(
         conn,
-        &format!("CREATE (n:{label} {{{assignments}}})"),
+        &format!("CREATE (n:{label} {{{assignments}}}){metadata_clause}"),
         bound,
     )?;
     Ok(())
@@ -360,15 +401,18 @@ fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
     push_opt(&mut props, "design", &note.design);
     push_opt(&mut props, "acceptance", &note.acceptance);
     push_opt(&mut props, "notes", &note.notes);
-    create_node(conn, note.label, &props)
+    let metadata = (!note.metadata.is_empty()).then_some(&note.metadata);
+    create_node(conn, note.label, &props, metadata)
 }
 
 /// Write one Gate note and its `GATES` edge to the converted issue (no edge
-/// properties).
+/// properties): the typed gate fields through [`crate::gates::gate_field_values`]
+/// (only when set, never as nulls) and the converted metadata through
+/// `SET g += $props` when there is any.
 fn write_gate(conn: &mut Connection, gate: &PlannedGate) -> Result<()> {
     let mut props: Vec<(&str, relate::Value)> = vec![
         ("name", text(&gate.id)),
-        ("type", text("human")),
+        ("type", text(&gate.fields.type_)),
         ("state", text(gate.state)),
         ("reason", text(&gate.reason)),
         ("created_at", text(&gate.created_at)),
@@ -376,13 +420,35 @@ fn write_gate(conn: &mut Connection, gate: &PlannedGate) -> Result<()> {
     ];
     push_opt(&mut props, "checked_at", &gate.checked_at);
     push_opt(&mut props, "created_by", &gate.created_by);
+    for (key, value) in crate::gates::gate_field_values(&gate.fields) {
+        props.push((key, text(&value)));
+    }
     let (assignments, mut bound) = props_clause(&props);
     bound.insert("issue".to_string(), text(&gate.issue));
+    if gate.metadata.is_empty() {
+        run(
+            conn,
+            &format!(
+                "MATCH (i:Issue {{name: $issue}}) \
+                 CREATE (g:Gate {{{assignments}}})-[:GATES]->(i)"
+            ),
+            bound,
+        )?;
+        return Ok(());
+    }
+    bound.insert(
+        "props".to_string(),
+        relate::Value::Map(Arc::new(crate::metadata::diff_props(
+            &BTreeMap::new(),
+            &gate.metadata,
+        ))),
+    );
     run(
         conn,
         &format!(
             "MATCH (i:Issue {{name: $issue}}) \
-             CREATE (g:Gate {{{assignments}}})-[:GATES]->(i)"
+             CREATE (g:Gate {{{assignments}}})-[:GATES]->(i) \
+             SET g += $props"
         ),
         bound,
     )?;
@@ -753,5 +819,171 @@ mod tests {
         let err = convert_from_bd(&request).expect_err("invalid json");
         assert_eq!(err.exit_code(), 6, "{err:?}");
         assert!(err.message().contains("line 2"), "{}", err.message());
+    }
+
+    #[test]
+    fn the_metadata_round_trips_as_meta_properties() {
+        let root =
+            std::env::temp_dir().join(format!("rbd-convert-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp store");
+        std::fs::write(
+            data.join(crate::init::ONTOLOGY_FILE),
+            crate::init::DATA_ONTOLOGY,
+        )
+        .expect("write the ontology");
+        let export = root.join("export.jsonl");
+        std::fs::write(
+            &export,
+            r#"{"id":"bd-meta1","title":"T","status":"open","issue_type":"task","created_at":"2026-12-28T18:00:00Z","metadata":{"review.verdict":"done"}}"#,
+        )
+        .expect("write the export");
+        let request = ConvertRequest {
+            data: data.clone(),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(export),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let outcome = convert_from_bd(&request).expect("the conversion succeeds");
+        assert_eq!(outcome.report.created.issues, 1);
+
+        let properties = crate::store::with_store_read(&data, |conn| {
+            let rows = conn
+                .query("MATCH (n:Issue {name: 'bd-meta1'}) RETURN properties(n)")
+                .map_err(|err| Error::Unexpected(err.to_string()))?;
+            Ok(rows.rows.first().and_then(|row| row.first()).cloned())
+        })
+        .expect("read the converted note");
+        let properties = properties.expect("the note exists");
+        let metadata = crate::metadata::from_properties(&properties);
+        assert_eq!(
+            metadata.get("review.verdict").map(String::as_str),
+            Some("done")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn converted_gates_round_trip_their_type_timeout_and_await_id() {
+        let root = std::env::temp_dir().join(format!("rbd-convert-gates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp store");
+        std::fs::write(
+            data.join(crate::init::ONTOLOGY_FILE),
+            crate::init::DATA_ONTOLOGY,
+        )
+        .expect("write the ontology");
+        let export = root.join("export.jsonl");
+        let export_text = [
+            r#"{"id":"bd-aaa","title":"Gated","status":"open","issue_type":"task","created_at":"2026-12-28T18:00:00Z"}"#,
+            r#"{"id":"bd-g1","title":"Timer","status":"open","issue_type":"gate","await_type":"timer","timeout":"30m","created_at":"2026-12-28T18:01:00Z","dependencies":[{"issue_id":"bd-aaa","depends_on_id":"bd-g1","type":"blocks","created_at":"2026-12-28T18:00:00Z"}]}"#,
+            r#"{"id":"bd-g2","title":"Human","status":"open","issue_type":"gate","await_type":"human","created_at":"2026-12-28T18:02:00Z","dependencies":[{"issue_id":"bd-aaa","depends_on_id":"bd-g2","type":"blocks","created_at":"2026-12-28T18:00:00Z"}]}"#,
+        ]
+        .join("\n");
+        std::fs::write(&export, export_text).expect("write the export");
+        let request = ConvertRequest {
+            data: data.clone(),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(export),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let outcome = convert_from_bd(&request).expect("the conversion succeeds");
+        assert_eq!(outcome.report.created.gates, 2);
+
+        let gates = crate::store::with_store_read(&data, |conn| {
+            crate::gates::list_gates(conn, Some("bd-aaa"), true)
+        })
+        .expect("read the converted gates");
+        let timer = gates
+            .iter()
+            .find(|gate| gate.type_ == "timer")
+            .expect("the timer gate");
+        assert_eq!(timer.timeout.as_deref(), Some("30m"));
+        assert_eq!(timer.await_id, None);
+        let human = gates
+            .iter()
+            .find(|gate| gate.type_ == "human")
+            .expect("the human gate");
+        assert_eq!(human.timeout, None);
+        assert_eq!(human.await_id, None);
+
+        // The human gate's note carries no `timeout` or `await_id` property at
+        // all (no nulls), and the timer gate's note carries its timeout.
+        let rows = crate::store::with_store_read(&data, |conn| {
+            run(
+                conn,
+                "MATCH (g:Gate) RETURN g.name, g.type, properties(g)",
+                BTreeMap::new(),
+            )
+        })
+        .expect("read the gate notes");
+        let props_of = |name: &str| -> BTreeMap<String, relate::Value> {
+            let row = rows
+                .rows
+                .iter()
+                .find(|row| row.first().and_then(opt_str).as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("gate {name} in the store"));
+            match row.get(2) {
+                Some(relate::Value::Map(map)) => map.as_ref().clone().into(),
+                other => panic!("gate properties: {other:?}"),
+            }
+        };
+        let human_props = props_of(&human.id);
+        assert!(!human_props.contains_key("timeout"), "{human_props:?}");
+        assert!(!human_props.contains_key("await_id"), "{human_props:?}");
+        let timer_props = props_of(&timer.id);
+        match timer_props.get("timeout") {
+            Some(relate::Value::String(value)) => assert_eq!(value.as_ref(), "30m"),
+            other => panic!("timer timeout: {other:?}"),
+        }
+        assert!(!timer_props.contains_key("await_id"), "{timer_props:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn converted_gate_metadata_round_trips_as_meta_properties() {
+        let root =
+            std::env::temp_dir().join(format!("rbd-convert-gate-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create the temp store");
+        std::fs::write(
+            data.join(crate::init::ONTOLOGY_FILE),
+            crate::init::DATA_ONTOLOGY,
+        )
+        .expect("write the ontology");
+        let export = root.join("export.jsonl");
+        let export_text = [
+            r#"{"id":"bd-aaa","title":"Gated","status":"open","issue_type":"task","created_at":"2026-12-28T18:00:00Z"}"#,
+            r#"{"id":"bd-g1","title":"Timer","status":"open","issue_type":"gate","await_type":"human","metadata":{"review.verdict":"done"},"created_at":"2026-12-28T18:01:00Z","dependencies":[{"issue_id":"bd-aaa","depends_on_id":"bd-g1","type":"blocks","created_at":"2026-12-28T18:00:00Z"}]}"#,
+        ]
+        .join("\n");
+        std::fs::write(&export, export_text).expect("write the export");
+        let request = ConvertRequest {
+            data: data.clone(),
+            prefix: "bd".to_string(),
+            input: ConvertInput::File(export),
+            dry_run: false,
+            skip_invalid: false,
+            actor: "tester".to_string(),
+        };
+        let outcome = convert_from_bd(&request).expect("the conversion succeeds");
+        assert_eq!(outcome.report.created.gates, 1);
+
+        let gates = crate::store::with_store_read(&data, |conn| {
+            crate::gates::list_gates(conn, Some("bd-aaa"), true)
+        })
+        .expect("read the converted gate");
+        assert_eq!(
+            gates[0].metadata.get("review.verdict").map(String::as_str),
+            Some("done")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

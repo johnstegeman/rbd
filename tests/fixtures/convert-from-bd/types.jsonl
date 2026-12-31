@@ -1,0 +1,5 @@
+{"_type":"issue","id":"bd-typ1","title":"A decision","status":"open","priority":2,"issue_type":"decision","created_at":"2026-12-28T18:30:00Z","updated_at":"2026-12-28T18:30:00Z","created_by":"jstegeman"}
+{"_type":"issue","id":"bd-typ2","title":"A spike","status":"open","priority":2,"issue_type":"spike","created_at":"2026-12-28T18:30:01Z","updated_at":"2026-12-28T18:30:01Z","created_by":"jstegeman"}
+{"_type":"issue","id":"bd-typ3","title":"A story","status":"open","priority":2,"issue_type":"story","created_at":"2026-12-28T18:30:02Z","updated_at":"2026-12-28T18:30:02Z","created_by":"jstegeman"}
+{"_type":"issue","id":"bd-typ4","title":"A milestone","status":"open","priority":2,"issue_type":"milestone","created_at":"2026-12-28T18:30:03Z","updated_at":"2026-12-28T18:30:03Z","created_by":"jstegeman"}
+{"_type":"issue","id":"bd-typ5","title":"A plan doc","status":"open","priority":2,"issue_type":"plan-doc","created_at":"2026-12-28T18:30:04Z","updated_at":"2026-12-28T18:30:04Z","created_by":"jstegeman"}
