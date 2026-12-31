@@ -31,7 +31,9 @@ pub fn gate_id(gate_bd_id: &str, issue_id: &str, attempt: u32) -> String {
 /// title (`(untitled)` when it is blank), a blank line, the gate's description
 /// when it has one, a blank line, and a final `bd gate <id>:` line listing the
 /// condition fields that are set, in the order `await_type`, `await_id`,
-/// `timeout` and `waiters` (comma-joined). Nothing of the bd gate is lost.
+/// `timeout` and `waiters` (comma-joined). Nothing of the bd gate is lost: the
+/// `timeout` keeps the shape the export carries it in, a string as its text
+/// and an integer as its decimal digits (see [`timeout_text`]).
 pub fn gate_reason(issue: &BdIssue) -> String {
     let (title, _) = title_of(issue);
     let mut paragraphs = vec![title];
@@ -45,7 +47,7 @@ pub fn gate_reason(issue: &BdIssue) -> String {
     if let Some(await_id) = issue.str("await_id") {
         condition.push_str(&format!(" await_id={await_id}"));
     }
-    if let Some(timeout) = issue.str("timeout") {
+    if let Some(timeout) = timeout_text(issue) {
         condition.push_str(&format!(" timeout={timeout}"));
     }
     let waiters = string_items(issue.raw("waiters"));
@@ -54,6 +56,18 @@ pub fn gate_reason(issue: &BdIssue) -> String {
     }
     paragraphs.push(condition);
     paragraphs.join("\n\n")
+}
+
+/// The bd gate's `timeout` as the reason prints it: a JSON string prints as
+/// its text, a JSON number as its decimal digits (bd exports Go's
+/// `time.Duration` as a number of nanoseconds, e.g. `1800000000000`). An
+/// empty string and any other JSON type are omitted.
+fn timeout_text(issue: &BdIssue) -> Option<String> {
+    match issue.timeout_raw()? {
+        serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 /// Convert a bd gate's raw `timeout` to rbd's canonical duration form, or
@@ -463,6 +477,74 @@ mod tests {
         assert_eq!(gate_reason(&waiters), "T\n\nbd gate bd-g: waiters=ada,bob");
         let untitled = gate_issue(&[("id", json!("bd-g"))]);
         assert_eq!(gate_reason(&untitled), "(untitled)\n\nbd gate bd-g:");
+    }
+
+    #[test]
+    fn gate_reason_prints_an_integer_timeout_as_its_digits() {
+        // bd exports Go's `time.Duration` as an integer number of nanoseconds:
+        // the reason keeps the value as the export carries it, in the
+        // `timeout` position after `await_id` and before `waiters`.
+        let issue = gate_issue(&[
+            ("id", json!("bd-x1f3")),
+            ("title", json!("Review the PR")),
+            ("await_type", json!("gh:pr")),
+            ("await_id", json!("42")),
+            ("timeout", json!(1800000000000i64)),
+            ("waiters", json!(["ada", "bob"])),
+        ]);
+        assert_eq!(
+            gate_reason(&issue),
+            "Review the PR\n\nbd gate bd-x1f3: await_type=gh:pr await_id=42 timeout=1800000000000 waiters=ada,bob"
+        );
+        let timer = gate_issue(&[
+            ("id", json!("bd-gt02")),
+            ("title", json!("Nanosecond timer gate")),
+            ("await_type", json!("timer")),
+            ("timeout", json!(1800000000000i64)),
+        ]);
+        assert_eq!(
+            gate_reason(&timer),
+            "Nanosecond timer gate\n\nbd gate bd-gt02: await_type=timer timeout=1800000000000"
+        );
+        // An empty string and a non-text, non-number timeout stay omitted.
+        let empty = gate_issue(&[
+            ("id", json!("bd-g")),
+            ("title", json!("T")),
+            ("timeout", json!("")),
+        ]);
+        assert_eq!(gate_reason(&empty), "T\n\nbd gate bd-g:");
+        let flag = gate_issue(&[
+            ("id", json!("bd-g")),
+            ("title", json!("T")),
+            ("timeout", json!(true)),
+        ]);
+        assert_eq!(gate_reason(&flag), "T\n\nbd gate bd-g:");
+    }
+
+    #[test]
+    fn a_degraded_gate_keeps_its_fractional_integer_timeout_in_the_reason() {
+        let gate = gate_record(
+            "bd-gt11",
+            &[
+                ("title", s("Fractional timer gate")),
+                ("await_type", s("timer")),
+                ("timeout", json!(1500000000i64)),
+            ],
+        );
+        let outcome = plan_gates(
+            &[gate],
+            &[blocks("bd-1", "bd-gt11")],
+            &id_set(&["bd-1"]),
+            &StoreState::default(),
+        );
+        assert_eq!(outcome.created, 1);
+        assert_eq!(outcome.degraded, 1, "{outcome:?}");
+        let planned = &outcome.gates[0];
+        assert_eq!(planned.fields, GateFields::human());
+        assert_eq!(
+            planned.reason,
+            "Fractional timer gate\n\nbd gate bd-gt11: await_type=timer timeout=1500000000"
+        );
     }
 
     #[test]

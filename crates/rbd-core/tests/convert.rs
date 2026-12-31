@@ -1585,6 +1585,21 @@ fn typed_gates_metadata_types_and_dashed_prefix_convert() {
         .collect();
     timeouts.sort();
     assert_eq!(timeouts, vec!["1d", "1h30m", "30m"], "{timeouts:?}");
+    // The nanosecond timer gate (`bd-gt02`, timeout `1800000000000`) is typed
+    // `30m` on the Gate note, and its reason keeps the export's integer value.
+    let nanos_gate = lines_of_kind(&lines, "gate")
+        .into_iter()
+        .find(|gate| gate["issue"] == "bd-gate02")
+        .expect("the gate on bd-gate02");
+    assert_eq!(nanos_gate["type"], "timer");
+    assert_eq!(nanos_gate["timeout"], "30m", "{nanos_gate}");
+    assert!(
+        nanos_gate["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("bd gate bd-gt02: await_type=timer timeout=1800000000000"),
+        "{nanos_gate}"
+    );
     // `bd-gt14` is a human gate on two issues and carries metadata: both
     // created gates carry the record's converted metadata, and its key is
     // copied, never counted as dropped.
