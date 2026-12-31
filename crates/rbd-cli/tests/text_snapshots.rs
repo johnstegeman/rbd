@@ -89,6 +89,8 @@ struct Seeded {
     updated_at: String,
     comment: String,
     comment_created_at: String,
+    b_created_at: String,
+    b_updated_at: String,
 }
 
 impl Seeded {
@@ -145,12 +147,23 @@ impl Seeded {
 
         let shown = project.json(&["show", &a, "--comments"]);
         let data = &shown["data"];
+        // B has its own timestamps, printed by `show B`.
+        let shown_b = project.json(&["show", &b]);
+        let data_b = &shown_b["data"];
         Seeded {
             created_at: data["created_at"].as_str().expect("created_at").to_string(),
             updated_at: data["updated_at"].as_str().expect("updated_at").to_string(),
             comment_created_at: data["comments"][0]["created_at"]
                 .as_str()
                 .expect("comment created_at")
+                .to_string(),
+            b_created_at: data_b["created_at"]
+                .as_str()
+                .expect("b created_at")
+                .to_string(),
+            b_updated_at: data_b["updated_at"]
+                .as_str()
+                .expect("b updated_at")
                 .to_string(),
             project,
             a,
@@ -180,6 +193,8 @@ impl Seeded {
                 self.comment_created_at.clone(),
                 "@comment_created_at@".to_string(),
             ),
+            (self.b_created_at.clone(), "@b_created_at@".to_string()),
+            (self.b_updated_at.clone(), "@b_updated_at@".to_string()),
         ];
         pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         pairs
@@ -234,4 +249,13 @@ fn show_styled_snapshot() {
     let seeded = Seeded::new("show-styled");
     let actual = seeded.project.run(&["--color=always", "show", &seeded.a]);
     snapshot("show_styled.txt", &actual, &seeded.normalise());
+}
+
+/// Issue B: blocked by A and held by a pending gate, so the snapshot pins the
+/// ` · GATED` badge and a pending gate row through the built binary.
+#[test]
+fn show_gated_issue_snapshot() {
+    let seeded = Seeded::new("show-gated");
+    let actual = seeded.project.run(&["show", &seeded.b, "--comments"]);
+    snapshot("show_gate.txt", &actual, &seeded.normalise());
 }

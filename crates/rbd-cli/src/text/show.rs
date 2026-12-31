@@ -16,26 +16,23 @@ use super::markdown::{render as render_markdown, stored_for_output};
 use super::style::Capabilities;
 use super::width::wrap;
 
-/// Every id the printed edge sections read, plus the issue's parent:
-/// deduplicated, sorted. Those are the ids `show`'s text mode reads target
-/// summaries for.
+/// Every id the printed edge sections read: deduplicated, sorted. Those are
+/// the ids `show`'s text mode reads target summaries for.
 ///
 /// The `ON` edge is a Comment's attachment to its issue (kept in
 /// `FullIssue.edges.on` for the JSON): §2 prints comments under `COMMENTS`
-/// and never as an edge section, so those ids are not read either.
+/// and never as an edge section, so those ids are not read either. The parent
+/// needs no clause of its own: it is the `PARENT_OF` inbound side, which the
+/// `PARENT` section prints.
 pub fn referenced_ids(issue: &FullIssue) -> Vec<String> {
     let mut ids = BTreeSet::new();
     for &(_, edge_type, _) in EDGE_SECTIONS {
-        let sides = issue
-            .edges
-            .sides(edge_type)
-            .unwrap_or_else(|| unreachable!("{edge_type} has a slot in Edges"));
+        let Some(sides) = issue.edges.sides(edge_type) else {
+            continue;
+        };
         for edge in sides.outbound.iter().chain(sides.inbound.iter()) {
             ids.insert(edge.id.clone());
         }
-    }
-    if let Some(parent) = &issue.parent {
-        ids.insert(parent.clone());
     }
     ids.into_iter().collect()
 }
@@ -72,12 +69,10 @@ pub fn render(
     now_ms: u128,
     caps: &Capabilities,
 ) -> Vec<String> {
-    // §1.1 rule 4: `width` is `Some` exactly on a terminal.
-    let terminal = caps.width.is_some();
     let mut lines = vec![
         header(issue, caps),
-        identity_line(issue),
-        dates_line(issue, terminal),
+        identity_line(issue, caps),
+        dates_line(issue, caps),
     ];
 
     // A single-line close reason is a meta line; a multi-line one is a section
@@ -91,12 +86,12 @@ pub fn render(
         issue.close_reason.as_deref()
     } else {
         if let Some(reason) = reason_lines.first() {
-            lines.push(format!("Close reason: {reason}"));
+            lines.push(format!("Close reason: {}", stored_for_output(reason, caps)));
         }
         None
     };
     if let Some(external) = &issue.external_ref {
-        lines.push(format!("External: {external}"));
+        lines.push(format!("External: {}", stored_for_output(external, caps)));
     }
 
     // DESCRIPTION is always printed; `(none)` when there is no text.
@@ -131,14 +126,23 @@ pub fn render(
         lines.push(format!(
             "{}: {}",
             paint(caps.color, Role::Bold, "LABELS"),
-            issue.labels.join(", ")
+            issue
+                .labels
+                .iter()
+                .map(|label| stored_for_output(label, caps))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !issue.metadata.is_empty() {
         lines.push(String::new());
         lines.push(heading("METADATA", caps));
         for (key, value) in &issue.metadata {
-            lines.push(format!("  {key}: {value}"));
+            lines.push(format!(
+                "  {}: {}",
+                stored_for_output(key, caps),
+                stored_for_output(value, caps)
+            ));
         }
     }
     for &(label, edge_type, side) in EDGE_SECTIONS {
@@ -198,7 +202,7 @@ fn header(issue: &FullIssue, caps: &Capabilities) -> String {
     format!(
         "{marker}{} · {}   {}",
         paint(caps.color, Role::Accent, &issue.id),
-        issue.title,
+        stored_for_output(&issue.title, caps),
         badge(issue, caps)
     )
 }
@@ -216,7 +220,7 @@ fn badge(issue: &FullIssue, caps: &Capabilities) -> String {
         Some(role) => paint(caps.color, role, &priority),
         None => priority,
     };
-    let stored = issue.status.to_uppercase();
+    let stored = stored_for_output(&issue.status, caps).to_uppercase();
     let stored = match role_of(state_of_digest(&issue.status, &[])) {
         Some(role) => paint(caps.color, role, &stored),
         None => stored,
@@ -234,26 +238,33 @@ fn badge(issue: &FullIssue, caps: &Capabilities) -> String {
 }
 
 /// `Created by: … · Claimed by: … · Assignee: … · Type: …`, absent fields left out.
-fn identity_line(issue: &FullIssue) -> String {
-    let mut parts = vec![format!("Created by: {}", issue.created_by)];
+fn identity_line(issue: &FullIssue, caps: &Capabilities) -> String {
+    let mut parts = vec![format!(
+        "Created by: {}",
+        stored_for_output(&issue.created_by, caps)
+    )];
     if let Some(claimed_by) = &issue.claimed_by {
-        parts.push(format!("Claimed by: {claimed_by}"));
+        parts.push(format!(
+            "Claimed by: {}",
+            stored_for_output(claimed_by, caps)
+        ));
     }
     if let Some(assignee) = &issue.assignee {
-        parts.push(format!("Assignee: {assignee}"));
+        parts.push(format!("Assignee: {}", stored_for_output(assignee, caps)));
     }
-    parts.push(format!("Type: {}", issue.type_));
+    parts.push(format!("Type: {}", stored_for_output(&issue.type_, caps)));
     parts.join(" · ")
 }
 
 /// `Created: … · Claimed: … · Updated: … · Closed: …`; the UTC day on a
 /// terminal, the stored stamps when piped (§1.7).
-fn dates_line(issue: &FullIssue, terminal: bool) -> String {
+fn dates_line(issue: &FullIssue, caps: &Capabilities) -> String {
     let date = |stamp: &str| {
-        if terminal {
-            date_only(stamp)
+        let stamp = stored_for_output(stamp, caps);
+        if caps.width.is_some() {
+            date_only(&stamp)
         } else {
-            stamp.to_string()
+            stamp
         }
     };
     let mut parts = vec![format!("Created: {}", date(&issue.created_at))];
@@ -305,7 +316,7 @@ fn edge_row(id: &str, targets: &BTreeMap<String, TargetSummary>, caps: &Capabili
             let marker = if caps.glyphs {
                 glyph(state_of_digest(&summary.state, &[])).to_string()
             } else {
-                summary.state.clone()
+                stored_for_output(&summary.state, caps)
             };
             (marker, true)
         }
@@ -319,13 +330,16 @@ fn edge_row(id: &str, targets: &BTreeMap<String, TargetSummary>, caps: &Capabili
             let marker = if caps.glyphs && !glyph_text.is_empty() {
                 glyph_text.to_string()
             } else {
-                word.to_string()
+                stored_for_output(word, caps)
             };
             (marker, false)
         }
     };
     if titled && !summary.title.is_empty() {
-        format!("  {marker} {id} {}", summary.title)
+        format!(
+            "  {marker} {id} {}",
+            stored_for_output(&summary.title, caps)
+        )
     } else {
         format!("  {marker} {id}")
     }
@@ -918,12 +932,15 @@ mod tests {
     }
 
     #[test]
-    fn referenced_ids_collects_every_printed_edge_id_and_the_parent_sorted_and_deduplicated() {
+    fn referenced_ids_collects_every_printed_edge_id_sorted_and_deduplicated() {
         let mut it = issue();
         it.edges.blocks.outbound = vec![edge("rbd-cccc"), edge("rbd-bbbb")];
         it.edges.blocks.inbound = vec![edge("rbd-bbbb")];
         it.edges.waits_for.outbound = vec![edge("rbd-llll")];
+        // The parent is read through the PARENT_OF inbound side the PARENT
+        // section prints, not through a clause of its own.
         it.parent = Some("rbd-ffff".to_string());
+        it.edges.parent_of.inbound = vec![edge("rbd-ffff")];
         assert_eq!(
             referenced_ids(&it),
             ["rbd-bbbb", "rbd-cccc", "rbd-ffff", "rbd-llll"]
@@ -951,5 +968,60 @@ mod tests {
             "no comment row: {lines:?}"
         );
         assert!(referenced_ids(&it).is_empty(), "{:?}", referenced_ids(&it));
+    }
+
+    #[test]
+    fn stored_strings_drop_controls_on_the_styled_path_and_stay_verbatim_when_piped() {
+        let mut it = issue();
+        it.title = "Fix \x1b[31mthing".to_string();
+        it.created_by = "ada\x1b[31m".to_string();
+        it.assignee = Some("bob\x1b[7m".to_string());
+        it.type_ = "bug\x1b[31m".to_string();
+        it.close_reason = Some("done\x1b[31m".to_string());
+        it.external_ref = Some("https://example.test/\x1b[31m1".to_string());
+        it.labels = vec!["alpha\x1b[31m".to_string()];
+        it.metadata
+            .insert("k\x1b[1m".to_string(), "v\x1b[31m".to_string());
+        it.edges.blocks.inbound = vec![edge("rbd-bbbb")];
+        let targets = targets(&[("rbd-bbbb", summary("open", "Blocker\x1b[31m"))]);
+
+        // Styled: every stored field lost its escape byte; our own SGR stays.
+        let lines = render(&it, &targets, 0, &styled_terminal());
+        let joined = lines.join("\n");
+        for expected in [
+            "Fix [31mthing",
+            "Created by: ada[31m",
+            "\x1b[38;2;230;180;80mP2\x1b[0m · OPEN]",
+            "Assignee: bob[7m",
+            "Close reason: done[31m",
+            "External: https://example.test/[31m1",
+            "\x1b[1mLABELS\x1b[0m: alpha[31m",
+            "  k[1m: v[31m",
+            "  ○ rbd-bbbb Blocker[31m",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in:\n{joined}"
+            );
+        }
+        assert!(!joined.contains("\x1b[31m"), "{joined}");
+        assert!(!joined.contains("\x1b[7m"), "{joined}");
+
+        // Piped: the stored bytes are printed as stored.
+        let piped = render(&it, &targets, 0, &plain()).join("\n");
+        for expected in [
+            "Fix \x1b[31mthing",
+            "Created by: ada\x1b[31m · Assignee: bob\x1b[7m · Type: bug\x1b[31m",
+            "Close reason: done\x1b[31m",
+            "External: https://example.test/\x1b[31m1",
+            "LABELS: alpha\x1b[31m",
+            "  k\x1b[1m: v\x1b[31m",
+            "  open rbd-bbbb Blocker\x1b[31m",
+        ] {
+            assert!(
+                piped.contains(expected),
+                "missing {expected:?} in:\n{piped}"
+            );
+        }
     }
 }

@@ -20,14 +20,14 @@ pub fn render(comment: &Comment, now_ms: u128, caps: &Capabilities) -> Vec<Strin
     // Stored bytes go through unchanged only on the plain piped path; the
     // terminal and styled paths drop ESC and other C0 controls (§1.6).
     let source = stored_for_output(&comment.text, caps);
+    // The author and the stamp are stored strings too (§1.6).
+    let author = stored_for_output(&comment.author, caps);
+    let stamp = stored_for_output(&comment.created_at, caps);
     let Some(width) = caps.width else {
         // Piped: today's `print_comment` shape, byte for byte.
         let mut lines = Vec::new();
         let first = source.lines().next().unwrap_or("");
-        lines.push(format!(
-            "{} {}: {}",
-            comment.created_at, comment.author, first
-        ));
+        lines.push(format!("{} {}: {}", stamp, author, first));
         for line in source.lines() {
             if line.is_empty() {
                 lines.push(String::new());
@@ -37,11 +37,7 @@ pub fn render(comment: &Comment, now_ms: u128, caps: &Capabilities) -> Vec<Strin
         }
         return lines;
     };
-    let mut lines = vec![format!(
-        "{} · {}",
-        comment.author,
-        relative(&comment.created_at, now_ms)
-    )];
+    let mut lines = vec![format!("{author} · {}", relative(&stamp, now_ms))];
     let text = render_markdown(&source, caps.markdown, caps.color).join("\n");
     lines.extend(wrap(&text, width, 2));
     lines
@@ -155,5 +151,23 @@ mod tests {
         bad.created_at = "garbage".to_string();
         let lines = render(&bad, 0, &terminal(80));
         assert_eq!(lines, ["ada · garbage", "  text"]);
+    }
+
+    #[test]
+    fn a_stored_author_drops_controls_on_the_styled_path_and_stays_verbatim_when_piped() {
+        let mut noisy = comment("text");
+        noisy.author = "ada\x1b[31m".to_string();
+        assert_eq!(
+            render(&noisy, 0, &plain()),
+            ["2026-12-31T09:15:00.000Z ada\x1b[31m: text", "  text"],
+            "piped keeps the stored bytes"
+        );
+        let mut caps = terminal(80);
+        caps.markdown = false;
+        assert_eq!(
+            render(&noisy, 0, &caps),
+            ["ada[31m · just now", "  text"],
+            "the terminal path drops the escape"
+        );
     }
 }

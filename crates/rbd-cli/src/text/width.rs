@@ -169,9 +169,13 @@ fn append_units(content: &mut String, active: &mut Vec<String>, units: &[Unit<'_
     }
 }
 
-/// Update the active SGR sequences for one escape sequence: a reset (`ESC [ m`
-/// or any sequence whose parameters are all zero) clears them, any other SGR
-/// sequence is added, and non-SGR sequences are ignored.
+/// Update the active SGR sequences for one escape sequence.
+///
+/// A true reset (`ESC [ m`, or a parameter list that is all empty/`0`) clears
+/// them; a compound sequence that starts with `0` (`0;1;...`) clears them and
+/// makes the remaining parameters the new active code; any other SGR sequence
+/// is added as is. A `0` inside a payload (`38;2;0;128;255`) is not a reset,
+/// and non-SGR sequences are ignored.
 fn track_sgr(active: &mut Vec<String>, sequence: &str) {
     let Some(params) = sequence
         .strip_prefix("\x1b[")
@@ -179,17 +183,22 @@ fn track_sgr(active: &mut Vec<String>, sequence: &str) {
     else {
         return;
     };
-    let parts: Vec<&str> = if params.is_empty() {
-        vec!["0"]
-    } else {
-        params.split(';').collect()
-    };
-    if parts.iter().any(|part| part.is_empty() || *part == "0") {
+    if params.is_empty() {
         active.clear();
+        return;
     }
-    if !parts.iter().all(|part| part.is_empty() || *part == "0") {
-        active.push(sequence.to_string());
+    let parts: Vec<&str> = params.split(';').collect();
+    let is_zero = |part: &&str| part.is_empty() || *part == "0";
+    if parts.iter().all(is_zero) {
+        active.clear();
+        return;
     }
+    if is_zero(&parts[0]) {
+        active.clear();
+        active.push(format!("\x1b[{}m", parts[1..].join(";")));
+        return;
+    }
+    active.push(sequence.to_string());
 }
 
 /// Cut `text` to at most `width` display cells, ending it with `…`; text that
@@ -284,6 +293,28 @@ mod tests {
         );
         // Unstyled text gets no invented reset.
         assert_eq!(wrap("one two", 3, 0), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_zero_inside_a_colour_payload_is_not_a_reset() {
+        // `38;2;0;128;255` carries a zero as its red channel: the bold span
+        // stays open across the break.
+        assert_eq!(
+            wrap("\x1b[1m\x1b[38;2;0;128;255mone two\x1b[0m", 5, 0),
+            [
+                "\x1b[1m\x1b[38;2;0;128;255mone\x1b[0m",
+                "\x1b[1m\x1b[38;2;0;128;255mtwo\x1b[0m",
+            ]
+        );
+        // A compound sequence that starts with 0 is a reset plus new codes: the
+        // line keeps the stored bytes, and only the colour is reopened.
+        assert_eq!(
+            wrap("\x1b[1m\x1b[0;38;2;0;128;255mone two\x1b[0m", 5, 0),
+            [
+                "\x1b[1m\x1b[0;38;2;0;128;255mone\x1b[0m",
+                "\x1b[38;2;0;128;255mtwo\x1b[0m",
+            ]
+        );
     }
 
     #[test]

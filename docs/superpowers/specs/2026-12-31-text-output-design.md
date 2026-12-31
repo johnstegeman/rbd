@@ -354,7 +354,7 @@ Piped, per comment, exactly today's shape (`print_comment`):
 
 ```
 {created_at} {author}: {first line of text}
-  {each further line, blank lines empty}
+  {each line of the text, indented; blank lines empty}
 ```
 
 In `show` the blocks sit under a `COMMENTS` heading; `rbd comment list` prints them with no
