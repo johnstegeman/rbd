@@ -89,6 +89,13 @@ an issue held by an open blocker or a pending gate unless `--force` is given), a
 `rbd sync` commits, merges and pushes the store (see [Sync model](#sync-model)). On a local-only
 store there is no remote, so `rbd sync` exits 2 with `sync is unavailable (no remote configured)`.
 
+In text mode `rbd show` prints a header line (`<glyph> <id> · <title>   [P2 · OPEN]`), the meta
+lines (`Created by: … · Type: …`, `Created: … · Updated: …`) and upper-case sections
+(`DESCRIPTION`, `DESIGN`, `NOTES`, `ACCEPTANCE CRITERIA`, `LABELS: …`, `METADATA`, the edge
+sections); `rbd ready`, `rbd list` and `rbd blocked` print one row per issue
+(`<glyph> <id> [P2] [task] - <title>` on a terminal, `<id> <state> p2 task <title>` when piped).
+`--json` is unchanged. See [JSON output, global flags and exit codes](#json-output-global-flags-and-exit-codes).
+
 ### Drive it from an AI host
 
 `rbd mcp` serves the same store over the Model Context Protocol on stdio; [MCP setup](#mcp-setup)
@@ -271,12 +278,12 @@ rbd wisp gc --age 24h                                 # dry run; add --force to 
 KEY=$(rbd remember "Always run tests through mise")   # prints the derived key
 rbd remember "The build uses Rust 1.100.1" --key build-toolchain
 rbd recall "$KEY"                                     # prints the text
-rbd memories                                          # key: first line, newest first
+rbd memories                                          # newest first; bold keys on a terminal
 rbd memories build                                    # case-insensitive filter over key and text
 rbd forget build-toolchain
 ```
 
-`remember` exits 6 for empty text, text over 2,048 bytes or an invalid `--key`; a single word that already looks like a key is exit 2 (`give an explicit --key to store a single word`). `recall` and `forget` exit 3 for a missing key.
+`remember` exits 6 for empty text, text over 2,048 bytes or an invalid `--key`; a single word that already looks like a key is exit 2 (`give an explicit --key to store a single word`). `recall` and `forget` exit 3 for a missing key. Piped, `memories` prints `key: first line`; on a terminal each key is bold on its own line above the wrapped text.
 
 ### Hygiene: stale and lint
 
@@ -308,7 +315,7 @@ rbd prime --budget 2000                               # trim the full mode to 2,
 rbd stats                                             # issues, ready, gates, comments, memories, wisps
 ```
 
-`prime` is deterministic (no clock, no timestamps) and read-only. `--lean` ignores `--budget`; the full mode's default budget is 6,000 characters. `prime` counts issues only, never wisps; `stats` reports issue counts that never include a wisp, plus a separate `wisps` line.
+`prime` is deterministic (no clock, no timestamps) and read-only. `--lean` ignores `--budget`; the full mode's default budget is 6,000 characters. `prime` counts issues only, never wisps; `stats` reports issue counts that never include a wisp, plus a separate `wisps` count. Piped, `stats` prints one `key: value` line per field; on a terminal it prints headed blocks (`ISSUES`, `FRONTIER`, `BY TYPE`, `GATES`, `COMMENTS`, `MEMORIES`, `WISPS`).
 
 ### Sync and closing work
 
@@ -372,7 +379,9 @@ mapping and the report.
 
 ### JSON output, global flags and exit codes
 
-Every command accepts `--json`; success prints `{"ok":true,"data":...}` and failure prints `{"ok":false,"error":{"code","message","retryable","details"?}}`. The global flags are `--json`, `--dir <path>` (same as `RBD_DIR`) and `--actor <name>` (default `RBD_ACTOR`, then the git user name, else `unknown`). `claim` refuses an unknown actor while other writes accept one.
+Every command accepts `--json`; success prints `{"ok":true,"data":...}` and failure prints `{"ok":false,"error":{"code","message","retryable","details"?}}`. The global flags are `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then the git user name, else `unknown`) and `--color <auto|always|never>`. `claim` refuses an unknown actor while other writes accept one.
+
+Text output (ADR 0024): on a terminal that supports it, `show`, `list`, `ready`, `blocked`, `memories`, `doctor`, `comment list`, `show --comments` and `stats` print status glyphs (`○` open, `◐` in progress, `●` blocked, `✓` closed, `❄` deferred, `⊘` gated), colour, light markdown in bodies and comments, and wrap to the terminal width. Piped or redirected they print the same data plain, unwrapped, with the status words instead of glyphs. `--color=never` turns colour, glyphs and markdown off while wrapping still follows the terminal; `--color=always` forces colour and glyphs (a pipe still never wraps). With `auto`, `NO_COLOR` (non-empty) wins over `CLICOLOR_FORCE`, and `TERM=dumb` or `CLICOLOR=0` turns styling off. `--json` is never styled or wrapped. `show`'s piped text uses the section layout (`DESCRIPTION`, `DESIGN`, `NOTES`, `ACCEPTANCE CRITERIA`, `LABELS`, `METADATA`, edges) with stored timestamps; `list`, `ready` and `blocked` rows keep their field order with `@assignee` and `[labels]` added and the derived state word.
 
 | Code | Meaning |
 |---|---|
@@ -394,7 +403,7 @@ rbd doctor conflicts                                  # entries of conflicts.jso
 rbd doctor --clear-conflicts --yes                    # truncate conflicts.jsonl
 ```
 
-`doctor` prints one line per check and a summary; its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`. The checks include a non-fixable `metadata` warning when a node is over 256 metadata keys.
+`doctor` prints one line per check and a summary (on a terminal each check is marked `✓` ok, `!` warn or `✗` error in colour; piped it prints `<status> <check>: <message>` lines); its exit code is 6 when any check is an `error` (warnings do not change it). `--fix` takes the exclusive lock and leaves `data/` uncommitted; it refuses with exit 6 while a merge is in progress (`MERGE_HEAD` exists). `--clear-conflicts` without `--yes` exits 2, as does combining `doctor conflicts` with `--clear-conflicts`. The checks include a non-fixable `metadata` warning when a node is over 256 metadata keys.
 
 ## Export
 

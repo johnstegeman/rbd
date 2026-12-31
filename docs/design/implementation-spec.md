@@ -142,7 +142,7 @@ Wisps are never candidates and never block; `RELATED` and `DISCOVERED_FROM` neve
 
 ## 5. Command reference (v0)
 
-Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then the git user name read with the repository-routing scrub — looked up only when neither the flag nor the variable is set — else `unknown`). `claim` refuses an unknown actor while other writes accept one. Exit codes:
+Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (default `RBD_ACTOR`, then the git user name read with the repository-routing scrub — looked up only when neither the flag nor the variable is set — else `unknown`), and `--color <auto|always|never>` (text output only, default `auto`; section 13). `claim` refuses an unknown actor while other writes accept one. Exit codes:
 
 | Code | Meaning |
 |---|---|
@@ -192,6 +192,8 @@ Global flags: `--json`, `--dir <path>` (same as `RBD_DIR`), `--actor <name>` (de
 
 
 **Issue-id arguments** resolve as section 4 describes: `show` accepts the full id, a bare hash or a unique abbreviation; `update`, `close`, `reopen` and `create --parent` accept only the full id or an exact bare hash and refuse abbreviations with exit 3.
+
+**Text output (ADR 0024).** The text forms of `show`, `list`, `ready`, `blocked`, `memories`, `doctor`, `comments` (`rbd comment list` and `show --comments`) and `stats` follow one shared renderer and the `--color` capability rules; section 13 is the contract. Their `--json` shapes are unchanged.
 
 **Output contract for `where` and `init` (ADR 0004).** Warnings go to stderr and the result line or JSON to stdout. The text form of a created store prints `initialized rbd store at <store> (prefix <p>)`, then `sync is available via <redacted URL>` when a remote is configured or `sync is unavailable (no remote configured)`. Any shown `http`/`https` URL replaces the whole userinfo with `***` (`https://***@host/path`); ssh forms are unchanged; the same applies to error messages and git stderr embedded in `remote_unavailable`, while real URLs are compared internally. Credentials never appear in the JSON envelope. `prefix` is validated per ADR 0017 (dashed segments, at most 32 characters, not reserved; exit 2 otherwise).
 Formulas and molecules are reinstated by ADR 0018 and built; `stale` and `lint` are reinstated by ADR 0019 and built.
@@ -285,6 +287,28 @@ Contract in `docs/design/remaining-commands.md` section 10 (always-loaded set of
 
 - Whether relate promises a stable markdown layout (question sent to the relate team).
 - Whether relate can offer a lock wait with timeout, and refuse case-only collisions at write time.
+
+## 13. Text output contract (ADR 0024)
+
+The text forms of `show`, `list`, `ready`, `blocked`, `memories`, `doctor`, `comments` (`rbd comment list` and `show --comments`) and `stats` come from one renderer in `crates/rbd-cli/src/text/` with two capability sets. `--json` data, JSON envelopes, the MCP server, stored text and exit codes are unchanged; `where` and `init` keep their text (ADR 0004); the other commands keep today's text.
+
+**Capabilities** (`--color <auto|always|never>`, default `auto`; terminal detection is `std::io::IsTerminal` on stdout). `--color=never` turns colour, glyphs and markdown off. `--color=always` turns colour and glyphs on; markdown stays terminal-only (`color && is_terminal`) and wrapping stays terminal-only, so a pipe is never wrapped. `auto` styles only when `is_terminal && !NO_COLOR && !TERM=dumb && !CLICOLOR=0 && ansi_supported`, or `CLICOLOR_FORCE && !NO_COLOR && ansi_supported`; `NO_COLOR` counts only when non-empty and wins over `CLICOLOR_FORCE`. `width` is `Some(n)` on a terminal (the reported stdout width, 80 when unknown or zero, uncapped) and `None` otherwise: wrapping and truncation depend on the terminal alone, so `NO_COLOR` or `--color=never` on a terminal still wraps. On Windows a kernel32 probe asks the console for `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, turning it on when it does not have it and restoring the original mode on exit; when the console cannot, the plain form is used. On the styled path ESC and other C0 controls except newline and tab are dropped from every stored string; piped text is passed through unchanged. Bodies render a light markdown subset on a terminal only (column-0 `- ` / `* ` bullets to `• `, column-0 `#`..`######` + space headings bold without the hashes, inline code dimmed, `**x**` bold and `*x*` / `_x_` italic at word boundaries); fenced blocks and escaped markers (ADR 0023) are untouched.
+
+**Glyphs and derived state.** open ○, in_progress ◐, blocked ●, closed ✓, deferred ❄, derived gated ⊘, each in its palette colour; where glyphs are off the same words are spelled (`open`, `in_progress`, `blocked`, `closed`, `deferred`, `gated`). A digest's stored status wins unless it is `open`; an `open` digest with a gate id in `blocked_by` is `gated`, else with any `blocked_by` is `blocked`, else `open` (a gate wins over a blocker). Doctor marks `✓` ok, `!` warn, `✗` error. Palette (24-bit SGR): pass `#c2d94c`, warn `#ffb454`, fail `#f07178`, muted `#6c7680`, accent `#59c2ff`; P0 `#f07178` + bold, P1 `#ff8f40`, P2 `#e6b450`, P3/P4 none; bold, dim and italic; every styled line resets before its newline.
+
+**`show`.** Header `{marker} {id} · {title}   [P{priority} · {STATE}{ · GATED}{ · BLOCKED}]`: `{marker}` is the derived glyph when glyphs are on and empty when piped; `{STATE}` is the stored status uppercased; ` · GATED` / ` · BLOCKED` mark an open issue held by a pending gate / blocked by a dependency. Then `Created by: … · Claimed by: … · Assignee: … · Type: …` and `Created: … · Claimed: … · Updated: … · Closed: …` (absent parts omitted), `Close reason: …` (a single-line reason) and `External: …` when set. Sections in blank-line separated order: `DESCRIPTION` (always; `  (none)` when empty), `DESIGN`, `NOTES`, `ACCEPTANCE CRITERIA` (only when set), `CLOSE REASON` (multi-line reasons only, after `ACCEPTANCE CRITERIA` and before `LABELS`), `LABELS: …`, `METADATA`, the edge sections `BLOCKED BY`, `BLOCKS`, `WAITS FOR`, `WAITED ON BY`, `PARENT`, `CHILDREN`, `RELATED`, `DISCOVERED FROM`, `DISCOVERED`, `GATES`, `GATED BY`, and `COMMENTS` with `--comments`. `ON` is a comment attachment, never an edge section. Edge rows are `  {marker} {id} {title}` with the target's stored status glyph or word, no title for a gate (`pending` / `passed` as `⊘` / `✓` or their words), and `?` on a terminal / `missing` when piped for an unknown id. Body text is indented two spaces in both modes. Terminal dates are `YYYY-MM-DD` (UTC); piped stamps are stored verbatim. One additive core read (`target_summaries`) fetches the edge targets' states and titles for the text mode only.
+
+**`list`, `ready`, `blocked`.** Terminal row `{glyph} {id} [P{priority}] [{type}] @{assignee} [{labels}] - {title}` (closed rows dimmed; trimming drops labels, then assignee, then ellipsis-truncates the title to the width; id, priority and type are never dropped). Piped row `{id} {state} p{priority} {type} @{assignee} [{labels}] {title}`. `blocked` appends ` ({kind}: {id}, …)` in both modes. `ready --mol` keeps its `molecule: {id} — {title} · {n}/{total} ready` header.
+
+**`comments`.** Terminal: `{author} · {relative age}` above the indented, wrapped, markdown-rendered text, a blank line between comments. Piped: today's `{created_at} {author}: {first line}` then the text indented two spaces (blank lines empty). `show --comments` puts them under a `COMMENTS` heading; `comment list` has no heading. Relative ages: `just now` under 60 s, `Nm ago`, `Nh ago`, `Nd ago`, then `YYYY-MM-DD` from 30 days.
+
+**`memories`.** Terminal: the key bold on its own line, the text wrapped and indented two spaces, one blank line between memories. Piped: today's `{key}: {first line, at most 80 characters}`.
+
+**`doctor`.** Terminal: `{mark} {check}: {message}{fixed}` with `✓` / `!` / `✗` in colour, a blank line, then today's `summary: …` line. Piped: today's `<status> <check>: <message>` lines and summary line.
+
+**`stats`.** Terminal: headed blocks `ISSUES`, `FRONTIER`, `BY TYPE`, `GATES`, `COMMENTS`, `MEMORIES`, `WISPS`, labels padded to the widest in the block plus two spaces, `(none)` for an empty `by_type`, `BY TYPE` ordered count-descending then by name. Piped: today's `key: value` lines (`by_type` in map key order).
+
+Goldens: `tests/golden/text/` (`show`, `show_comments`, `show_styled`, `show_gate`, `comment_list`, `list`, `list_styled`, `ready`, `ready_mol`, `blocked`, `memories`, `doctor`, `stats`), refreshed with `RBD_BLESS_GOLDEN=1 cargo test -p rbd-cli --test text_snapshots`.
 
 ## Amendments from the pi-rex adoption epic (accepted; a row marked built has landed)
 
