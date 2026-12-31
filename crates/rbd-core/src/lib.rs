@@ -1,6 +1,7 @@
 //! rbd-core: model, store access, readiness, claims, sync, merge and
 //! validation for rbd. Every operation lives here; `rbd-cli` and `rbd-mcp`
 //! are thin front ends.
+pub mod body;
 pub mod claims;
 pub mod comments;
 pub mod config;
@@ -35,6 +36,7 @@ pub mod time;
 pub mod url;
 pub mod validate;
 pub mod wisps;
+pub use body::escape_body_text;
 pub use claims::{claim_issue, release_issue, ClaimResult};
 pub use comments::{add_comment, list_comments, Comment, MAX_COMMENT_BYTES};
 pub use config::{
