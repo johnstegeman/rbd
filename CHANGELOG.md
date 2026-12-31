@@ -149,6 +149,13 @@ All notable changes to rbd are recorded in this file. The format is based on
   `## notes` section heading gets one leading space (so the codec reads it as prose),
   and the affected records count under `notes.heading_escaped`.
 
+### Fixed
+
+- Body text on an Issue, Wisp, Comment or Memory note that carries a line reading as a relate
+  body-section heading (`## description`, `## design`, `## acceptance` or `## notes`, first word
+  compared by the same case fold relate uses) is escaped on write with one leading space instead
+  of failing at the codec, and a relate body error is exit 6 instead of exit 1 (ADR 0023).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
