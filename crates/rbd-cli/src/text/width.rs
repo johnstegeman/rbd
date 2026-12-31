@@ -58,6 +58,10 @@ pub fn display_width(text: &str) -> usize {
 ///
 /// Lines break at spaces; a blank source line stays a blank line; a word wider
 /// than the block gets a line of its own and is broken by whole characters.
+/// ANSI SGR sequences count zero cells: a break inside a styled span closes it
+/// with `\x1b[0m` at the end of that line and reopens the active codes (in
+/// order, after the indent) at the start of the next one, so styling never
+/// bleeds across the newline (§1.3).
 pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
@@ -65,6 +69,8 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
     let avail = width.saturating_sub(indent).max(1);
     let pad = " ".repeat(indent);
     let mut out: Vec<String> = Vec::new();
+    // The SGR sequences open at the cursor, in the order they were opened.
+    let mut active: Vec<String> = Vec::new();
     for line in text.split('\n') {
         if line.is_empty() {
             out.push(String::new());
@@ -91,47 +97,99 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
             out.push(String::new());
             continue;
         }
-        let mut current = String::new();
+        // `current` is the line being built, and `has_word` says whether a
+        // word has landed on it yet (`current` may hold reopened codes only).
+        let mut current = active.concat();
         let mut current_width = 0usize;
+        let mut has_word = false;
         for &(s, e) in &words {
             let word = &line_units[s..e];
             let word_width: usize = word.iter().map(|unit| unit.width).sum();
-            if !current.is_empty() && current_width + 1 + word_width <= avail {
+            if has_word && current_width + 1 + word_width <= avail {
                 current.push(' ');
-                current.push_str(&render(word));
+                append_units(&mut current, &mut active, word);
                 current_width += 1 + word_width;
                 continue;
             }
-            if !current.is_empty() {
-                out.push(format!("{pad}{current}"));
-                current.clear();
+            if has_word {
+                finish_line(&mut out, &pad, std::mem::take(&mut current), &active);
+                current = active.concat();
             }
             if word_width <= avail {
-                current = render(word);
+                append_units(&mut current, &mut active, word);
                 current_width = word_width;
+                has_word = true;
             } else {
                 // A word wider than the block: break it at `avail` cells, whole
-                // characters only.
-                let mut chunk = String::new();
+                // characters only, closing and reopening any active style.
+                let mut chunk = std::mem::take(&mut current);
                 let mut chunk_width = 0usize;
                 for unit in word {
-                    if chunk_width + unit.width > avail && !chunk.is_empty() {
-                        out.push(format!("{pad}{chunk}"));
-                        chunk.clear();
+                    if chunk_width + unit.width > avail && chunk_width > 0 {
+                        finish_line(&mut out, &pad, std::mem::take(&mut chunk), &active);
+                        chunk = active.concat();
                         chunk_width = 0;
                     }
-                    chunk.push_str(unit.text);
+                    append_unit(&mut chunk, &mut active, unit);
                     chunk_width += unit.width;
                 }
                 current = chunk;
                 current_width = chunk_width;
+                has_word = true;
             }
         }
-        if !current.is_empty() {
-            out.push(format!("{pad}{current}"));
+        if has_word {
+            finish_line(&mut out, &pad, current, &active);
         }
     }
     out
+}
+
+/// Close `content` into an output line: reset first when a style is still open,
+/// so nothing leaks across the newline (§1.3).
+fn finish_line(out: &mut Vec<String>, pad: &str, mut content: String, active: &[String]) {
+    if !active.is_empty() {
+        content.push_str("\x1b[0m");
+    }
+    out.push(format!("{pad}{content}"));
+}
+
+/// Append one unit to the line being built, tracking the SGR state after it.
+fn append_unit(content: &mut String, active: &mut Vec<String>, unit: &Unit<'_>) {
+    content.push_str(unit.text);
+    if unit.text.starts_with('\x1b') {
+        track_sgr(active, unit.text);
+    }
+}
+
+/// Append a run of units to the line being built, tracking the SGR state.
+fn append_units(content: &mut String, active: &mut Vec<String>, units: &[Unit<'_>]) {
+    for unit in units {
+        append_unit(content, active, unit);
+    }
+}
+
+/// Update the active SGR sequences for one escape sequence: a reset (`ESC [ m`
+/// or any sequence whose parameters are all zero) clears them, any other SGR
+/// sequence is added, and non-SGR sequences are ignored.
+fn track_sgr(active: &mut Vec<String>, sequence: &str) {
+    let Some(params) = sequence
+        .strip_prefix("\x1b[")
+        .and_then(|s| s.strip_suffix('m'))
+    else {
+        return;
+    };
+    let parts: Vec<&str> = if params.is_empty() {
+        vec!["0"]
+    } else {
+        params.split(';').collect()
+    };
+    if parts.iter().any(|part| part.is_empty() || *part == "0") {
+        active.clear();
+    }
+    if !parts.iter().all(|part| part.is_empty() || *part == "0") {
+        active.push(sequence.to_string());
+    }
 }
 
 /// Cut `text` to at most `width` display cells, ending it with `…`; text that
@@ -152,10 +210,6 @@ pub fn truncate(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
-}
-
-fn render(word: &[Unit<'_>]) -> String {
-    word.iter().map(|unit| unit.text).collect()
 }
 
 #[cfg(test)]
@@ -191,6 +245,45 @@ mod tests {
     fn wrap_keeps_escape_sequences_whole_and_uncounted() {
         let styled = "\x1b[1mone\x1b[0m two";
         assert_eq!(wrap(styled, 7, 0), ["\x1b[1mone\x1b[0m two"]);
+    }
+
+    #[test]
+    fn wrap_closes_and_reopens_sgr_when_a_styled_span_breaks() {
+        // A bold span longer than the width: each line ends with its own reset
+        // and each continuation opens bold again.
+        assert_eq!(
+            wrap("\x1b[1mone two\x1b[0m", 5, 0),
+            ["\x1b[1mone\x1b[0m", "\x1b[1mtwo\x1b[0m"]
+        );
+        // With an indent the reopened codes follow the pad.
+        assert_eq!(
+            wrap("\x1b[1mone two\x1b[0m", 5, 2),
+            ["  \x1b[1mone\x1b[0m", "  \x1b[1mtwo\x1b[0m"]
+        );
+        // Two active codes are re-emitted in the order they were opened.
+        assert_eq!(
+            wrap("\x1b[1m\x1b[38;2;89;194;255mone two\x1b[0m", 5, 0),
+            [
+                "\x1b[1m\x1b[38;2;89;194;255mone\x1b[0m",
+                "\x1b[1m\x1b[38;2;89;194;255mtwo\x1b[0m",
+            ]
+        );
+        // A line that closed its own style gets no second reset.
+        assert_eq!(
+            wrap("\x1b[1mone\x1b[0m two", 5, 0),
+            ["\x1b[1mone\x1b[0m", "two"]
+        );
+        // A long word inside a style is broken and closed the same way.
+        assert_eq!(
+            wrap("\x1b[1mabcdefghij\x1b[0m", 4, 0),
+            [
+                "\x1b[1mabcd\x1b[0m",
+                "\x1b[1mefgh\x1b[0m",
+                "\x1b[1mij\x1b[0m"
+            ]
+        );
+        // Unstyled text gets no invented reset.
+        assert_eq!(wrap("one two", 3, 0), ["one", "two"]);
     }
 
     #[test]

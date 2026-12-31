@@ -33,9 +33,6 @@ BLOCKS
 CHILDREN
   open <C> Child task
 
-ON
-  missing <COMMENT>
-
 COMMENTS
 @comment_created_at@ ada: first comment
   first comment

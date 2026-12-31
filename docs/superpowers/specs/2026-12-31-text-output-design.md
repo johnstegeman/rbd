@@ -300,12 +300,14 @@ indent counts toward the wrap width (§1.5):
 - `METADATA` — only when metadata is set: one `  {key}: {value}` per entry in key order.
 - Edge sections: one per edge type side that has entries, in this order — `BLOCKED BY`,
   `BLOCKS`, `WAITS FOR`, `WAITED ON BY`, `PARENT`, `CHILDREN`, `RELATED`, `DISCOVERED FROM`,
-  `DISCOVERED`, `GATES`, `GATED BY`, `ON` (the mapping of `Edges` sides:
-  `BLOCKS` in → `BLOCKED BY`, out → `BLOCKS`; `WAITS_FOR` out → `WAITS FOR`, in →
-  `WAITED ON BY`; `PARENT_OF` in → `PARENT`, out → `CHILDREN`; `RELATED` both sides merged →
-  `RELATED`; `DISCOVERED_FROM` out → `DISCOVERED FROM`, in → `DISCOVERED`; `GATES` out →
-  `GATES`, in → `GATED BY`; `ON` both sides → `ON`). A section heading is bold (uppercase)
-  on a terminal, plain text when piped, and children rows are indented two spaces.
+  `DISCOVERED`, `GATES`, `GATED BY` (the mapping of `Edges` sides: `BLOCKS` in → `BLOCKED BY`,
+  out → `BLOCKS`; `WAITS_FOR` out → `WAITS FOR`, in → `WAITED ON BY`; `PARENT_OF` in →
+  `PARENT`, out → `CHILDREN`; `RELATED` both sides merged → `RELATED`; `DISCOVERED_FROM` out
+  → `DISCOVERED FROM`, in → `DISCOVERED`; `GATES` out → `GATES`, in → `GATED BY`). The
+  `ON` edge is a comment attachment (a Comment's `ON` edge to its issue, kept in
+  `FullIssue.edges.on` for the JSON): it is not an edge section and never printed — comments
+  print under `COMMENTS` (§2.3). A section heading is bold (uppercase) on a terminal, plain
+  text when piped, and rows are indented two spaces.
 - `COMMENTS` — only with `--comments` (as today): one block per comment (§2.3).
 - `CLOSE REASON` — only for a multi-line close reason (**builder call**): a section in the
   body position, after `ACCEPTANCE CRITERIA` and before `LABELS`.

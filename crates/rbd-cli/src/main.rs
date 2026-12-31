@@ -1017,19 +1017,23 @@ fn cmd_create(cli: &Cli, mut new: NewIssue) -> Result<u8, Error> {
 /// `rbd show`: the full issue; `--comments` embeds its comments.
 fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id, comments))?;
+    // One read: `show_issue` and, for the text form only, the titles and stored
+    // states of the ids the printed edge sections read (`target_summaries`,
+    // one batch query; `--json` makes no extra read).
+    let (issue, targets) = with_store_read(&where_out.data, |conn| {
+        let issue = show_issue(conn, id, comments)?;
+        let targets = if cli.json {
+            BTreeMap::new()
+        } else {
+            let ids = text::show::referenced_ids(&issue);
+            target_summaries(conn, &ids)?
+        };
+        Ok((issue, targets))
+    })?;
     if cli.json {
         println!("{}", Envelope::success(&issue).to_json());
     } else {
-        // The text form reads the titles and stored states of the ids the
-        // edges point at in one batch query; `--json` makes no extra read.
         let style = Style::detect(cli.color);
-        let ids = text::show::referenced_ids(&issue);
-        let targets = if ids.is_empty() {
-            BTreeMap::new()
-        } else {
-            with_store_read(&where_out.data, |conn| target_summaries(conn, &ids))?
-        };
         for line in text::show::render(&issue, &targets, now_unix_millis(), &style.caps) {
             println!("{line}");
         }

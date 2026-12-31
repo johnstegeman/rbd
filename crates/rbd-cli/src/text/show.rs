@@ -16,15 +16,20 @@ use super::markdown::{render as render_markdown, stored_for_output};
 use super::style::Capabilities;
 use super::width::wrap;
 
-/// Every id an issue's edges point at, plus its parent: deduplicated, sorted.
-/// Those are the ids `show`'s text mode reads target summaries for.
+/// Every id the printed edge sections read, plus the issue's parent:
+/// deduplicated, sorted. Those are the ids `show`'s text mode reads target
+/// summaries for.
+///
+/// The `ON` edge is a Comment's attachment to its issue (kept in
+/// `FullIssue.edges.on` for the JSON): §2 prints comments under `COMMENTS`
+/// and never as an edge section, so those ids are not read either.
 pub fn referenced_ids(issue: &FullIssue) -> Vec<String> {
     let mut ids = BTreeSet::new();
-    for &name in rbd_core::EDGE_TYPES {
+    for &(_, edge_type, _) in EDGE_SECTIONS {
         let sides = issue
             .edges
-            .sides(name)
-            .unwrap_or_else(|| unreachable!("{name} has a slot in Edges"));
+            .sides(edge_type)
+            .unwrap_or_else(|| unreachable!("{edge_type} has a slot in Edges"));
         for edge in sides.outbound.iter().chain(sides.inbound.iter()) {
             ids.insert(edge.id.clone());
         }
@@ -44,6 +49,7 @@ enum Side {
 }
 
 /// The edge sections in the order §2 fixes, with the `Edges` sides they read.
+/// `ON` is a Comment's attachment to its issue and is never an edge section.
 const EDGE_SECTIONS: &[(&str, &str, Side)] = &[
     ("BLOCKED BY", "BLOCKS", Side::In),
     ("BLOCKS", "BLOCKS", Side::Out),
@@ -56,7 +62,6 @@ const EDGE_SECTIONS: &[(&str, &str, Side)] = &[
     ("DISCOVERED", "DISCOVERED_FROM", Side::In),
     ("GATES", "GATES", Side::Out),
     ("GATED BY", "GATES", Side::In),
-    ("ON", "ON", Side::Both),
 ];
 
 /// One issue as its lines, unindented at top level except for section bodies
@@ -657,8 +662,6 @@ mod tests {
         it.edges.discovered_from.inbound = vec![edge("rbd-kkkk")];
         it.edges.gates.outbound = vec![edge("gate-11111111")];
         it.edges.gates.inbound = vec![edge("gate-22222222")];
-        it.edges.on.outbound = vec![edge("rbd-llll")];
-        it.edges.on.inbound = vec![edge("rbd-mmmm")];
         let targets = targets(&[
             ("rbd-bbbb", summary("open", "Blocker")),
             ("rbd-cccc", summary("closed", "Blocked")),
@@ -672,8 +675,6 @@ mod tests {
             ("rbd-kkkk", summary("open", "Discovered")),
             ("gate-11111111", gate("pending")),
             ("gate-22222222", gate("passed")),
-            ("rbd-llll", summary("open", "On out")),
-            ("rbd-mmmm", summary("open", "On in")),
         ]);
 
         let lines = render(&it, &targets, 0, &plain());
@@ -722,10 +723,6 @@ mod tests {
                 "",
                 "GATED BY",
                 "  passed gate-22222222",
-                "",
-                "ON",
-                "  open rbd-llll On out",
-                "  open rbd-mmmm On in",
             ]
         );
     }
@@ -921,16 +918,38 @@ mod tests {
     }
 
     #[test]
-    fn referenced_ids_collects_every_edge_id_and_the_parent_sorted_and_deduplicated() {
+    fn referenced_ids_collects_every_printed_edge_id_and_the_parent_sorted_and_deduplicated() {
         let mut it = issue();
         it.edges.blocks.outbound = vec![edge("rbd-cccc"), edge("rbd-bbbb")];
         it.edges.blocks.inbound = vec![edge("rbd-bbbb")];
-        it.edges.on.outbound = vec![edge("rbd-llll")];
+        it.edges.waits_for.outbound = vec![edge("rbd-llll")];
         it.parent = Some("rbd-ffff".to_string());
         assert_eq!(
             referenced_ids(&it),
             ["rbd-bbbb", "rbd-cccc", "rbd-ffff", "rbd-llll"]
         );
         assert!(referenced_ids(&issue()).is_empty());
+    }
+
+    #[test]
+    fn an_on_edge_prints_no_section_and_reads_no_target() {
+        // The `ON` edge is a comment attachment (§2): never an edge section,
+        // and its ids are not read either.
+        let mut it = issue();
+        it.edges.on.outbound = vec![edge("rbd-llll")];
+        it.edges.on.inbound = vec![edge("cmt-12345678")];
+        let targets = targets(&[("rbd-llll", summary("open", "On out"))]);
+        let lines = render(&it, &targets, 0, &plain());
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == "ON" || line.contains("On out")),
+            "no ON section: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("cmt-12345678")),
+            "no comment row: {lines:?}"
+        );
+        assert!(referenced_ids(&it).is_empty(), "{:?}", referenced_ids(&it));
     }
 }

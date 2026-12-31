@@ -32,6 +32,3 @@ External: https://example.test/1
 
 [1mCHILDREN[0m
   ○ <C> Child task
-
-[1mON[0m
-  ? <COMMENT>

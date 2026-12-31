@@ -32,6 +32,3 @@ BLOCKS
 
 CHILDREN
   open <C> Child task
-
-ON
-  missing <COMMENT>
