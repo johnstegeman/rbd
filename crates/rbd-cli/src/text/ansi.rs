@@ -1,5 +1,8 @@
 //! SGR palette and painting (§1.3 of the text-output design).
 
+/// The SGR reset every styled line ends with, so styling never leaks.
+pub const RESET: &str = "\x1b[0m";
+
 /// A styling role in the palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -33,10 +36,20 @@ pub fn code(role: Role) -> &'static str {
     }
 }
 
+/// The palette role of a priority: P0, P1 and P2 have one, P3 and P4 none.
+pub fn priority_role(priority: i64) -> Option<Role> {
+    match priority {
+        0 => Some(Role::P0),
+        1 => Some(Role::P1),
+        2 => Some(Role::P2),
+        _ => None,
+    }
+}
+
 /// Wrap `text` in `role`'s SGR and a reset when `enabled`; plain `text` otherwise.
 pub fn paint(enabled: bool, role: Role, text: &str) -> String {
     if enabled {
-        format!("{}{}\x1b[0m", code(role), text)
+        format!("{}{}{RESET}", code(role), text)
     } else {
         text.to_string()
     }
@@ -65,5 +78,15 @@ mod tests {
     fn paint_is_noop_when_disabled() {
         assert_eq!(paint(true, Role::Bold, "hi"), "\x1b[1mhi\x1b[0m");
         assert_eq!(paint(false, Role::Bold, "hi"), "hi");
+        assert_eq!(RESET, "\x1b[0m");
+    }
+
+    #[test]
+    fn priority_roles_cover_p0_to_p2_only() {
+        assert_eq!(priority_role(0), Some(Role::P0));
+        assert_eq!(priority_role(1), Some(Role::P1));
+        assert_eq!(priority_role(2), Some(Role::P2));
+        assert_eq!(priority_role(3), None);
+        assert_eq!(priority_role(4), None);
     }
 }

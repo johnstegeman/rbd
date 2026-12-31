@@ -28,8 +28,6 @@ use rbd_core::{
 };
 use text::{ColorChoice, Style};
 
-// `Style::plain` is the plain capability set, held for the unit tests.
-#[allow(dead_code)]
 mod text;
 
 #[derive(Parser)]

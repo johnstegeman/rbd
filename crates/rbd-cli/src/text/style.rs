@@ -82,6 +82,9 @@ pub fn terminal_width() -> usize {
 /// them.
 pub struct Style {
     pub caps: Capabilities,
+    /// The Windows console guard, held only for its `Drop` (it restores the
+    /// console mode on exit); nothing reads it.
+    #[allow(dead_code)]
     console: Option<crate::text::console::ConsoleGuard>,
 }
 
@@ -135,6 +138,7 @@ impl Style {
     }
 
     /// The all-off style: no colour, no glyphs, no wrapping, no markdown.
+    #[cfg(test)]
     pub fn plain() -> Style {
         Style {
             caps: Capabilities {
