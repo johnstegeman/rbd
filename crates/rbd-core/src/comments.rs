@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use relate::Connection;
 use serde::Serialize;
 
+use crate::body::escape_body_text;
 use crate::error::{Error, Result};
 use crate::ids::{mint_short_id, random_nonce};
 use crate::issues::{
@@ -44,10 +45,12 @@ pub struct Comment {
 /// (the check is shape-only, so a foreign-prefix `<x>-w-<hash>` id is
 /// deliberately reported as a wisp too), and a missing issue
 /// exit 3. Empty or whitespace-only text, and text over
-/// [`MAX_COMMENT_BYTES`] bytes, is exit 6. A closed issue accepts comments and
-/// nothing is set on the issue, so `updated_at` never moves and a comment
-/// never causes an issue merge. A colliding id retries with a fresh nonce up
-/// to [`ID_ATTEMPTS`] times, then exit 6.
+/// [`MAX_COMMENT_BYTES`] bytes, is exit 6 — the check is on the text as it is
+/// stored, after [`escape_body_text`] has escaped its marker lines (ADR 0023),
+/// and the returned `Comment` carries that escaped text. A closed issue
+/// accepts comments and nothing is set on the issue, so `updated_at` never
+/// moves and a comment never causes an issue merge. A colliding id retries
+/// with a fresh nonce up to [`ID_ATTEMPTS`] times, then exit 6.
 pub fn add_comment(
     conn: &mut Connection,
     issue: &str,
@@ -57,6 +60,12 @@ pub fn add_comment(
 ) -> Result<Comment> {
     let issue_id =
         resolve_issue_id_refusing_wisp(conn, issue, IdMode::Write, "comments are for issues")?;
+    // ADR 0023: a Comment's text is its `description` body property, so its
+    // marker lines are escaped before the length check (the limit applies to
+    // the text that is stored) and the escaped text is what the write binds
+    // and what this call returns.
+    let text = escape_body_text(text);
+    let text = text.as_str();
     check_text(text)?;
     for attempt in 0..ID_ATTEMPTS {
         let id = mint_short_id(

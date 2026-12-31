@@ -7,13 +7,11 @@
 
 mod common;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use common::{
-    env_pairs, gate_list, list_all, read_tree, run_as, sync_ok, two_clones_with_prefix, Fixture,
-    Run, ACTOR_A, ACTOR_B,
+    env_pairs, gate_list, list_all, read_tree, run_as, run_with_stdin, sync_ok,
+    two_clones_with_prefix, Fixture, Run, ACTOR_A, ACTOR_B,
 };
 use rbd_core::read_conflicts;
 use serde_json::{json, Value};
@@ -61,27 +59,6 @@ fn report_path(f: &Fixture, rel: &str) -> (PathBuf, String) {
     let path = f.path(rel);
     let arg = path.display().to_string();
     (path, arg)
-}
-
-/// Run `rbd <args>` in `cwd` as `actor` with `input` piped to its stdin.
-fn run_with_stdin(f: &Fixture, cwd: &Path, args: &[&str], actor: &str, input: &str) -> Run {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let env = env_pairs(&[("RBD_ACTOR", actor)]);
-    let mut child = f
-        .rbd_command(&args, cwd, &f.home, &env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rbd");
-    child
-        .stdin
-        .as_mut()
-        .expect("a stdin handle")
-        .write_all(input.as_bytes())
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait for rbd");
-    Run::from_output(output)
 }
 
 /// The last JSON value printed on stdout: a failure after the report was
@@ -318,9 +295,9 @@ fn json_output_is_the_report_object() {
 #[test]
 fn the_report_counts_neutralised_body_marker_lines() {
     // The markers fixture: bd-mark1 (description and comment), bd-mark2, the
-    // wisp, the gate record and the memory line carry body-section marker
-    // lines, so the text `notes:` line ends in `heading_escaped=5` and the
-    // JSON report carries the same figure.
+    // wisp and the memory line carry body-section marker lines, so the text
+    // `notes:` line ends in `heading_escaped=4` and the JSON report carries
+    // the same figure. The gate reason is frontmatter and stays unescaped.
     let fixture = fixture_arg("markers.jsonl");
     let (f, cwd) = store("convert-markers-text");
     let run = run_as(&f, &cwd, &["convert-from-bd", "--from", &fixture], ACTOR_A);
@@ -332,7 +309,7 @@ fn the_report_counts_neutralised_body_marker_lines() {
         .unwrap_or_else(|| panic!("no notes line: {:?}", run.stdout));
     assert_eq!(
         notes,
-        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=5",
+        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=4",
         "{:?}",
         run.stdout
     );
@@ -364,7 +341,7 @@ fn the_report_counts_neutralised_body_marker_lines() {
     let envelope = json_run.json();
     assert_eq!(
         envelope["data"]["notes"]["heading_escaped"],
-        json!(5),
+        json!(4),
         "{envelope}"
     );
 }

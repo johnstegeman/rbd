@@ -4,15 +4,13 @@
 //! driven through the built `rbd` binary against a temporary store.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::thread::sleep;
 use std::time::Duration;
 
 mod common;
 
-use common::{create_issue, list_all, run_as, Fixture, Run};
+use common::{create_issue, list_all, run_as, run_with_stdin, Fixture};
 
 /// A fresh store in `ws/` (prefix `rbd`), initialised as `ada`.
 fn store(tag: &str) -> (Fixture, PathBuf) {
@@ -38,26 +36,6 @@ fn wisp_note(cwd: &Path, id: &str) -> PathBuf {
 
 fn issue_note(cwd: &Path, id: &str) -> PathBuf {
     data_dir(cwd).join("Issue").join(format!("{id}.md"))
-}
-
-/// Run `rbd` as `actor` with `input` on stdin.
-fn run_with_stdin(f: &Fixture, cwd: &Path, args: &[&str], actor: &str, input: &str) -> Run {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
-    let mut child = f
-        .rbd_command(&args, cwd, &f.home, &env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rbd");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write stdin");
-    Run::from_output(child.wait_with_output().expect("wait rbd"))
 }
 
 /// Create a wisp through the CLI (`--json`) and return its digest data.

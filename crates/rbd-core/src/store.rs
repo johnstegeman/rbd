@@ -1,6 +1,6 @@
 //! `open_store` is the only place relate is opened.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use relate::{
     Connection, Database, MarkdownBodyProperties, OpenMode as RelateOpenMode, OpenOptions,
@@ -31,9 +31,12 @@ pub enum OpenMode {
 }
 
 /// An open store. Closing it checkpoints the pending writes (writable opens
-/// only), which is when relate writes its notes.
+/// only), which is when relate writes its notes. A body refusal at the
+/// checkpoint discards relate's cache directory (`.relate/`) so the offline
+/// notes stay the source of truth and the refused commit is not replayed.
 pub struct Store {
-    db: Database,
+    db: Option<Database>,
+    path: PathBuf,
     mode: OpenMode,
     closed: bool,
 }
@@ -71,6 +74,185 @@ pub(crate) fn map_relate_error(err: relate::Error) -> Error {
     }
 }
 
+/// The body refusal in relate's message (relate spells every body error
+/// `"body: "`), as [`Error::Validation`] (exit 6, ADR 0023) naming the body
+/// property or the note path the message carries; `None` for any other
+/// message. It needs no open store, so the open path uses it too — relate's
+/// loader parses note bodies, so a hand-edited or unescaped note with a
+/// duplicated section is refused at open, not only at a checkpoint.
+/// [`map_write_error`] adds the note's body properties when a database is at
+/// hand.
+fn body_error(message: &str) -> Option<Error> {
+    if !message.contains("body: ") {
+        return None;
+    }
+    if let Some(name) = body_property_in(message) {
+        return Some(Error::Validation(format!(
+            "body text refused: {message} (property {name})"
+        )));
+    }
+    Some(match note_path_in(message) {
+        Some(node) => Error::Validation(format!("body text refused: {message} (note {node})")),
+        None => Error::Validation(format!("body text refused: {message}")),
+    })
+}
+
+/// The body property a relate message names (`'<name>'`), when it names one.
+fn body_property_in(message: &str) -> Option<&'static str> {
+    BODY_PROPERTY_NAMES
+        .iter()
+        .copied()
+        .find(|name| quoted_in(message, name))
+}
+
+/// True when `message` carries `'<name>'`: the allocation-free check behind
+/// [`body_property_in`].
+fn quoted_in(message: &str, name: &str) -> bool {
+    message.match_indices('\'').any(|(open, _)| {
+        message[open + 1..]
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('\''))
+    })
+}
+
+/// Map a relate error from opening the store: a body refusal from the loader's
+/// body parse is [`Error::Validation`] like a write-side one; everything else
+/// goes to [`map_relate_error`].
+fn map_open_error(err: relate::Error) -> Error {
+    let message = err.to_string();
+    body_error(&message).unwrap_or_else(|| map_relate_error(err))
+}
+
+/// Map a relate error from a write-side checkpoint to rbd's vocabulary: a
+/// body refusal is [`Error::Validation`] (exit 6, ADR 0023) naming the
+/// property, or — when the message names only the note — the body properties
+/// the note carries; everything else goes to [`map_relate_error`].
+pub(crate) fn map_write_error(db: &Database, err: relate::Error) -> Error {
+    let message = err.to_string();
+    let Some(fallback) = body_error(&message) else {
+        return map_relate_error(err);
+    };
+    if let Some(name) = body_property_in(&message) {
+        return Error::Validation(format!("body text refused: {message} (property {name})"));
+    }
+    if let Some(node) = note_path_in(&message) {
+        if let Some(names) = body_properties_of(db, &node) {
+            if !names.is_empty() {
+                return Error::Validation(format!(
+                    "body text refused: {message} (body properties of {node}: {})",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    fallback
+}
+
+/// The note path relate's message names (`<Label>/<name>.md`), when it names
+/// one of the four labels that carry body text.
+fn note_path_in(message: &str) -> Option<String> {
+    const LABELS: [(&str, &str); 4] = [
+        ("Issue", "Issue/"),
+        ("Wisp", "Wisp/"),
+        ("Comment", "Comment/"),
+        ("Memory", "Memory/"),
+    ];
+    for (index, _) in message.char_indices() {
+        let rest = &message[index..];
+        let Some((label, after)) = LABELS
+            .iter()
+            .find_map(|(label, prefix)| rest.strip_prefix(*prefix).map(|after| (*label, after)))
+        else {
+            continue;
+        };
+        if let Some(previous) = message[..index].chars().next_back() {
+            if previous.is_alphanumeric() || previous == '_' {
+                continue;
+            }
+        }
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | ')' | '"' | '\''))
+            .unwrap_or(after.len());
+        let Some(name) = after[..end].strip_suffix(".md") else {
+            continue;
+        };
+        if !name.is_empty() && !name.contains('/') {
+            return Some(format!("{label}/{name}.md"));
+        }
+    }
+    None
+}
+
+/// The body properties the named note carries, in [`BODY_PROPERTY_NAMES`]
+/// order. `None` when the note cannot be read (then the caller falls back to
+/// relate's own message alone).
+fn body_properties_of(db: &Database, note_path: &str) -> Option<Vec<&'static str>> {
+    let (label, file) = note_path.split_once('/')?;
+    debug_assert!(
+        matches!(label, "Issue" | "Wisp" | "Comment" | "Memory"),
+        "the note label {label} carries no body property"
+    );
+    let name = file.strip_suffix(".md")?;
+    let mut conn = db.connect().ok()?;
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("name".to_string(), relate::Value::String(name.into()));
+    let result = conn
+        .query_with_params(
+            &format!(
+                "MATCH (n:{label} {{name: $name}}) \
+                 RETURN n.description, n.design, n.acceptance, n.notes"
+            ),
+            params,
+        )
+        .ok()?;
+    let row = result.rows.first()?;
+    Some(
+        BODY_PROPERTY_NAMES
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                row.get(*index)
+                    .is_some_and(|value| matches!(value, relate::Value::String(_)))
+            })
+            .map(|(_, name)| *name)
+            .collect(),
+    )
+}
+
+/// Delete relate's cache directory (`.relate/`) when it exists, so the next
+/// open rebuilds the graph from the notes; no note file is touched. This is
+/// the same cache `rbd doctor --fix` discards.
+pub(crate) fn discard_relate_cache(data: &Path) -> Result<()> {
+    let sidecar = data.join(".relate");
+    if sidecar.is_dir() {
+        std::fs::remove_dir_all(&sidecar).map_err(|err| {
+            Error::Unexpected(format!("cannot remove {}: {err}", sidecar.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// After a body refusal at the checkpoint (ADR 0023), discard relate's cache
+/// directory (`.relate/`). Relate has already appended the refused commit to
+/// its WAL and hands the dirty ids back to the next checkpoint, so without
+/// this the next open would replay the refused node and refuse every later
+/// checkpoint. The failed checkpoint wrote no note, so the notes are the last
+/// good state. A removal failure is folded into the validation error (the
+/// validation remains the message) so it is never silent.
+fn discard_after_body_refusal(err: Error, data: &Path) -> Error {
+    if !matches!(err, Error::Validation(_)) {
+        return err;
+    }
+    match discard_relate_cache(data) {
+        Ok(()) => err,
+        Err(remove) => Error::Validation(format!(
+            "{} (the relate cache could not be discarded: {})",
+            err.message(),
+            remove.message()
+        )),
+    }
+}
+
 /// Open the markdown store at `path`.
 pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     if mode == OpenMode::ReadOnly && !path.exists() {
@@ -81,9 +263,10 @@ pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     let uri = path.to_str().ok_or_else(|| {
         Error::Unexpected(format!("store path is not valid UTF-8: {}", path.display()))
     })?;
-    let db = Database::open_with(uri, open_options(mode)).map_err(map_relate_error)?;
+    let db = Database::open_with(uri, open_options(mode)).map_err(map_open_error)?;
     Ok(Store {
-        db,
+        db: Some(db),
+        path: path.to_path_buf(),
         mode,
         closed: false,
     })
@@ -97,17 +280,34 @@ impl Store {
 
     /// A fresh connection to the graph.
     pub fn connect(&self) -> Result<Connection> {
-        self.db
+        self.database()?
             .connect()
             .map_err(|e| Error::Unexpected(e.to_string()))
     }
 
-    /// Checkpoint so relate writes its notes, then release the store.
+    /// The relate handle, while the store is open.
+    fn database(&self) -> Result<&Database> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| Error::Unexpected("the store is closed".to_string()))
+    }
+
+    /// Checkpoint so relate writes its notes, then release the store. On any
+    /// checkpoint failure `closed` is set first, so `Drop` does not retry the
+    /// checkpoint.
     pub fn close(mut self) -> Result<()> {
         if self.mode == OpenMode::Writable {
-            self.db
-                .checkpoint_if_pending()
-                .map_err(|e| Error::Unexpected(e.to_string()))?;
+            if let Some(db) = self.db.take() {
+                if let Err(err) = db.checkpoint_if_pending() {
+                    let mapped = map_write_error(&db, err);
+                    // Drop the relate handle before discarding its cache: the
+                    // refused commit is in the WAL and relate would replay it
+                    // into the next open (ADR 0023).
+                    drop(db);
+                    self.closed = true;
+                    return Err(discard_after_body_refusal(mapped, &self.path));
+                }
+            }
         }
         self.closed = true;
         Ok(())
@@ -126,9 +326,21 @@ impl Store {
             }
             OpenMode::Writable => {}
         }
-        self.db
-            .checkpoint()
-            .map_err(|e| Error::Unexpected(e.to_string()))
+        let result = self.database()?.checkpoint();
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let mapped = map_write_error(self.database()?, err);
+                if matches!(mapped, Error::Validation(_)) {
+                    // Drop the relate handle before discarding its cache (see
+                    // [`Store::close`]).
+                    self.db = None;
+                    self.closed = true;
+                    return Err(discard_after_body_refusal(mapped, &self.path));
+                }
+                Err(mapped)
+            }
+        }
     }
 }
 
@@ -138,7 +350,9 @@ impl Drop for Store {
         // A pending-less checkpoint writes nothing, so this is free after an
         // explicit close.
         if !self.closed && self.mode == OpenMode::Writable {
-            let _ = self.db.checkpoint_if_pending();
+            if let Some(db) = &self.db {
+                let _ = db.checkpoint_if_pending();
+            }
         }
     }
 }

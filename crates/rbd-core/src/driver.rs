@@ -12,12 +12,13 @@ use std::sync::Arc;
 
 use relate::{Value, ValueMap};
 
+use crate::body::escape_body_text;
 use crate::conflicts::append_conflict;
 use crate::error::{Error, Result};
 use crate::ids::structural_shape_reason;
 use crate::init::{DATA_ONTOLOGY, ONTOLOGY_FILE};
 use crate::merge::{id_collision_detail, merge_notes, Note, Prop, ID_COLLISION_KIND};
-use crate::store::{open_store, OpenMode};
+use crate::store::{open_store, OpenMode, BODY_PROPERTY_NAMES};
 use crate::time::now_rfc3339_millis;
 
 /// The label directories rbd writes. A note anywhere else is not an rbd note,
@@ -218,8 +219,11 @@ pub fn read_note(file: &Path, rel: &Path) -> Result<Note> {
 /// every property as a query parameter, each edge's target as a property-less
 /// node of the label its target ref names and each edge with its properties —
 /// then explicitly checkpointed, which is what writes relate's canonical form
-/// (design 2.6, step 3). The bytes of the one note file relate wrote are the
-/// result.
+/// (design 2.6, step 3). Any body property (`description`, `design`,
+/// `acceptance`, `notes`) has its section-marker lines escaped before the write
+/// (ADR 0023), so a hand-merged note carrying an unescaped marker line renders
+/// instead of being refused at the checkpoint; the escape is idempotent. The
+/// bytes of the one note file relate wrote are the result.
 pub fn render_note(note: &Note) -> Result<Vec<u8>> {
     let shown = format!("{}/{}.md", note.label, note.name);
     if !LABELS.contains(&note.label.as_str()) {
@@ -251,7 +255,16 @@ pub fn render_note(note: &Note) -> Result<Vec<u8>> {
         if key == "name" {
             continue;
         }
-        node_props.insert(key.clone(), prop_to_value(prop));
+        // ADR 0023: a hand-merged body property may carry a section-marker
+        // line relate's checkpoint would refuse, so escape it here (the escape
+        // is idempotent, so an already-escaped value is unchanged).
+        let value = match prop {
+            Prop::Text(text) if BODY_PROPERTY_NAMES.contains(&key.as_str()) => {
+                Value::String(Arc::from(escape_body_text(text)))
+            }
+            other => prop_to_value(other),
+        };
+        node_props.insert(key.clone(), value);
     }
     let create_node = if node_props.is_empty() {
         format!("CREATE (n:{} {{name: $name}})", note.label)

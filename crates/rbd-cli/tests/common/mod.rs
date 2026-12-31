@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -385,6 +386,26 @@ pub fn run_as_env(
     env.extend_from_slice(extra);
     let output = f.rbd(&args, cwd, &f.home, &env).expect("run rbd");
     Run::from_output(output)
+}
+
+/// Run `rbd` in `cwd` as `actor` with `input` piped to its stdin.
+pub fn run_with_stdin(f: &Fixture, cwd: &Path, args: &[&str], actor: &str, input: &str) -> Run {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let env = [("RBD_ACTOR".to_string(), actor.to_string())];
+    let mut child = f
+        .rbd_command(&args, cwd, &f.home, &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rbd");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    Run::from_output(child.wait_with_output().expect("wait rbd"))
 }
 
 /// Run `rbd --json <args>` in `cwd` as [`ACTOR_A`], expect exit 0 and return

@@ -150,6 +150,15 @@ store from the notes. A jj secondary workspace that is not a colocated worktree 
 its `.jj/repo` pointer (rbd never runs `jj`); an unresolvable pointer exits 3 and says to run
 `jj git colocation enable` or set `RBD_DIR`.
 
+Issue and wisp notes keep the body in relate's four body properties: `description` is the bare
+body and `design`, `acceptance` and `notes` render under a `## <name>` heading; a comment's or
+memory's whole text is the note's `description`. A line that starts exactly `## ` and whose first
+word folds (lowercase, then NFC) to one of those four names would be read as a section heading, so
+every write gives it one leading space (ADR 0023). The escape is one-way: `show`, `export` and
+every other reader return the stored text with the added space, and writing it back changes
+nothing. A relate body error that still gets through is exit 6; a gate's `reason` is frontmatter
+and is never escaped.
+
 Concurrent commands, from one worktree or several, wait on `.rbd/lock`: a write takes it
 exclusively, a read shared, and one wait deadline applies per command (`RBD_LOCK_WAIT_MS`
 overrides it); a command that cannot take the lock in time exits 5.
@@ -373,7 +382,7 @@ Every command accepts `--json`; success prints `{"ok":true,"data":...}` and fail
 | 3 | not found (issue, gate, wisp, memory key, store, formula name) |
 | 4 | conflict (already claimed, status transition not allowed, close refused by the guard, `molecule_exists` from the `--unique-label` pour guard) |
 | 5 | busy (could not take the store lock within the wait) |
-| 6 | validation failed (bad id, invalid input, bad metadata key or value or the 256-key limit, merge conflict needing a person; also `doctor` with an error check) |
+| 6 | validation failed (bad id, invalid input, bad metadata key or value or the 256-key limit, a relate body error such as a NUL byte or a missed section-marker heading, merge conflict needing a person; also `doctor` with an error check) |
 | 7 | remote unavailable (retryable) |
 
 ## Doctor

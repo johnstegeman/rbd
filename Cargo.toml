@@ -21,6 +21,10 @@ clap = { version = "4", features = ["derive"] }
 rbd-core = { path = "crates/rbd-core" }
 # Issue-id hashing: SHA-256, pure Rust, no C dependency (step 3).
 sha2 = "0.10"
+# ADR 0023: relate's case fold for the body-section marker predicate
+# (`marker_heading` compares through lowercase then NFC); already in the tree
+# through relate, so this adds no new crate.
+unicode-normalization = "0.1.26"
 # Serialising/parsing the readiness corpora in tests.
 serde_norway = "0.9"
 # ADR 0012: the MCP SDK. default-features = false keeps HTTP, auth and TLS out.

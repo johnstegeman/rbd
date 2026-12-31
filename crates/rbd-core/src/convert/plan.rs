@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::body::escape_body_text;
 use crate::ids::{
     domain_digest_suffix, hash_length, report_prefix, PADDED_BASE36_LEN, SHORT_ID_LEN,
 };
@@ -20,7 +21,6 @@ use super::mapping::{
     classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
     normalise_ts, parse_priority, title_of, Class,
 };
-use super::markers::escape_marker_lines;
 use super::metadata::convert_metadata;
 use super::reader::{BdIssue, Record, CONVERSION_TAG};
 
@@ -63,12 +63,15 @@ fn max_wisp_hash_len(prefix: &str) -> usize {
 
 /// Escape the body marker lines of one planned body text (contract section
 /// 4): `None` stays absent, and the flag says whether any line was changed.
+/// The escape is [`escape_body_text`], the one function every body write
+/// goes through (ADR 0023).
 fn escape_body(text: Option<String>) -> (Option<String>, bool) {
     let Some(text) = text else {
         return (None, false);
     };
-    let (escaped, count) = escape_marker_lines(&text);
-    (Some(escaped), count > 0)
+    let escaped = escape_body_text(&text);
+    let changed = escaped != text;
+    (Some(escaped), changed)
 }
 
 /// The note label a converted Issue writes as [`PlannedNote::label`]: the
@@ -324,9 +327,11 @@ pub struct NotesReport {
     pub memory_key_changed: Vec<MemoryKeyChange>,
     /// Empty or blank bd titles that became `(untitled)`.
     pub empty_title: usize,
-    /// Records whose body text had body-section marker lines neutralised
-    /// (section 4 of the contract): one bd issue line, gate record or memory
-    /// line counted once however many of its texts were changed.
+    /// Records whose body property text had body-section marker lines
+    /// neutralised (section 4 of the contract, ADR 0023): one bd issue line
+    /// (its four body properties and its comments) or one memory line,
+    /// counted once however many of its texts were changed. A gate record's
+    /// `reason` is frontmatter and is written unescaped, so it never counts.
     pub heading_escaped: usize,
 }
 
@@ -956,8 +961,9 @@ impl Planner<'_> {
                 .as_deref()
                 .and_then(normalise_ts)
                 .unwrap_or_else(|| issue_created_at.to_string());
-            let (text, changed) = escape_marker_lines(&comment.text);
-            escaped |= changed > 0;
+            let text = escape_body_text(&comment.text);
+            let changed = text.as_str() != comment.text.as_str();
+            escaped |= changed;
             self.planned_comment_ids.insert(id.clone());
             self.comments.push(PlannedComment {
                 id,
@@ -1144,8 +1150,9 @@ impl Planner<'_> {
         // memory text and derived from, so a re-run finds the escaped memory
         // it wrote; the escape is applied before the length limit, which the
         // stored text must obey.
-        let (value, escaped) = escape_marker_lines(value);
-        let value = value.as_str();
+        let escaped_text = escape_body_text(value);
+        let escaped = escaped_text.as_str() != value;
+        let value = escaped_text.as_str();
         if value.len() > MAX_MEMORY_BYTES {
             self.report.problems.push(Problem {
                 code: "bad_text",
@@ -1200,7 +1207,7 @@ impl Planner<'_> {
                     text: value.to_string(),
                 });
                 self.report.created.memories += 1;
-                if escaped > 0 {
+                if escaped {
                     self.report.notes.heading_escaped += 1;
                 }
             }
@@ -1329,7 +1336,6 @@ impl Planner<'_> {
             dropped_labels,
             dropped_comments,
             dropped_metadata_keys,
-            heading_escaped: gates_heading_escaped,
         } = plan_gates(
             &self.gate_records,
             &candidates,
@@ -1349,7 +1355,6 @@ impl Planner<'_> {
         for (key, count) in dropped_metadata_keys {
             *self.report.dropped.metadata_keys.entry(key).or_insert(0) += count;
         }
-        self.report.notes.heading_escaped += gates_heading_escaped;
 
         self.report
             .problems
@@ -3451,13 +3456,13 @@ mod tests {
         assert_eq!(outcome.gates.len(), 1);
         assert_eq!(
             outcome.gates[0].reason,
-            "A gate\n\nIntro\n ## notes\ngate notes\n\nbd gate pi-rex-gt1: await_type=human"
+            "A gate\n\nIntro\n## notes\ngate notes\n\nbd gate pi-rex-gt1: await_type=human"
         );
         assert_eq!(outcome.memories.len(), 1);
         assert_eq!(outcome.memories[0].text, " ## design\nmem");
         assert_eq!(
-            outcome.report.notes.heading_escaped, 4,
-            "two issues, the gate record and the memory line: {:?}",
+            outcome.report.notes.heading_escaped, 3,
+            "two issues and the memory line: {:?}",
             outcome.report.notes
         );
     }

@@ -144,10 +144,14 @@ All notable changes to rbd are recorded in this file. The format is based on
   it), and an id with any other prefix is still a `bad_id` preflight problem with the
   `rbd init --prefix` hint. The report gains `created.molecules`, `created.molecule_steps`,
   `minted` (`count` and `by_reason`), `gates.by_rbd_type`, `gates.degraded` and
-  `dropped.metadata_keys`, and a blocked run zeroes them. A body text carrying a line
-  relate's codec would read as a `## description`, `## design`, `## acceptance` or
-  `## notes` section heading gets one leading space (so the codec reads it as prose),
-  and the affected records count under `notes.heading_escaped`.
+  `dropped.metadata_keys`, and a blocked run zeroes them.
+
+### Fixed
+
+- Body text on an Issue, Wisp, Comment or Memory note that carries a line reading as a relate
+  body-section heading (`## description`, `## design`, `## acceptance` or `## notes`, first word
+  compared by the same case fold relate uses) is escaped on write with one leading space instead
+  of failing at the codec, and a relate body error is exit 6 instead of exit 1 (ADR 0023).
 
 ## [0.2.0] - 2026-12-29
 

@@ -10,12 +10,13 @@ use std::sync::Arc;
 use relate::{Connection, QueryResult, Value};
 use serde::Serialize;
 
+use crate::body::escape_body_text;
 use crate::comments::Comment;
 use crate::error::{Error, Result};
 use crate::ids::{
     child_id, generate_id, hash_part, id_shape_reason, random_nonce, structural_shape_reason,
 };
-use crate::store::map_relate_error;
+use crate::store::{map_relate_error, BODY_PROPERTY_NAMES};
 
 /// Every issue status the data model knows (section 4). `blocked` is kept for
 /// notes that carry it; `update --status` accepts only the settable ones.
@@ -515,6 +516,20 @@ pub(crate) struct NewNote<'a> {
     pub write_external_ref: bool,
 }
 
+/// The keys [`create_note`] writes as sections, in written order: the four
+/// body properties and — for an issue only — `external_ref`, which is
+/// frontmatter, not body. The unit test
+/// `create_note_section_keys_are_body_properties_or_external_ref` pins this
+/// list to [`BODY_PROPERTY_NAMES`] plus `external_ref`, so a body property
+/// added to one list and not the other fails there.
+const CREATE_NOTE_SECTION_KEYS: [&str; 5] = [
+    "description",
+    "design",
+    "acceptance",
+    "notes",
+    "external_ref",
+];
+
 /// Write one new note node (`Issue` or `Wisp`) with the shared property
 /// mapping: `name`, `title`, `status: 'open'`, `priority`, `type`,
 /// `created_at`, `updated_at`, `created_by`, every body section that is set
@@ -541,31 +556,34 @@ pub(crate) fn create_note(conn: &mut Connection, note: &NewNote<'_>) -> Result<(
     bound.insert("updated_at".to_string(), text(note.now));
     bound.insert("created_by".to_string(), text(note.actor));
 
-    let mut sections: Vec<(&str, Option<&String>, &str)> = vec![
-        (
-            "description",
-            note.new.description.as_ref(),
-            "description: $description",
-        ),
-        ("design", note.new.design.as_ref(), "design: $design"),
-        (
-            "acceptance",
-            note.new.acceptance.as_ref(),
-            "acceptance: $acceptance",
-        ),
-        ("notes", note.new.notes.as_ref(), "notes: $notes"),
-    ];
-    if note.write_external_ref {
-        sections.push((
-            "external_ref",
-            note.new.external_ref.as_ref(),
-            "external_ref: $external_ref",
-        ));
+    let mut sections: Vec<(&str, Option<&String>, String)> = Vec::new();
+    for key in CREATE_NOTE_SECTION_KEYS {
+        if key == "external_ref" && !note.write_external_ref {
+            continue;
+        }
+        let value = match key {
+            "description" => note.new.description.as_ref(),
+            "design" => note.new.design.as_ref(),
+            "acceptance" => note.new.acceptance.as_ref(),
+            "notes" => note.new.notes.as_ref(),
+            // CREATE_NOTE_SECTION_KEYS holds only the five keys above and
+            // `external_ref`.
+            _ => note.new.external_ref.as_ref(),
+        };
+        sections.push((key, value, format!("{key}: ${key}")));
     }
-    for (key, value, assignment) in sections {
+    for (key, value, assignment) in &sections {
         if let Some(value) = value {
-            props.push(assignment);
-            bound.insert(key.to_string(), text(value));
+            props.push(assignment.as_str());
+            // ADR 0023: every write of a body property escapes its marker
+            // lines. `external_ref` is frontmatter, not body, and stays as
+            // given.
+            let stored = if BODY_PROPERTY_NAMES.contains(key) {
+                escape_body_text(value)
+            } else {
+                value.to_string()
+            };
+            bound.insert(key.to_string(), text(&stored));
         }
     }
     if !note.labels.is_empty() {
@@ -1171,21 +1189,31 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         clauses.push("i.title = $title");
         bound.insert("title".to_string(), text(title));
     }
+    // ADR 0023: each of the four body properties escapes its marker lines at
+    // bind time, the same call `create_note` makes, so an update cannot store
+    // a value the next open would re-split. The escape is idempotent: a value
+    // that already carries an escaped line is stored unchanged.
     if let Some(description) = &update.description {
         clauses.push("i.description = $description");
-        bound.insert("description".to_string(), text(description));
+        bound.insert(
+            "description".to_string(),
+            text(&escape_body_text(description)),
+        );
     }
     if let Some(design) = &update.design {
         clauses.push("i.design = $design");
-        bound.insert("design".to_string(), text(design));
+        bound.insert("design".to_string(), text(&escape_body_text(design)));
     }
     if let Some(acceptance) = &update.acceptance {
         clauses.push("i.acceptance = $acceptance");
-        bound.insert("acceptance".to_string(), text(acceptance));
+        bound.insert(
+            "acceptance".to_string(),
+            text(&escape_body_text(acceptance)),
+        );
     }
     if let Some(notes) = &update.notes {
         clauses.push("i.notes = $notes");
-        bound.insert("notes".to_string(), text(notes));
+        bound.insert("notes".to_string(), text(&escape_body_text(notes)));
     }
     if let Some(status) = &update.status {
         clauses.push("i.status = $status");
@@ -1967,6 +1995,36 @@ mod tests {
             );
         }
         assert!(edges.sides_mut("NOPE").is_none());
+    }
+
+    /// The `create_note` section keys are exactly the four body properties
+    /// plus `external_ref`: a fifth body property added to one list and not
+    /// the other fails here, because `create_note` decides whether a section
+    /// is escaped from `BODY_PROPERTY_NAMES`.
+    #[test]
+    fn create_note_section_keys_are_body_properties_or_external_ref() {
+        assert_eq!(
+            CREATE_NOTE_SECTION_KEYS,
+            [
+                "description",
+                "design",
+                "acceptance",
+                "notes",
+                "external_ref"
+            ]
+        );
+        for key in CREATE_NOTE_SECTION_KEYS {
+            assert!(
+                BODY_PROPERTY_NAMES.contains(&key) || key == "external_ref",
+                "{key} is neither a body property nor external_ref"
+            );
+        }
+        for name in BODY_PROPERTY_NAMES {
+            assert!(
+                CREATE_NOTE_SECTION_KEYS.contains(name),
+                "{name} is a body property with no create_note section"
+            );
+        }
     }
 
     fn ids(list: &[&str]) -> Vec<String> {

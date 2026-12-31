@@ -34,11 +34,12 @@ The digest a Gate or Comment id is cut from includes the attempt counter: a coll
 - Validation (`bad_id`) checks an `Issue` or `Wisp` id through the one right-to-left id splitter (ADR 0017) against a validation floor of 3 hash characters (ADR 0014; ids rbd mints still use `MIN_HASH_LEN`, 4, from ADR 0005) and the store's `config.yaml` prefix only: ADR 0005 mints an id at the length the store needed at creation time and never lengthens a pre-existing one, so a shorter pre-existing hash stays valid forever. `Issue` ids get the same prefix and floor check, counting the hash before any `.n` child suffix.
 
 - Text arguments that take free text accept `-` for "read stdin" (UTF-8, trailing newline kept as given).
+- Body text is escaped on write (implementation-spec.md section 4, ADR 0023): a line that, after `trim_end`, starts exactly `## ` and whose first word folds (lowercase, then NFC compose) to `description`, `design`, `acceptance` or `notes` gets one leading space in the four body properties of an Issue and a Wisp and in the whole text (`description`) of a Comment and a Memory. All four names are escaped in every body property; a line already carrying a leading space is left alone. A gate's `reason` is frontmatter and is not escaped. The escape is one-way: `show`, `export` and every other reader return the stored text with the added space. A relate body error that still gets through is exit 6.
 - Comments, gates, wisps and memories reuse the sync rules unchanged (ADR 0011): comments and gates have `created_at`, so a same-path add/add with differing `created_at` or `created_by` is an `id_collision`; Memory has no `created_at` and takes the scalar rule (section 2.4 of `sync.md`).
 
 ## 2. Comments
 
-Storage: a `Comment` note `Comment/cmt-<8>.md`, properties `name`, `author`, `created_at`, body = text, and an `ON` edge from the comment to the issue (no edge properties). Two people commenting never touch the same file.
+Storage: a `Comment` note `Comment/cmt-<8>.md`, properties `name`, `author`, `created_at`, body = text, and an `ON` edge from the comment to the issue (no edge properties). Two people commenting never touch the same file. The text is the note's whole `description` body property and takes the body-text escape on write (section 1): a marker line in the text gets one leading space, and `comment add`, `comment list` and `show --comments` return the stored text with the space.
 
 | Command | Behavior |
 |---|---|
@@ -85,7 +86,7 @@ v0.1 wisps are standalone: they carry no dependency edges, no comments and no ga
 
 ## 5. Memories
 
-Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, body (`description`) = text. A Memory carries no `created_at` and no `created_by`: `remember` records no author. They sync like any note.
+Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, body (`description`) = text. A Memory carries no `created_at` and no `created_by`: `remember` records no author. They sync like any note. The text is the note's whole `description` body property and takes the body-text escape on write (section 1): a marker line in the text gets one leading space, and `recall`, `memories` and `export` return the stored text with the space.
 
 | Command | Behavior |
 |---|---|

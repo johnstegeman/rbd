@@ -1935,7 +1935,7 @@ fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() 
     let dry = convert_from_bd(&request(&data, input, true, false)).expect("dry run");
     assert_eq!(dry.report.mode, "dry_run");
     assert_eq!(
-        dry.report.notes.heading_escaped, 5,
+        dry.report.notes.heading_escaped, 4,
         "the dry run counts the escaped records: {:?}",
         dry.report.notes
     );
@@ -1969,8 +1969,8 @@ fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() 
         outcome.report.created.edges
     );
     assert_eq!(
-        outcome.report.notes.heading_escaped, 5,
-        "bd-mark1, bd-mark2, the wisp, the gate record and the memory line: {:?}",
+        outcome.report.notes.heading_escaped, 4,
+        "bd-mark1, bd-mark2, the wisp and the memory line: {:?}",
         outcome.report.notes
     );
     assert_eq!(
@@ -2005,7 +2005,7 @@ fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() 
     assert_eq!(gate.len(), 1);
     assert_eq!(
         gate[0]["reason"],
-        "Gate with a marker line\n\nReview\n ## notes\ngate notes\n\nbd gate bd-gmark: await_type=human"
+        "Gate with a marker line\n\nReview\n## notes\ngate notes\n\nbd gate bd-gmark: await_type=human"
     );
     let memory = map
         .get(&("memory".to_string(), "bd-design-note".to_string()))
@@ -2038,7 +2038,7 @@ fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() 
     assert_eq!(notes.status, CheckStatus::Ok, "{notes:?}");
 
     // A second run creates nothing, leaves every file as it was and counts no
-    // escaped record: the escaped memory text and gate reason are the ones a
+    // escaped record: the escaped body text, comment and memory are what a
     // re-run compares against.
     let before = read_tree(&data);
     let again = convert_from_bd(&request(

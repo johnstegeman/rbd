@@ -721,15 +721,17 @@ impl OpenFailure {
     }
 }
 
-/// Classify a failed store open: a `malformed` relate failure is a note parse
-/// failure (whose message usually names the note), a lock is `Busy`, anything
-/// else is another open failure.
+/// Classify a failed store open: a `malformed` relate failure and a relate
+/// body refusal (`Error::Validation`, ADR 0023) are note parse failures (whose
+/// message usually names the note), a lock is `Busy`, anything else is another
+/// open failure.
 fn classify_open_failure(err: &Error) -> OpenFailure {
     match err {
         Error::Busy(_) => OpenFailure::Locked,
         Error::Unexpected(message) if message.contains("malformed") => {
             OpenFailure::Parse(message.clone())
         }
+        Error::Validation(message) => OpenFailure::Parse(message.clone()),
         _ => OpenFailure::Other,
     }
 }
@@ -847,12 +849,7 @@ fn open_read_only_check(data: &Path) -> (Check, Option<Store>, Option<OpenFailur
 /// Delete the relate cache (`.relate/`) and rebuild it from the notes by a
 /// writable open; no note file is touched.
 fn rebuild_sidecar(data: &Path, deadline: &LockDeadline) -> Result<()> {
-    let sidecar = data.join(".relate");
-    if sidecar.is_dir() {
-        std::fs::remove_dir_all(&sidecar).map_err(|err| {
-            Error::Unexpected(format!("cannot remove {}: {err}", sidecar.display()))
-        })?;
-    }
+    crate::store::discard_relate_cache(data)?;
     let store = open_within(data, OpenMode::Writable, deadline)?;
     store.close()?;
     Ok(())
