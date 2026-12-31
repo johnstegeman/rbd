@@ -10,12 +10,13 @@ use std::sync::Arc;
 use relate::{Connection, QueryResult, Value};
 use serde::Serialize;
 
+use crate::body::escape_body_text;
 use crate::comments::Comment;
 use crate::error::{Error, Result};
 use crate::ids::{
     child_id, generate_id, hash_part, id_shape_reason, random_nonce, structural_shape_reason,
 };
-use crate::store::map_relate_error;
+use crate::store::{map_relate_error, BODY_PROPERTY_NAMES};
 
 /// Every issue status the data model knows (section 4). `blocked` is kept for
 /// notes that carry it; `update --status` accepts only the settable ones.
@@ -565,7 +566,13 @@ pub(crate) fn create_note(conn: &mut Connection, note: &NewNote<'_>) -> Result<(
     for (key, value, assignment) in sections {
         if let Some(value) = value {
             props.push(assignment);
-            bound.insert(key.to_string(), text(value));
+            // ADR 0023: every write of a body property escapes its marker
+            // lines. `external_ref` is frontmatter, not body, and stays as
+            // given.
+            let escaped = BODY_PROPERTY_NAMES
+                .contains(&key)
+                .then(|| escape_body_text(value));
+            bound.insert(key.to_string(), text(escaped.as_deref().unwrap_or(value)));
         }
     }
     if !note.labels.is_empty() {

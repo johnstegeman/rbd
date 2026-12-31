@@ -1,7 +1,17 @@
 //! ADR 0023: body text carrying a section-marker heading is escaped with one
-//! leading space on write. The escape table.
+//! leading space on write. The escape table, and the store drift table that
+//! proves relate agrees with the predicate line by line.
 
-use rbd_core::escape_body_text;
+mod common;
+
+use common::temp_data;
+use rbd_core::{
+    create_issue, escape_body_text, export_lines, show_issue, with_store_read, with_store_write,
+    NewIssue,
+};
+
+/// The timestamp every write in this file carries.
+const NOW: &str = "2026-12-22T17:52:01.123Z";
 
 /// The escape table: every line that relate reads as a body-section marker
 /// gets one leading space, and nothing else changes. The rows after the
@@ -54,5 +64,161 @@ fn escape_table() {
         let got = escape_body_text(input);
         assert_eq!(got, *want, "input {input:?}");
         assert_eq!(escape_body_text(&got), got, "idempotent for {input:?}");
+    }
+}
+
+#[test]
+fn marker_lines_are_escaped_into_the_store_and_read_back_with_the_space() {
+    let data = temp_data("markers-store");
+    let id = with_store_write(&data, |conn| {
+        create_issue(
+            conn,
+            &NewIssue {
+                title: "markers".to_string(),
+                // A marker as the value's FIRST line: relate cannot hold a
+                // value with outer whitespace in the body, so the escaped
+                // value is stored as a frontmatter property instead of the
+                // bare body, and reads back identically either way.
+                description: Some("## Acceptance criteria\nbody".to_string()),
+                design: Some("d\n## Design decisions\nx".to_string()),
+                acceptance: Some("## notes\ny".to_string()),
+                notes: Some("## NOTES\tcol\n## notebook\nend".to_string()),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            NOW,
+        )
+    })
+    .expect("create with marker lines")
+    .id;
+    let shown =
+        with_store_read(&data, |conn| show_issue(conn, &id, false)).expect("reopen and show");
+    assert_eq!(
+        shown.description.as_deref(),
+        Some(" ## Acceptance criteria\nbody")
+    );
+    assert_eq!(shown.design.as_deref(), Some("d\n ## Design decisions\nx"));
+    assert_eq!(shown.acceptance.as_deref(), Some(" ## notes\ny"));
+    assert_eq!(
+        shown.notes.as_deref(),
+        Some(" ## NOTES\tcol\n## notebook\nend")
+    );
+}
+
+/// Every row of the escape table, written as an issue description and read
+/// back through `show` and `export`: the stored text is the escaped text, and
+/// no reader undoes the space (ADR 0023, one-way).
+///
+/// A row whose first line is a marker is escaped to start with a space, and
+/// relate cannot hold a value with outer whitespace in the body — it stores
+/// that property as frontmatter instead of the bare body — so the storage
+/// form differs while the text, `show` and `export` read back identically.
+#[test]
+fn every_escape_table_variant_round_trips_as_a_description() {
+    let data = temp_data("markers-table");
+    let inputs: Vec<&str> = TABLE
+        .iter()
+        .map(|(input, _)| *input)
+        .filter(|input| !input.is_empty())
+        .collect();
+    let ids = with_store_write(&data, |conn| {
+        let mut ids = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let digest = create_issue(
+                conn,
+                &NewIssue {
+                    title: format!("variant {input:?}"),
+                    description: Some(input.to_string()),
+                    ..NewIssue::default()
+                },
+                "rbd",
+                "tester",
+                NOW,
+            )?;
+            ids.push(digest.id);
+        }
+        Ok(ids)
+    })
+    .expect("create one issue per table variant");
+    let (shown, exported) = with_store_read(&data, |conn| {
+        let mut shown = Vec::with_capacity(ids.len());
+        for id in &ids {
+            shown.push(show_issue(conn, id, false)?);
+        }
+        let exported = export_lines(conn, false)?;
+        Ok((shown, exported))
+    })
+    .expect("reopen, show and export");
+    for (input, (id, issue)) in inputs.iter().zip(ids.iter().zip(shown.iter())) {
+        // The escape table's right-hand side, recomputed through the function
+        // under test; the first test pins it to the literal expectations.
+        let want = escape_body_text(input);
+        assert_eq!(
+            issue.description.as_deref(),
+            Some(want.as_str()),
+            "show {id} for {input:?}"
+        );
+        // The exported line reads the same stored text: no reader undoes the
+        // escape (ADR 0023, one-way).
+        let line = exported
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("an export line is JSON")
+            })
+            .find(|value| value["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("no export line for {id}"));
+        assert_eq!(
+            line["description"].as_str(),
+            Some(want.as_str()),
+            "export {id} for {input:?}"
+        );
+    }
+}
+
+/// The negative half of the drift proof: a row the escape leaves alone must
+/// be accepted by relate as it stands and read back unchanged. Without it an
+/// over-eager predicate — one that escaped a line relate never re-splits —
+/// would still pass the round-trip test above, since relate accepts an
+/// escaped line too.
+#[test]
+fn relate_stores_a_non_marker_line_unescaped() {
+    let data = temp_data("markers-non-marker");
+    let cases: Vec<&str> = TABLE
+        .iter()
+        .filter(|(input, want)| !input.is_empty() && input == want)
+        .map(|(input, _)| *input)
+        .collect();
+    assert!(
+        !cases.is_empty(),
+        "the table has rows the escape leaves alone"
+    );
+    let ids = with_store_write(&data, |conn| {
+        let mut ids = Vec::with_capacity(cases.len());
+        for input in &cases {
+            let digest = create_issue(
+                conn,
+                &NewIssue {
+                    title: format!("non-marker {input:?}"),
+                    description: Some(input.to_string()),
+                    ..NewIssue::default()
+                },
+                "rbd",
+                "tester",
+                NOW,
+            )?;
+            ids.push(digest.id);
+        }
+        Ok(ids)
+    })
+    .expect("create one issue per non-marker variant");
+    for (input, id) in cases.iter().zip(ids.iter()) {
+        let issue = with_store_read(&data, |conn| show_issue(conn, id, false))
+            .unwrap_or_else(|err| panic!("show {id} for {input:?}: {err}"));
+        assert_eq!(
+            issue.description.as_deref(),
+            Some(*input),
+            "relate kept {input:?} unchanged"
+        );
     }
 }
