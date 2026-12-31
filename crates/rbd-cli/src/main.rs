@@ -2034,16 +2034,6 @@ fn read_text(arg: &str) -> Result<String, Error> {
     Ok(text)
 }
 
-/// The first line of `text`, at most `limit` characters.
-fn first_line(text: &str, limit: usize) -> String {
-    text.lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(limit)
-        .collect()
-}
-
 /// `rbd merge-driver`: git calls it as `rbd merge-driver %O %A %B %P`. It
 /// prints nothing on success; any failure exits 6 naming the note and leaves
 /// `%A` untouched (design 2.6), so git leaves the path unmerged.
@@ -2313,7 +2303,7 @@ fn print_gate(gate: &Gate) {
         line.push_str(&format!(" await_id={quoted}"));
     }
     if let Some(reason) = &gate.reason {
-        line.push_str(&format!(": {}", first_line(reason, 80)));
+        line.push_str(&format!(": {}", text::memories::first_line(reason, 80)));
     }
     println!("{line}");
 }

@@ -203,6 +203,11 @@ fn track_sgr(active: &mut Vec<String>, sequence: &str) {
 
 /// Cut `text` to at most `width` display cells, ending it with `…`; text that
 /// already fits comes back unchanged.
+///
+/// Precondition: `text` is plain. The `…` is appended without closing an open
+/// SGR span, so a styled string would leave its colour running past the
+/// ellipsis; callers truncate the plain text first and style afterwards (as
+/// `list.rs` does through its pieces).
 pub fn truncate(text: &str, width: usize) -> String {
     if display_width(text) <= width {
         return text.to_string();

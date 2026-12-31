@@ -274,13 +274,28 @@ impl Seeded {
 
 /// Compare `actual` with `tests/golden/text/<name>`, or rewrite the golden
 /// when `RBD_BLESS_GOLDEN` is set.
-fn snapshot(name: &str, actual: &str, normalise: &[(String, String)]) {
+///
+/// `pins` names the placeholders this snapshot's normalisation must actually
+/// have produced: a replacement that never fired (the command stopped printing
+/// that id or timestamp) fails here instead of letting a golden pass without
+/// the datum. The remaining placeholders are legitimately absent from a given
+/// snapshot: `stats`, `doctor` and `memories` print no run-specific string at
+/// all, `comment_list` carries only the comment stamp, `ready_mol` only the
+/// molecule id, and each `show` prints only the ids it links to.
+fn snapshot(name: &str, actual: &str, normalise: &[(String, String)], pins: &[&str]) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/golden/text")
         .join(name);
     let mut text = actual.to_string();
     for (from, to) in normalise {
         text = text.replace(from.as_str(), to.as_str());
+    }
+    for pin in pins {
+        assert!(
+            text.contains(pin),
+            "snapshot {name} is missing {pin}: the command no longer prints the datum it \
+             stands for (a normalise replacement that never fired)"
+        );
     }
     if std::env::var_os("RBD_BLESS_GOLDEN").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -296,21 +311,43 @@ fn snapshot(name: &str, actual: &str, normalise: &[(String, String)]) {
 fn show_snapshot() {
     let seeded = Seeded::new("show");
     let actual = seeded.project.run(&["show", &seeded.a]);
-    snapshot("show.txt", &actual, &seeded.normalise());
+    snapshot(
+        "show.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<C>", "@created_at@", "@updated_at@"],
+    );
 }
 
 #[test]
 fn show_comments_snapshot() {
     let seeded = Seeded::new("show-comments");
     let actual = seeded.project.run(&["show", &seeded.a, "--comments"]);
-    snapshot("show_comments.txt", &actual, &seeded.normalise());
+    snapshot(
+        "show_comments.txt",
+        &actual,
+        &seeded.normalise(),
+        &[
+            "<A>",
+            "<B>",
+            "<C>",
+            "@created_at@",
+            "@updated_at@",
+            "@comment_created_at@",
+        ],
+    );
 }
 
 #[test]
 fn comment_list_snapshot() {
     let seeded = Seeded::new("comment-list");
     let actual = seeded.project.run(&["comment", "list", &seeded.a]);
-    snapshot("comment_list.txt", &actual, &seeded.normalise());
+    snapshot(
+        "comment_list.txt",
+        &actual,
+        &seeded.normalise(),
+        &["@comment_created_at@"],
+    );
 }
 
 /// `--color=always` on a pipe: glyphs and SGR bytes, no wrapping and no
@@ -319,7 +356,12 @@ fn comment_list_snapshot() {
 fn show_styled_snapshot() {
     let seeded = Seeded::new("show-styled");
     let actual = seeded.project.run(&["--color=always", "show", &seeded.a]);
-    snapshot("show_styled.txt", &actual, &seeded.normalise());
+    snapshot(
+        "show_styled.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<C>", "@created_at@", "@updated_at@"],
+    );
 }
 
 /// Issue B: blocked by A and held by a pending gate, so the snapshot pins the
@@ -328,7 +370,12 @@ fn show_styled_snapshot() {
 fn show_gated_issue_snapshot() {
     let seeded = Seeded::new("show-gated");
     let actual = seeded.project.run(&["show", &seeded.b, "--comments"]);
-    snapshot("show_gate.txt", &actual, &seeded.normalise());
+    snapshot(
+        "show_gate.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<GATE>", "@b_created_at@"],
+    );
 }
 
 /// The piped list rows: A with labels, B blocked and gated, C, the closed D,
@@ -337,7 +384,12 @@ fn show_gated_issue_snapshot() {
 fn list_snapshot() {
     let seeded = Seeded::new("list");
     let actual = seeded.project.run(&["list", "--all", "--include-wisps"]);
-    snapshot("list.txt", &actual, &seeded.normalise());
+    snapshot(
+        "list.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<C>", "<D>", "<W>", "<MOL>"],
+    );
 }
 
 /// The piped ready rows: the ready issues and the molecule's first step.
@@ -345,7 +397,12 @@ fn list_snapshot() {
 fn ready_snapshot() {
     let seeded = Seeded::new("ready");
     let actual = seeded.project.run(&["ready"]);
-    snapshot("ready.txt", &actual, &seeded.normalise());
+    snapshot(
+        "ready.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<C>", "<MOL>"],
+    );
 }
 
 /// `ready --mol`: the molecule header line above its ready steps.
@@ -353,7 +410,7 @@ fn ready_snapshot() {
 fn ready_mol_snapshot() {
     let seeded = Seeded::new("ready-mol");
     let actual = seeded.project.run(&["ready", "--mol", &seeded.mol]);
-    snapshot("ready_mol.txt", &actual, &seeded.normalise());
+    snapshot("ready_mol.txt", &actual, &seeded.normalise(), &["<MOL>"]);
 }
 
 /// The piped blocked rows with their reasons: B (a blocker and a gate, so
@@ -362,7 +419,12 @@ fn ready_mol_snapshot() {
 fn blocked_snapshot() {
     let seeded = Seeded::new("blocked");
     let actual = seeded.project.run(&["blocked"]);
-    snapshot("blocked.txt", &actual, &seeded.normalise());
+    snapshot(
+        "blocked.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<GATE>", "<MOL>"],
+    );
 }
 
 /// `--color=always` on a pipe: the glyphs and SGR bytes of one list row set
@@ -373,7 +435,12 @@ fn list_styled_snapshot() {
     let actual = seeded
         .project
         .run(&["--color=always", "list", "--all", "--include-wisps"]);
-    snapshot("list_styled.txt", &actual, &seeded.normalise());
+    snapshot(
+        "list_styled.txt",
+        &actual,
+        &seeded.normalise(),
+        &["<A>", "<B>", "<C>", "<D>", "<W>", "<MOL>"],
+    );
 }
 
 /// The piped `memories` lines: one `key: first line` line per memory, newest
@@ -382,7 +449,7 @@ fn list_styled_snapshot() {
 fn memories_snapshot() {
     let seeded = Seeded::new("memories");
     let actual = seeded.project.run(&["memories"]);
-    snapshot("memories.txt", &actual, &seeded.normalise());
+    snapshot("memories.txt", &actual, &seeded.normalise(), &[]);
 }
 
 /// The piped `doctor` report on the seeded store: one plain check line per
@@ -391,7 +458,7 @@ fn memories_snapshot() {
 fn doctor_snapshot() {
     let seeded = Seeded::new("doctor");
     let actual = seeded.project.run(&["doctor"]);
-    snapshot("doctor.txt", &actual, &seeded.normalise());
+    snapshot("doctor.txt", &actual, &seeded.normalise(), &[]);
 }
 
 /// The piped `stats` lines: today's one `key: value` line per top-level field.
@@ -399,5 +466,5 @@ fn doctor_snapshot() {
 fn stats_snapshot() {
     let seeded = Seeded::new("stats");
     let actual = seeded.project.run(&["stats"]);
-    snapshot("stats.txt", &actual, &seeded.normalise());
+    snapshot("stats.txt", &actual, &seeded.normalise(), &[]);
 }

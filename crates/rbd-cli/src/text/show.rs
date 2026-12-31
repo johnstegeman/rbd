@@ -800,6 +800,25 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(rows, ["  closed rbd-bbb Blocker", "  missing rbd-ccc"]);
+
+        // Piped, the stored bytes pass through verbatim, ESC included.
+        let piped = Capabilities {
+            color: false,
+            glyphs: false,
+            width: None,
+            markdown: false,
+        };
+        let piped_rows: Vec<String> = render(&it, &targets, 0, &piped)
+            .into_iter()
+            .filter(|line| line.starts_with("  ") && line != "  (none)")
+            .collect();
+        assert_eq!(
+            piped_rows,
+            [
+                "  closed rbd-b\u{0007}bb Blocker",
+                "  missing rbd-c\u{001b}cc",
+            ]
+        );
     }
 
     #[test]

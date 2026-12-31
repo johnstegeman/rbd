@@ -72,9 +72,6 @@ fn render_row_within(digest: &Digest, state: State, caps: &Capabilities, extra: 
 /// One `blocked` row: the row plus its reasons, as today's datum set. The
 /// reasons are measured first and their width is reserved, so trimming the
 /// row still leaves the finished line within the terminal width.
-/// One `blocked` row: the row plus its reasons, as today's datum set. The
-/// reasons are measured first and their width is reserved, so trimming the
-/// row still leaves the finished line within the terminal width.
 ///
 /// Unlike a digest, a `blocked` entry's state comes from the reasons
 /// `blocked_issues` returned: `blocked_by` holds only direct blockers, direct
@@ -326,7 +323,6 @@ mod tests {
         // The suffix width is reserved before trimming: the finished line fits.
         let narrow = render_blocked_row(&issue, &term(60));
         assert!(display_width(&narrow) <= 60, "{narrow}");
-        assert!(narrow.ends_with(" (blocker: rbd-cc11)"), "{narrow}");
         assert!(narrow.ends_with(" (blocker: rbd-cc11)"), "{narrow}");
     }
 

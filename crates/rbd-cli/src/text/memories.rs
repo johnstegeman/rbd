@@ -34,8 +34,9 @@ pub fn render(items: &[Memory], caps: &Capabilities) -> Vec<String> {
     lines
 }
 
-/// The first line of `text`, at most `limit` characters.
-fn first_line(text: &str, limit: usize) -> String {
+/// The first line of `text`, at most `limit` characters. Shared with the
+/// plain-text `print_gate` line in `main.rs`.
+pub(crate) fn first_line(text: &str, limit: usize) -> String {
     text.lines()
         .next()
         .unwrap_or("")
