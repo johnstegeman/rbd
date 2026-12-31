@@ -61,3 +61,47 @@ fn is_marker_line(line: &str) -> bool {
     let folded: String = marker.to_lowercase().nfc().collect();
     BODY_PROPERTY_NAMES.iter().any(|name| *name == folded)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The predicate table, kept beside the predicate it pins: every row is a
+    /// line relate 1.7.0's markdown codec reads as a body-section boundary or
+    /// does not. `tests/body_markers.rs` then proves the same rows against a
+    /// real store.
+    #[test]
+    fn marker_line_recognition_matches_the_codec() {
+        for line in [
+            "## Acceptance criteria",
+            "## Acceptance",
+            "## acceptance",
+            "## NOTES",
+            "## Notes Title of the notes",
+            "## notes   ",
+            "## description",
+            "## design",
+        ] {
+            assert!(is_marker_line(line), "{line:?} should be a marker line");
+        }
+        for line in [
+            "### Acceptance",
+            "## notebook",
+            " ## acceptance",
+            "##acceptance",
+            "##  notes",
+            "##",
+            "## ",
+            "text ## notes",
+        ] {
+            assert!(
+                !is_marker_line(line),
+                "{line:?} should not be a marker line"
+            );
+        }
+        // The predicate is `trim_end`-based, as the codec's is: a line read
+        // with its newline still attached is the same marker.
+        assert!(is_marker_line("## notes\n"));
+        assert!(is_marker_line("## notes\r\n"));
+    }
+}

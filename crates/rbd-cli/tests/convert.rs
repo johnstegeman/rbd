@@ -318,9 +318,9 @@ fn json_output_is_the_report_object() {
 #[test]
 fn the_report_counts_neutralised_body_marker_lines() {
     // The markers fixture: bd-mark1 (description and comment), bd-mark2, the
-    // wisp, the gate record and the memory line carry body-section marker
-    // lines, so the text `notes:` line ends in `heading_escaped=5` and the
-    // JSON report carries the same figure.
+    // wisp and the memory line carry body-section marker lines, so the text
+    // `notes:` line ends in `heading_escaped=4` and the JSON report carries
+    // the same figure. The gate reason is frontmatter and stays unescaped.
     let fixture = fixture_arg("markers.jsonl");
     let (f, cwd) = store("convert-markers-text");
     let run = run_as(&f, &cwd, &["convert-from-bd", "--from", &fixture], ACTOR_A);
@@ -332,7 +332,7 @@ fn the_report_counts_neutralised_body_marker_lines() {
         .unwrap_or_else(|| panic!("no notes line: {:?}", run.stdout));
     assert_eq!(
         notes,
-        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=5",
+        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=4",
         "{:?}",
         run.stdout
     );
@@ -364,7 +364,7 @@ fn the_report_counts_neutralised_body_marker_lines() {
     let envelope = json_run.json();
     assert_eq!(
         envelope["data"]["notes"]["heading_escaped"],
-        json!(5),
+        json!(4),
         "{envelope}"
     );
 }
