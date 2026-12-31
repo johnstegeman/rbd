@@ -15,21 +15,15 @@ jobs:
   # macOS arm64 capacity on GitHub-hosted runners is scarce, and two queued
   # macOS jobs contend for the same pool.
   macos:
-    # GitHub's arm64 macOS pool is often at capacity. The Intel runner builds
-    # both darwin targets (x86_64 natively, aarch64 cross-compiled).
-    runs-on: macos-15-intel
+    # mr-boxington publishes no macOS x64 binary, so this job runs on arm64 and
+    # builds both darwin targets (aarch64 natively, x86_64 cross-compiled).
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-release-
+      # mbx (mr-boxington) restores target/ and the Cargo registry from the GitHub Actions cache;
+      # the rust tool's mr_boxington option in mise.toml runs every cargo command through it.
+      - uses: jdx/mr-boxington-action@v1
       - run: cargo fetch --locked
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: mise run dist -- --target aarch64-apple-darwin
@@ -45,15 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-release-
+      # mbx (mr-boxington) restores target/ and the Cargo registry from the GitHub Actions cache;
+      # the rust tool's mr_boxington option in mise.toml runs every cargo command through it.
+      - uses: jdx/mr-boxington-action@v1
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - run: cargo fetch --locked
       - run: rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
@@ -72,15 +60,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-release-
+      # mbx (mr-boxington) restores target/ and the Cargo registry from the GitHub Actions cache;
+      # the rust tool's mr_boxington option in mise.toml runs every cargo command through it.
+      - uses: jdx/mr-boxington-action@v1
       - run: cargo fetch --locked
       - run: rustup target add x86_64-pc-windows-msvc
       - run: mise run dist -- --target x86_64-pc-windows-msvc

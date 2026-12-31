@@ -2,7 +2,10 @@ min_version = "2026.10.4"
 
 [tools]
 # The toolchain relate 1.99 MSRV needs, pinned exactly; mise.lock carries the checksums.
-rust = "1.100.1"
+# mr_boxington makes mise run cargo through mbx (native mise integration, mise >= 2026.9.2).
+rust = { version = "1.100.1", mr_boxington = true }
+# Compiler action cache (mr-boxington); the rust tool's mr_boxington option drives it.
+mr-boxington = "latest"
 # Test runner: runs test binaries in parallel (cargo test runs them one by one).
 "cargo:cargo-nextest" = "0.9.154"
 
