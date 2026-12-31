@@ -72,10 +72,10 @@ fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
     prefix_store(tag, "bd")
 }
 
-/// A store created by `rbd init --prefix bd --local` inside a fresh temp root:
-/// `doctor` needs the whole store directory (git work tree, lock file, config
-/// and ontology). The returned guard removes the temp root.
-fn initialised_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
+/// A store created by `rbd init --prefix <prefix> --local` inside a fresh temp
+/// root: `doctor` needs the whole store directory (git work tree, lock file,
+/// config and ontology). The returned guard removes the temp root.
+fn initialised_store(tag: &str, prefix: &str) -> (PathBuf, PathBuf, TempRoot) {
     let root = std::env::temp_dir().join(format!("rbd-convert-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let project = root.join("project");
@@ -84,11 +84,11 @@ fn initialised_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
         cwd: project,
         dir_flag: None,
         env_dir: None,
-        prefix: Some("bd".to_string()),
+        prefix: Some(prefix.to_string()),
         remote: None,
         local: true,
     })
-    .expect("init a bd-prefix store");
+    .unwrap_or_else(|error| panic!("init a {prefix}-prefix store: {error:?}"));
     let guard = TempRoot(root);
     (outcome.store, outcome.data, guard)
 }
@@ -168,13 +168,15 @@ fn read_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// The store's note files (everything under `dir` except relate's `.relate*`
-/// sidecar files), relative to `dir`, with their bytes.
+/// sidecar files and `.git`), relative to `dir`, with their bytes.
 fn note_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     read_tree(dir)
         .into_iter()
         .filter(|(rel, _)| {
-            !rel.components()
-                .any(|part| part.as_os_str().to_string_lossy().starts_with(".relate"))
+            !rel.components().any(|part| {
+                let part = part.as_os_str().to_string_lossy();
+                part.starts_with(".relate") || part == ".git"
+            })
         })
         .collect()
 }
@@ -755,7 +757,7 @@ fn an_existing_store_issue_stays_untouched_and_new_edges_to_it_convert() {
 
 #[test]
 fn a_dotted_child_without_a_parent_edge_validates_and_accepts_dep_add() {
-    let (store, data, _root) = initialised_store("dotted-child");
+    let (store, data, _root) = initialised_store("dotted-child", "bd");
     let lines = concat!(
         r#"{"_type":"issue","id":"bd-plx","title":"Parent issue","status":"open","priority":2,"issue_type":"task","created_at":"2026-12-28T18:58:00Z","updated_at":"2026-12-28T18:58:00Z","created_by":"jstegeman"}"#,
         "\n",
@@ -1116,7 +1118,7 @@ fn doctor_reports_no_errors_after_conversion() {
     // The real bd export fixture (captured from a scratch bd store) converts
     // with no bad_id problems, doctor reports no errors, and validation on the
     // converted store appends no bad_id record.
-    let (store, data, _root) = initialised_store("real-fixture");
+    let (store, data, _root) = initialised_store("real-fixture", "bd");
     let outcome = convert_from_bd(&request(
         &data,
         ConvertInput::File(real_fixture_path()),
@@ -1290,7 +1292,7 @@ fn converted_molecule_works_end_to_end() {
     // The open molecule root `bd-mol-1a2b` (minted) with its steps, a gated
     // step, a kept plain-id step, deeper descendants, a closed root, a template
     // root and a skipped swarm molecule.
-    let (store, data, _root) = initialised_store("molecules-e2e");
+    let (store, data, _root) = initialised_store("molecules-e2e", "bd");
     let outcome = convert_from_bd(&request(
         &data,
         ConvertInput::File(fixture("molecules.jsonl")),
@@ -1432,8 +1434,8 @@ fn converted_molecule_works_end_to_end() {
 
 #[test]
 fn two_conversions_of_one_export_are_identical() {
-    let (_store_a, data_a, _root_a) = prefix_store("dashed-a", "pi-rex");
-    let (_store_b, data_b, _root_b) = prefix_store("dashed-b", "pi-rex");
+    let (store_a, data_a, _root_a) = initialised_store("dashed-a", "pi-rex");
+    let (_store_b, data_b, _root_b) = initialised_store("dashed-b", "pi-rex");
     let a = convert_from_bd(&request_with_prefix(
         "pi-rex",
         &data_a,
@@ -1511,6 +1513,18 @@ fn two_conversions_of_one_export_are_identical() {
         },
         "{:?}",
         a.report.minted
+    );
+
+    // doctor and validate are clean for the dashed prefix too.
+    let report = doctor(&store_a, &DoctorOptions::default(), ACTOR, NOW).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let records = with_store_write(&data_a, |conn| {
+        validate_store(conn, &data_a, "pi-rex", ACTOR, NOW, &BTreeSet::new())
+    })
+    .expect("validate the converted store");
+    assert!(
+        records.is_empty(),
+        "a converted pi-rex store validates clean: {records:?}"
     );
 }
 
@@ -1705,7 +1719,7 @@ fn typed_gates_metadata_types_and_dashed_prefix_convert() {
     }
 
     // --- dashed prefix (prefix `pi-rex`) ---
-    let (_store, data, _root) = prefix_store("dashed-typed", "pi-rex");
+    let (store, data, _root) = initialised_store("dashed-typed", "pi-rex");
     let outcome = convert_from_bd(&request_with_prefix(
         "pi-rex",
         &data,
@@ -1733,6 +1747,18 @@ fn typed_gates_metadata_types_and_dashed_prefix_convert() {
             "every converted id is a valid pi-rex Issue id: {id}"
         );
     }
+
+    // doctor and validate agree with the shape check for the dashed prefix.
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, NOW).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "pi-rex", ACTOR, NOW, &BTreeSet::new())
+    })
+    .expect("validate the converted store");
+    assert!(
+        records.is_empty(),
+        "a converted pi-rex store validates clean: {records:?}"
+    );
 }
 
 #[test]
@@ -1848,7 +1874,7 @@ fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() 
     // with its acceptance_criteria set, a comment, a wisp body, a gate reason
     // and a memory text carrying body-section marker lines, plus a record whose
     // headings are prose.
-    let (store, data, _root) = initialised_store("markers");
+    let (store, data, _root) = initialised_store("markers", "bd");
     let input = ConvertInput::File(fixture("markers.jsonl"));
 
     let dry = convert_from_bd(&request(&data, input, true, false)).expect("dry run");

@@ -145,7 +145,10 @@ All notable changes to rbd are recorded in this file. The format is based on
   it), and an id with any other prefix is still a `bad_id` preflight problem with the
   `rbd init --prefix` hint. The report gains `created.molecules`, `created.molecule_steps`,
   `minted` (`count` and `by_reason`), `gates.by_rbd_type`, `gates.degraded` and
-  `dropped.metadata_keys`, and a blocked run zeroes them.
+  `dropped.metadata_keys`, and a blocked run zeroes them. A body text carrying a line
+  relate's codec would read as a `## description`, `## design`, `## acceptance` or
+  `## notes` section heading gets one leading space (so the codec reads it as prose),
+  and the affected records count under `notes.heading_escaped`.
 ## [0.2.0] - 2026-12-29
 
 ### Added

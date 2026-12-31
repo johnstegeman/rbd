@@ -27,9 +27,9 @@ pub const UPDATABLE_STATUSES: &[&str] = &["open", "in_progress", "deferred"];
 
 /// Every issue type, in the documented order (ADR 0016, then `molecule` from
 /// ADR 0018). The CLI's `--type` filter, `update`, `wisp create` and the MCP
-/// schemas all read this one list. `convert-from-bd` keeps its own frozen
-/// five (`BD_KEPT_TYPES` in `crates/rbd-core/src/convert/mapping.rs`) so its
-/// output does not change when this list grows.
+/// schemas all read this one list, and `convert-from-bd` maps a bd type
+/// through it too (`convert::mapping::map_type`); `bd-type:<value>` carries
+/// only the types rbd lacks.
 pub const TYPES: &[&str] = &[
     "task", "bug", "feature", "epic", "chore", "decision", "spike", "story", "molecule",
 ];
