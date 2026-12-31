@@ -200,6 +200,7 @@ The `rbd` binary links the crates listed below statically, and every release arc
 | unicode-general-category | 1.1.0 | Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | unsafe-libyaml-norway | 0.2.15 | MIT |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
@@ -259,7 +260,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT OR Apache-2.0
 
-Applies to: ahash 0.8.17, base64 0.22.1, base64 0.23.1, bitflags 2.13.2, cfg-if 1.0.5, core-foundation-sys 0.8.7, crossbeam-utils 0.8.23, displaydoc 0.2.7, equivalent 1.0.3, errno 0.3.15, fraction 0.15.4, fs4 1.1.1, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.17.2, heapless 0.8.0, heck 0.5.0, idna 1.1.0, idna_adapter 1.2.2, indexmap 2.15.0, lazy_static 1.5.1, linux-raw-sys 0.12.1, lock_api 0.4.14, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, parking_lot_core 0.9.12, percent-encoding 2.3.2, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.7, scopeguard 1.2.0, smallvec 1.16.7, socket2 0.6.7, stable_deref_trait 1.2.1, unicode-normalization 0.1.26, uuid 1.29.3
+Applies to: ahash 0.8.17, base64 0.22.1, base64 0.23.1, bitflags 2.13.2, cfg-if 1.0.5, core-foundation-sys 0.8.7, crossbeam-utils 0.8.23, displaydoc 0.2.7, equivalent 1.0.3, errno 0.3.15, fraction 0.15.4, fs4 1.1.1, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.17.2, heapless 0.8.0, heck 0.5.0, idna 1.1.0, idna_adapter 1.2.2, indexmap 2.15.0, lazy_static 1.5.1, linux-raw-sys 0.12.1, lock_api 0.4.14, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, parking_lot_core 0.9.12, percent-encoding 2.3.2, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.7, scopeguard 1.2.0, smallvec 1.16.7, socket2 0.6.7, stable_deref_trait 1.2.1, unicode-normalization 0.1.26, unicode-width 0.2.3, uuid 1.29.3
 
                               Apache License
                         Version 2.0, January 2004
@@ -3252,7 +3253,7 @@ the following restrictions:
 
 ### MIT OR Apache-2.0
 
-Applies to: fs4 1.1.1, heck 0.5.0, unicode-normalization 0.1.26
+Applies to: fs4 1.1.1, heck 0.5.0, unicode-normalization 0.1.26, unicode-width 0.2.3
 
 Copyright (c) 2015 The Rust Project Developers
 

@@ -38,6 +38,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # rbd-r79c text output: terminal width probe. Pure Rust, MIT OR Apache-2.0.
 terminal_size = "0.4"
+# rbd-r79c text output: display width of stored text and row fields. Pure Rust,
+# MIT OR Apache-2.0.
+unicode-width = "0.2"
 
 # Line tables keep test backtraces useful while cutting compile, link and
 # cached target/ size; full DWARF is the default for the dev/test profile.
