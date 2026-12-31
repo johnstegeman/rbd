@@ -28,9 +28,7 @@ use rbd_core::{
 };
 use text::{ColorChoice, Style};
 
-// The list renderers arrive in a later commit; until they call in, part of the
-// module's interface (`plain_word`, `display_width`, `truncate`, `Style::plain`
-// and the Windows console guard) is held only for them and its unit tests.
+// `Style::plain` is the plain capability set, held for the unit tests.
 #[allow(dead_code)]
 mod text;
 
@@ -1171,8 +1169,9 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for digest in &digests {
-            print_digest_line(digest);
+            println!("{}", text::list::render_row(digest, &style.caps));
         }
     }
     Ok(0)
@@ -1615,13 +1614,17 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
             println!("{}", Envelope::success(&ready).to_json());
         } else {
             // The text header: the molecule, then its `ready/total` counts,
-            // above the one digest line per ready step.
+            // above the one row per ready step.
+            let style = Style::detect(cli.color);
             println!(
                 "molecule: {} — {} · {}/{} ready",
-                ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
+                ready.molecule_id,
+                text::markdown::stored_for_output(&ready.molecule_title, &style.caps),
+                ready.ready_steps,
+                ready.total_steps
             );
             for digest in &ready.steps {
-                print_digest_line(digest);
+                println!("{}", text::list::render_row(digest, &style.caps));
             }
         }
         return Ok(0);
@@ -1630,8 +1633,9 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for digest in &digests {
-            print_digest_line(digest);
+            println!("{}", text::list::render_row(digest, &style.caps));
         }
     }
     Ok(0)
@@ -1644,14 +1648,9 @@ fn cmd_blocked(cli: &Cli) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&blocked).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for issue in &blocked {
-            // `blocked_issues` only returns issues with at least one reason.
-            let reasons: Vec<String> = issue
-                .reasons
-                .iter()
-                .map(|reason| format!("{}: {}", reason.kind, reason.id))
-                .collect();
-            println!("{} ({})", digest_line(&issue.digest), reasons.join(", "));
+            println!("{}", text::list::render_blocked_row(issue, &style.caps));
         }
     }
     Ok(0)
@@ -2191,7 +2190,8 @@ fn cmd_mcp(cli: &Cli) -> Result<u8, Error> {
     })
 }
 
-/// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
+/// The plain digest line `{id} {status} p{priority} {type} {title}`: today's
+/// text for `wisp list` and `stale`, which keep their own layout this pass.
 fn digest_line(digest: &Digest) -> String {
     format!(
         "{} {} p{} {} {}",
@@ -2199,7 +2199,7 @@ fn digest_line(digest: &Digest) -> String {
     )
 }
 
-/// Print one `list` digest line.
+/// Print one plain digest line (`wisp list`).
 fn print_digest_line(digest: &Digest) {
     println!("{}", digest_line(digest));
 }

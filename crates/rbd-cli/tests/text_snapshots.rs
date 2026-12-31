@@ -1,8 +1,9 @@
-//! Plain-text snapshots of `show`, `show --comments` and `comment list`
+//! Plain-text snapshots of `show`, `show --comments`, `comment list`, `list`,
+//! `ready`, `ready --mol` and `blocked`
 //! (`docs/superpowers/specs/2026-12-31-text-output-design.md` section 7),
 //! produced through the built binary with stdout piped and compared after
 //! normalising the store's temp path, the generated ids and the run's
-//! timestamps.
+//! timestamps. A styled `show` and `list` run pins the glyphs and SGR bytes.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -13,6 +14,21 @@ use serde_json::Value;
 /// snapshot pins that none of them is transformed.
 const DESCRIPTION: &str =
     "Some intro\n\n- first bullet\n- second bullet\n\n# Heading\n\nInline `code` here.";
+
+/// The two-step formula poured for the `ready --mol` and molecule rows: step
+/// one is ready, step two waits on it.
+const FORMULA: &str = r#"
+formula = "demo"
+
+[[steps]]
+id = "a"
+title = "First step"
+
+[[steps]]
+id = "b"
+title = "Second step"
+needs = ["a"]
+"#;
 
 /// The `Project` fixture of `crates/rbd-cli/tests/issues.rs`: a temporary
 /// store created by `rbd init --local`, driven through one directory.
@@ -84,6 +100,9 @@ struct Seeded {
     a: String,
     b: String,
     c: String,
+    d: String,
+    wisp: String,
+    mol: String,
     gate: String,
     created_at: String,
     updated_at: String,
@@ -144,6 +163,33 @@ impl Seeded {
             .run(&["--actor", "ada", "comment", "add", &a, "first comment"])
             .trim()
             .to_string();
+        // A closed issue, a wisp and a poured molecule, for the list rows.
+        let d = project
+            .run(&["--actor", "ada", "create", "Done already"])
+            .trim()
+            .to_string();
+        // An assignee on D, so the list rows pin the `@assignee` field too.
+        project.run(&["--actor", "ada", "update", &d, "--assignee", "ada"]);
+        project.run(&["--actor", "ada", "close", &d, "--reason", "done"]);
+        let wisp = project
+            .run(&["--actor", "ada", "wisp", "create", "Scratch idea"])
+            .trim()
+            .to_string();
+        let formula = project.root.join("demo.formula.toml");
+        std::fs::write(&formula, FORMULA).expect("write the formula");
+        let poured = project.json(&[
+            "--actor",
+            "ada",
+            "mol",
+            "pour",
+            "demo",
+            "--file",
+            formula.to_str().expect("formula path is UTF-8"),
+        ]);
+        let mol = poured["data"]["root"]
+            .as_str()
+            .expect("molecule root id")
+            .to_string();
 
         let shown = project.json(&["show", &a, "--comments"]);
         let data = &shown["data"];
@@ -169,6 +215,9 @@ impl Seeded {
             a,
             b,
             c,
+            d,
+            wisp,
+            mol,
             gate,
             comment,
         }
@@ -187,6 +236,9 @@ impl Seeded {
             (self.c.clone(), "<C>".to_string()),
             (self.gate.clone(), "<GATE>".to_string()),
             (self.comment.clone(), "<COMMENT>".to_string()),
+            (self.d.clone(), "<D>".to_string()),
+            (self.wisp.clone(), "<W>".to_string()),
+            (self.mol.clone(), "<MOL>".to_string()),
             (self.created_at.clone(), "@created_at@".to_string()),
             (self.updated_at.clone(), "@updated_at@".to_string()),
             (
@@ -258,4 +310,49 @@ fn show_gated_issue_snapshot() {
     let seeded = Seeded::new("show-gated");
     let actual = seeded.project.run(&["show", &seeded.b, "--comments"]);
     snapshot("show_gate.txt", &actual, &seeded.normalise());
+}
+
+/// The piped list rows: A with labels, B blocked and gated, C, the closed D,
+/// the wisp and the molecule's root and steps.
+#[test]
+fn list_snapshot() {
+    let seeded = Seeded::new("list");
+    let actual = seeded.project.run(&["list", "--all", "--include-wisps"]);
+    snapshot("list.txt", &actual, &seeded.normalise());
+}
+
+/// The piped ready rows: the ready issues and the molecule's first step.
+#[test]
+fn ready_snapshot() {
+    let seeded = Seeded::new("ready");
+    let actual = seeded.project.run(&["ready"]);
+    snapshot("ready.txt", &actual, &seeded.normalise());
+}
+
+/// `ready --mol`: the molecule header line above its ready steps.
+#[test]
+fn ready_mol_snapshot() {
+    let seeded = Seeded::new("ready-mol");
+    let actual = seeded.project.run(&["ready", "--mol", &seeded.mol]);
+    snapshot("ready_mol.txt", &actual, &seeded.normalise());
+}
+
+/// The piped blocked rows with their reasons: B (a blocker and a gate, so
+/// `gated`) and the molecule's second step (a blocker, so `blocked`).
+#[test]
+fn blocked_snapshot() {
+    let seeded = Seeded::new("blocked");
+    let actual = seeded.project.run(&["blocked"]);
+    snapshot("blocked.txt", &actual, &seeded.normalise());
+}
+
+/// `--color=always` on a pipe: the glyphs and SGR bytes of one list row set
+/// (no wrapping: a test cannot make stdout a terminal).
+#[test]
+fn list_styled_snapshot() {
+    let seeded = Seeded::new("list-styled");
+    let actual = seeded
+        .project
+        .run(&["--color=always", "list", "--all", "--include-wisps"]);
+    snapshot("list_styled.txt", &actual, &seeded.normalise());
 }

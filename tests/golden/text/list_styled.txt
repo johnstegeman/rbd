@@ -1,0 +1,8 @@
+○ <A> [P2] [bug] [alpha beta] - Fix the thing
+[38;2;89;194;255m⊘[0m <B> [P2] [task] - Depends on the fix
+○ <C> [P2] [task] - Child task
+[2m[38;2;108;118;128m✓ <D> [P2] [task] @ada - Done already[0m
+○ <W> [P2] [task] - Scratch idea
+○ <MOL> [P2] [molecule] - demo
+○ <MOL>.1 [P2] [task] [step:a] - First step
+[38;2;240;113;120m●[0m <MOL>.2 [P2] [task] [step:b] - Second step

@@ -1,0 +1,2 @@
+<B> gated p2 task Depends on the fix (blocker: <A>, gate: <GATE>)
+<MOL>.2 blocked p2 task [step:b] Second step (blocker: <MOL>.1)

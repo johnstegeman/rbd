@@ -123,7 +123,8 @@ fn mol_text_prints_a_header_then_the_ready_steps() {
         lines,
         vec![
             format!("molecule: {root} — demo · 1/3 ready"),
-            format!("{root}.1 open p2 task A"),
+            // A poured step carries its `step:<id>` label, printed piped.
+            format!("{root}.1 open p2 task [step:a] A"),
         ]
     );
 
@@ -137,7 +138,7 @@ fn mol_text_prints_a_header_then_the_ready_steps() {
         lines,
         vec![
             format!("molecule: {root} — demo · 1/3 ready"),
-            format!("{root}.2 open p2 task B"),
+            format!("{root}.2 open p2 task [step:b] B"),
         ]
     );
 }

@@ -1,0 +1,8 @@
+<A> open p2 bug [alpha beta] Fix the thing
+<B> gated p2 task Depends on the fix
+<C> open p2 task Child task
+<D> closed p2 task @ada Done already
+<W> open p2 task Scratch idea
+<MOL> open p2 molecule demo
+<MOL>.1 open p2 task [step:a] First step
+<MOL>.2 blocked p2 task [step:b] Second step

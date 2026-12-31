@@ -1,0 +1,259 @@
+//! List, ready and blocked rows (§3 of the text-output design).
+//!
+//! One row per digest: the terminal layout carries the derived-state glyph and
+//! colours, the plain layout spells the derived state as a word. Trimming to
+//! the terminal width drops labels, then assignee, then ellipsis-truncates the
+//! title; the id, priority and type are never dropped.
+
+use rbd_core::{BlockedIssue, Digest};
+
+use super::ansi::{code, paint, Role};
+use super::glyph::{glyph, plain_word, role_of, state_of_digest, State};
+use super::markdown::stored_for_output;
+use super::style::Capabilities;
+use super::width::{display_width, truncate};
+
+/// One `list` or `ready` row for a digest.
+pub fn render_row(digest: &Digest, caps: &Capabilities) -> String {
+    let state = state_of_digest(&digest.status, &digest.blocked_by);
+    let title = stored_for_output(&digest.title, caps);
+    let type_ = stored_for_output(&digest.type_, caps);
+    let assignee = digest
+        .assignee
+        .as_deref()
+        .map(|name| stored_for_output(name, caps));
+    let labels = labels_field(digest, caps);
+    let sep = if caps.glyphs { "- " } else { "" };
+
+    let mut keep_labels = labels.is_some();
+    let mut keep_assignee = assignee.is_some();
+    loop {
+        let mut pieces = prefix_pieces(
+            digest,
+            state,
+            caps,
+            &type_,
+            assignee.as_deref().filter(|_| keep_assignee),
+            labels.as_deref().filter(|_| keep_labels),
+        );
+        let title_piece = format!("{sep}{title}");
+        let full_width = display_width(&join_plain(&pieces)) + 1 + display_width(&title_piece);
+        if let Some(width) = caps.width {
+            if full_width > width {
+                if keep_labels {
+                    keep_labels = false;
+                    continue;
+                }
+                if keep_assignee {
+                    keep_assignee = false;
+                    continue;
+                }
+                // Id, priority and type are never dropped: when the prefix
+                // alone fills the row the title goes unpainted rather than
+                // pushing them out, and otherwise the title is ellipsised so
+                // the whole row fits.
+                let fixed = display_width(&join_plain(&pieces)) + 1 + display_width(sep);
+                let budget = width.saturating_sub(fixed);
+                if budget > 0 {
+                    pieces.push((format!("{sep}{}", truncate(&title, budget)), None));
+                }
+                return paint_row(&pieces, state, caps);
+            }
+        }
+        pieces.push((title_piece, None));
+        return paint_row(&pieces, state, caps);
+    }
+}
+
+/// One `blocked` row: the row plus its reasons, as today's datum set.
+pub fn render_blocked_row(issue: &BlockedIssue, caps: &Capabilities) -> String {
+    let row = render_row(&issue.digest, caps);
+    if issue.reasons.is_empty() {
+        return row;
+    }
+    let reasons: Vec<String> = issue
+        .reasons
+        .iter()
+        .map(|reason| {
+            format!(
+                "{}: {}",
+                stored_for_output(&reason.kind, caps),
+                stored_for_output(&reason.id, caps)
+            )
+        })
+        .collect();
+    format!("{} ({})", row, reasons.join(", "))
+}
+
+/// The `[labels]` field, space-separated inside the brackets, or `None` when
+/// the digest has no labels.
+fn labels_field(digest: &Digest, caps: &Capabilities) -> Option<String> {
+    if digest.labels.is_empty() {
+        return None;
+    }
+    let joined = digest
+        .labels
+        .iter()
+        .map(|label| stored_for_output(label, caps))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("[{joined}]"))
+}
+
+/// Every field before the title, each with its palette role when it has one.
+fn prefix_pieces(
+    digest: &Digest,
+    state: State,
+    caps: &Capabilities,
+    type_: &str,
+    assignee: Option<&str>,
+    labels: Option<&str>,
+) -> Vec<(String, Option<Role>)> {
+    let priority = digest.priority;
+    let mut pieces = Vec::new();
+    if caps.glyphs {
+        pieces.push((glyph(state).to_string(), role_of(state)));
+        pieces.push((digest.id.clone(), None));
+        pieces.push((format!("[P{priority}]"), None));
+        pieces.push((format!("[{type_}]"), None));
+    } else {
+        pieces.push((digest.id.clone(), None));
+        // Glyphs off: the state word is painted only where colour is on.
+        pieces.push((plain_word(state).to_string(), role_of(state)));
+        pieces.push((format!("p{priority}"), None));
+        pieces.push((type_.to_string(), None));
+    }
+    if let Some(assignee) = assignee {
+        pieces.push((format!("@{assignee}"), None));
+    }
+    if let Some(labels) = labels {
+        pieces.push((labels.to_string(), None));
+    }
+    pieces
+}
+
+/// The pieces joined with single spaces, unpainted.
+fn join_plain(pieces: &[(String, Option<Role>)]) -> String {
+    pieces
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Paint the pieces; a closed row on a terminal is dimmed and muted as a
+/// whole line.
+fn paint_row(pieces: &[(String, Option<Role>)], state: State, caps: &Capabilities) -> String {
+    if state == State::Closed && caps.color {
+        return format!(
+            "{}{}{}\x1b[0m",
+            code(Role::Dim),
+            code(Role::Muted),
+            join_plain(pieces)
+        );
+    }
+    pieces
+        .iter()
+        .map(|(text, role)| match *role {
+            Some(role) => paint(caps.color, role, text),
+            None => text.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbd_core::Digest;
+
+    fn digest(status: &str, blocked_by: &[&str]) -> Digest {
+        Digest {
+            id: "rbd-a1b2".into(),
+            title: "Fix the thing".into(),
+            status: status.into(),
+            priority: 2,
+            type_: "task".into(),
+            assignee: Some("ada".into()),
+            parent: None,
+            blocked_by: blocked_by.iter().map(|s| s.to_string()).collect(),
+            labels: vec!["alpha".into(), "beta".into()],
+            updated_at: "2026-12-31T09:15:00.000Z".into(),
+            wisp: false,
+        }
+    }
+    fn term(width: usize) -> Capabilities {
+        Capabilities {
+            color: true,
+            glyphs: true,
+            width: Some(width),
+            markdown: true,
+        }
+    }
+    fn pipe() -> Capabilities {
+        Capabilities {
+            color: false,
+            glyphs: false,
+            width: None,
+            markdown: false,
+        }
+    }
+
+    #[test]
+    fn plain_row_spells_the_derived_state() {
+        assert_eq!(
+            render_row(&digest("open", &[]), &pipe()),
+            "rbd-a1b2 open p2 task @ada [alpha beta] Fix the thing"
+        );
+        assert_eq!(
+            render_row(&digest("open", &["rbd-cc11"]), &pipe()),
+            "rbd-a1b2 blocked p2 task @ada [alpha beta] Fix the thing"
+        );
+        assert_eq!(
+            render_row(&digest("open", &["gate-12345678"]), &pipe()),
+            "rbd-a1b2 gated p2 task @ada [alpha beta] Fix the thing"
+        );
+        assert_eq!(
+            render_row(&digest("closed", &[]), &pipe()),
+            "rbd-a1b2 closed p2 task @ada [alpha beta] Fix the thing"
+        );
+    }
+    #[test]
+    fn terminal_row_carries_glyph_and_badge() {
+        let row = render_row(&digest("open", &[]), &term(100));
+        assert!(
+            row.starts_with("○ rbd-a1b2 [P2] [task] @ada [alpha beta] - Fix the thing"),
+            "{row}"
+        );
+    }
+    #[test]
+    fn narrow_rows_drop_labels_then_assignee_then_truncate_title() {
+        let labels_gone = render_row(&digest("open", &[]), &term(50));
+        assert!(
+            labels_gone.contains("[task]") && !labels_gone.contains("[alpha beta]"),
+            "{labels_gone}"
+        );
+        let assignee_gone = render_row(&digest("open", &[]), &term(40));
+        assert!(!assignee_gone.contains("@ada"), "{assignee_gone}");
+        let trimmed = render_row(&digest("open", &[]), &term(30));
+        assert!(trimmed.ends_with('…'), "{trimmed}");
+        assert!(
+            trimmed.contains("rbd-a1b2") && trimmed.contains("[P2]") && trimmed.contains("[task]"),
+            "{trimmed}"
+        );
+        assert!(display_width(&trimmed) <= 30, "{trimmed}");
+    }
+    #[test]
+    fn wide_title_is_truncated_on_display_cells() {
+        let mut d = digest("open", &[]);
+        d.title = "日本語のタイトル".into();
+        let row = render_row(&d, &term(30));
+        assert!(display_width(&row) <= 30, "{row}");
+    }
+    #[test]
+    fn closed_rows_are_dimmed() {
+        let row = render_row(&digest("closed", &[]), &term(100));
+        assert!(row.contains("\x1b[2m"), "{row}");
+        assert!(row.ends_with("\x1b[0m"), "{row}");
+    }
+}

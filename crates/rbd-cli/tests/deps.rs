@@ -371,10 +371,11 @@ fn ready_and_blocked_text_and_json() {
     assert!(ready_ids.contains(&a.as_str()), "{ready_json}");
     assert!(!ready_ids.contains(&b.as_str()), "{ready_json}");
 
+    // Piped text spells the derived state: B is open but blocked by A.
     let blocked_text = project.text(&["blocked"]);
     assert_eq!(
         blocked_text,
-        format!("{b} open p2 task Beta (blocker: {a})\n")
+        format!("{b} blocked p2 task Beta (blocker: {a})\n")
     );
 
     let blocked_json = project.ok_json(&["blocked"]);
