@@ -6,6 +6,7 @@
 //! prints as stored.
 
 use super::ansi::{paint, Role};
+use super::style::Capabilities;
 
 /// The logical lines of stored text. With `markdown: false` the stored text is
 /// returned verbatim; with `markdown: true` the §1.6 subset is applied:
@@ -44,7 +45,18 @@ pub fn strip_controls(text: &str) -> String {
         .filter(|&c| !(c.is_control() && c != '\n' && c != '\t'))
         .collect()
 }
-
+/// The stored text as a renderer prints it: dropped of ESC and other C0
+/// controls when it can reach a terminal or a styled output (§1.6), and the
+/// stored bytes untouched on the plain piped path. A terminal is
+/// `caps.width.is_some()` (§1.1 rule 4), so a `NO_COLOR` terminal still has
+/// the controls dropped and a pipe never does.
+pub fn stored_for_output(text: &str, caps: &Capabilities) -> String {
+    if caps.width.is_some() || caps.color {
+        strip_controls(text)
+    } else {
+        text.to_string()
+    }
+}
 /// The remainder of a column-0 `#`..`######` + space heading line.
 fn heading(line: &str) -> Option<&str> {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
@@ -169,5 +181,30 @@ mod tests {
     #[test]
     fn control_characters_are_stripped() {
         assert_eq!(strip_controls("a\x1b[31mb\x07c\td\ne"), "a[31mbc\td\ne");
+    }
+
+    #[test]
+    fn stored_for_output_drops_controls_only_where_they_could_reach_a_terminal() {
+        let piped = Capabilities {
+            color: false,
+            glyphs: false,
+            width: None,
+            markdown: false,
+        };
+        let terminal = Capabilities {
+            color: false,
+            glyphs: false,
+            width: Some(80),
+            markdown: false,
+        };
+        let forced = Capabilities {
+            color: true,
+            glyphs: true,
+            width: None,
+            markdown: false,
+        };
+        assert_eq!(stored_for_output("a\x1b[31mb", &piped), "a\x1b[31mb");
+        assert_eq!(stored_for_output("a\x1b[31mb", &terminal), "a[31mb");
+        assert_eq!(stored_for_output("a\x1b[31mb", &forced), "a[31mb");
     }
 }

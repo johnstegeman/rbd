@@ -16,20 +16,21 @@ use rbd_core::{
     list_wisps, mol_current, mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis,
     parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
     reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
-    show_wisp, stale_issues, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
-    with_store_read, with_store_write, CloseWarning, Comment, Config, ConflictRecord,
+    show_wisp, stale_issues, stats, sync_dry_run, sync_store, target_summaries, update_routed,
+    wisp_gc, with_store_read, with_store_write, CloseWarning, Config, ConflictRecord,
     ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
-    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GateFields,
-    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, Gate, GateFields, GcOutcome,
+    InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
     MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
     ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions, SyncOutcome, UpdateOutcome,
     WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
     STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
-use text::ColorChoice;
+use text::{ColorChoice, Style};
 
-// The text renderers arrive in later commits; until they call in, the module's
-// interfaces are exercised only by its unit tests.
+// The list renderers arrive in a later commit; until they call in, part of the
+// module's interface (`plain_word`, `display_width`, `truncate`, `Style::plain`
+// and the Windows console guard) is held only for them and its unit tests.
 #[allow(dead_code)]
 mod text;
 
@@ -1020,7 +1021,18 @@ fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&issue).to_json());
     } else {
-        print_full(&issue);
+        // The text form reads the titles and stored states of the ids the
+        // edges point at in one batch query; `--json` makes no extra read.
+        let style = Style::detect(cli.color);
+        let ids = text::show::referenced_ids(&issue);
+        let targets = if ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            with_store_read(&where_out.data, |conn| target_summaries(conn, &ids))?
+        };
+        for line in text::show::render(&issue, &targets, now_unix_millis(), &style.caps) {
+            println!("{line}");
+        }
     }
     Ok(0)
 }
@@ -1050,11 +1062,15 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&comments).to_json());
     } else {
+        let style = Style::detect(cli.color);
+        let now = now_unix_millis();
         for (index, comment) in comments.iter().enumerate() {
             if index > 0 {
                 println!();
             }
-            print_comment(comment);
+            for line in text::comments::render(comment, now, &style.caps) {
+                println!("{line}");
+            }
         }
     }
     Ok(0)
@@ -2278,61 +2294,6 @@ fn print_where(output: &WhereOutput) {
     println!("cwd: {}", output.cwd.display());
 }
 
-/// The text form of `show`: one `label: value` line per set property, then
-/// the body sections.
-fn print_full(issue: &FullIssue) {
-    println!("id: {}", issue.id);
-    println!("title: {}", issue.title);
-    println!("status: {}", issue.status);
-    println!("priority: {}", issue.priority);
-    println!("type: {}", issue.type_);
-    if let Some(value) = &issue.assignee {
-        println!("assignee: {value}");
-    }
-    if !issue.labels.is_empty() {
-        println!("labels: {}", issue.labels.join(", "));
-    }
-    if let Some(value) = &issue.parent {
-        println!("parent: {value}");
-    }
-    println!("created_by: {}", issue.created_by);
-    println!("created_at: {}", issue.created_at);
-    println!("updated_at: {}", issue.updated_at);
-    if let Some(value) = &issue.closed_at {
-        println!("closed_at: {value}");
-    }
-    if let Some(value) = &issue.close_reason {
-        println!("close_reason: {value}");
-    }
-    if let Some(value) = &issue.external_ref {
-        println!("external_ref: {value}");
-    }
-    if let Some(value) = &issue.claimed_by {
-        println!("claimed_by: {value}");
-    }
-    if let Some(value) = &issue.claimed_at {
-        println!("claimed_at: {value}");
-    }
-    if let Some(text) = &issue.description {
-        println!("\n{text}");
-    }
-    for (name, value) in [
-        ("design", &issue.design),
-        ("acceptance", &issue.acceptance),
-        ("notes", &issue.notes),
-    ] {
-        if let Some(text) = value {
-            println!("\n## {name}\n\n{text}");
-        }
-    }
-    if let Some(comments) = &issue.comments {
-        for comment in comments {
-            println!();
-            print_comment(comment);
-        }
-    }
-}
-
 /// The text form of one gate: `<id> <state> <type> <issue>`, then
 /// ` timeout=<duration>` and ` await_id=<json-quoted>` when the gate carries
 /// them (`await_id` last), then `: <first line of the reason>` when the gate
@@ -2352,19 +2313,6 @@ fn print_gate(gate: &Gate) {
     println!("{line}");
 }
 
-/// The text form of one comment: `<created_at> <author>: <first line>`, then
-/// the full text indented by two spaces (section 2).
-fn print_comment(comment: &Comment) {
-    let first = comment.text.lines().next().unwrap_or("");
-    println!("{} {}: {}", comment.created_at, comment.author, first);
-    for line in comment.text.lines() {
-        if line.is_empty() {
-            println!();
-        } else {
-            println!("  {line}");
-        }
-    }
-}
 /// The text form of `wisp show`: one `label: value` line per set property,
 /// then the body sections.
 fn print_wisp(wisp: &Wisp) {

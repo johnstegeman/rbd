@@ -251,13 +251,13 @@ fn show_carries_comments_only_with_the_flag_and_counts_them() {
     assert_eq!(comments[1]["author"], "grace");
     assert_eq!(comments[1]["text"], "second comment");
 
-    // The text form shows each comment as a blank line, its header line and
-    // the indented text.
+    // The text form shows each comment under a `COMMENTS` heading: its header
+    // line and the indented text, a blank line between comments.
     let text = run_as(&f, &cwd, &["show", &issue, "--comments"], "ada");
     text.ok();
     let second_created = comments[1]["created_at"].as_str().expect("created_at");
     let expected = format!(
-        "\n\n{created_at} ada: first comment\n  first comment\n\n{second_created} grace: second comment\n  second comment\n"
+        "\nCOMMENTS\n{created_at} ada: first comment\n  first comment\n\n{second_created} grace: second comment\n  second comment\n"
     );
     assert!(
         text.stdout.contains(&expected),

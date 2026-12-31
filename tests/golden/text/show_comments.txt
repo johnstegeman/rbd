@@ -1,0 +1,41 @@
+<A> · Fix the thing   [P2 · OPEN]
+Created by: ada · Type: bug
+Created: @created_at@ · Updated: @updated_at@
+External: https://example.test/1
+
+DESCRIPTION
+  Some intro
+
+  - first bullet
+  - second bullet
+
+  # Heading
+
+  Inline `code` here.
+
+DESIGN
+  Design notes
+
+NOTES
+  Some notes
+
+ACCEPTANCE CRITERIA
+  It works
+
+LABELS: alpha, beta
+
+METADATA
+  k: v
+
+BLOCKS
+  open <B> Depends on the fix
+
+CHILDREN
+  open <C> Child task
+
+ON
+  missing <COMMENT>
+
+COMMENTS
+@comment_created_at@ ada: first comment
+  first comment

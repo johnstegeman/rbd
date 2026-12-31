@@ -1,0 +1,37 @@
+○ [38;2;89;194;255m<A>[0m · Fix the thing   [[38;2;230;180;80mP2[0m · OPEN]
+Created by: ada · Type: bug
+Created: @created_at@ · Updated: @updated_at@
+External: https://example.test/1
+
+[1mDESCRIPTION[0m
+  Some intro
+
+  - first bullet
+  - second bullet
+
+  # Heading
+
+  Inline `code` here.
+
+[1mDESIGN[0m
+  Design notes
+
+[1mNOTES[0m
+  Some notes
+
+[1mACCEPTANCE CRITERIA[0m
+  It works
+
+[1mLABELS[0m: alpha, beta
+
+[1mMETADATA[0m
+  k: v
+
+[1mBLOCKS[0m
+  ○ <B> Depends on the fix
+
+[1mCHILDREN[0m
+  ○ <C> Child task
+
+[1mON[0m
+  ? <COMMENT>
