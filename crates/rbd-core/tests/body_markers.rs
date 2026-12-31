@@ -507,3 +507,45 @@ fn convert_refuses_a_nul_record_with_validation_and_writes_no_notes() {
     notes.sort();
     assert_eq!(notes, vec!["bd-ok1.md"]);
 }
+
+/// ADR 0023: a NUL byte in a memory's text is `Error::Validation` (exit 6)
+/// naming the `Memory/` record and its `description` body property, and the
+/// refused memory is not stored; the store stays usable.
+#[test]
+fn a_nul_byte_in_a_remembered_memory_is_validation_naming_the_memory_and_its_property() {
+    let data = temp_data("nul-memory");
+    let err = with_store_write(&data, |conn| {
+        remember(conn, "a\0b", Some("key"), NOW).map(|_| ())
+    })
+    .expect_err("refused");
+    match &err {
+        Error::Validation(msg) => {
+            assert!(msg.contains("body: NUL byte in body text"), "{msg}");
+            assert!(msg.contains("Memory/"), "the record is named: {msg}");
+            assert!(msg.contains("description"), "{msg}");
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 6);
+
+    // The refused memory was not stored and the store stays usable.
+    with_store_write(&data, |conn| {
+        create_issue(
+            conn,
+            &NewIssue {
+                title: "after".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            NOW,
+        )
+        .map(|_| ())
+    })
+    .expect("a later create succeeds");
+    with_store_read(&data, |conn| {
+        assert!(matches!(recall(conn, "key"), Err(Error::NotFound(_))));
+        Ok(())
+    })
+    .expect("a read works after the refusal");
+}

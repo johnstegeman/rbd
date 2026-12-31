@@ -7,13 +7,11 @@
 
 mod common;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use common::{
-    env_pairs, gate_list, list_all, read_tree, run_as, sync_ok, two_clones_with_prefix, Fixture,
-    Run, ACTOR_A, ACTOR_B,
+    env_pairs, gate_list, list_all, read_tree, run_as, run_with_stdin, sync_ok,
+    two_clones_with_prefix, Fixture, Run, ACTOR_A, ACTOR_B,
 };
 use rbd_core::read_conflicts;
 use serde_json::{json, Value};
@@ -61,27 +59,6 @@ fn report_path(f: &Fixture, rel: &str) -> (PathBuf, String) {
     let path = f.path(rel);
     let arg = path.display().to_string();
     (path, arg)
-}
-
-/// Run `rbd <args>` in `cwd` as `actor` with `input` piped to its stdin.
-fn run_with_stdin(f: &Fixture, cwd: &Path, args: &[&str], actor: &str, input: &str) -> Run {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let env = env_pairs(&[("RBD_ACTOR", actor)]);
-    let mut child = f
-        .rbd_command(&args, cwd, &f.home, &env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rbd");
-    child
-        .stdin
-        .as_mut()
-        .expect("a stdin handle")
-        .write_all(input.as_bytes())
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait for rbd");
-    Run::from_output(output)
 }
 
 /// The last JSON value printed on stdout: a failure after the report was

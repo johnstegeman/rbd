@@ -163,16 +163,37 @@ fn body_properties_of(db: &Database, note_path: &str) -> Option<Vec<&'static str
     )
 }
 
-/// After a body refusal at the checkpoint (ADR 0023), delete relate's cache
-/// directory (`.relate/`) so the next open rebuilds the graph from the notes.
-/// Relate has already appended the refused commit to its WAL and hands the
-/// dirty ids back to the next checkpoint, so without this the next open would
-/// replay the refused node and refuse every later checkpoint. The failed
-/// checkpoint wrote no note, so the notes are the last good state; no note
-/// file is touched (the same cache `rbd doctor --fix` discards).
-fn discard_after_body_refusal(err: &Error, data: &Path) {
-    if matches!(err, Error::Validation(_)) {
-        let _ = std::fs::remove_dir_all(data.join(".relate"));
+/// Delete relate's cache directory (`.relate/`) when it exists, so the next
+/// open rebuilds the graph from the notes; no note file is touched. This is
+/// the same cache `rbd doctor --fix` discards.
+pub(crate) fn discard_relate_cache(data: &Path) -> Result<()> {
+    let sidecar = data.join(".relate");
+    if sidecar.is_dir() {
+        std::fs::remove_dir_all(&sidecar).map_err(|err| {
+            Error::Unexpected(format!("cannot remove {}: {err}", sidecar.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// After a body refusal at the checkpoint (ADR 0023), discard relate's cache
+/// directory (`.relate/`). Relate has already appended the refused commit to
+/// its WAL and hands the dirty ids back to the next checkpoint, so without
+/// this the next open would replay the refused node and refuse every later
+/// checkpoint. The failed checkpoint wrote no note, so the notes are the last
+/// good state. A removal failure is folded into the validation error (the
+/// validation remains the message) so it is never silent.
+fn discard_after_body_refusal(err: Error, data: &Path) -> Error {
+    if !matches!(err, Error::Validation(_)) {
+        return err;
+    }
+    match discard_relate_cache(data) {
+        Ok(()) => err,
+        Err(remove) => Error::Validation(format!(
+            "{} (the relate cache could not be discarded: {})",
+            err.message(),
+            remove.message()
+        )),
     }
 }
 
@@ -226,8 +247,7 @@ impl Store {
                     // into the next open (ADR 0023).
                     drop(db);
                     self.closed = true;
-                    discard_after_body_refusal(&mapped, &self.path);
-                    return Err(mapped);
+                    return Err(discard_after_body_refusal(mapped, &self.path));
                 }
             }
         }
@@ -258,7 +278,7 @@ impl Store {
                     // [`Store::close`]).
                     self.db = None;
                     self.closed = true;
-                    discard_after_body_refusal(&mapped, &self.path);
+                    return Err(discard_after_body_refusal(mapped, &self.path));
                 }
                 Err(mapped)
             }

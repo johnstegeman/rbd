@@ -847,12 +847,7 @@ fn open_read_only_check(data: &Path) -> (Check, Option<Store>, Option<OpenFailur
 /// Delete the relate cache (`.relate/`) and rebuild it from the notes by a
 /// writable open; no note file is touched.
 fn rebuild_sidecar(data: &Path, deadline: &LockDeadline) -> Result<()> {
-    let sidecar = data.join(".relate");
-    if sidecar.is_dir() {
-        std::fs::remove_dir_all(&sidecar).map_err(|err| {
-            Error::Unexpected(format!("cannot remove {}: {err}", sidecar.display()))
-        })?;
-    }
+    crate::store::discard_relate_cache(data)?;
     let store = open_within(data, OpenMode::Writable, deadline)?;
     store.close()?;
     Ok(())
