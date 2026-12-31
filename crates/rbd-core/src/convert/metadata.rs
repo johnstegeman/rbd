@@ -20,7 +20,9 @@ const FORMULA_KEY: &str = "mol.formula";
 /// A non-object `metadata` value is treated as absent. Entries failing
 /// [`validate_key`] or [`validate_value`], duplicate flattened keys (first in
 /// sorted order kept) and entries past [`MAX_KEYS`] are dropped and counted
-/// by key name in `dropped`. A valid `source_formula` replaces an existing
+/// by key name in `dropped`. The duplicate check runs after validation, so an
+/// entry that fails it does not shadow a later valid entry of the same name.
+/// A valid `source_formula` replaces an existing
 /// `mol.formula` or fills an empty slot; when its value fails validation or
 /// the map is full without `mol.formula`, it is dropped and counted as
 /// `mol.formula`, keeping any metadata entry it would have replaced.
@@ -142,7 +144,7 @@ mod tests {
             .filter(|(key, _)| key.starts_with('k'))
             .map(|(_, count)| *count)
             .sum();
-        assert!(over >= 1);
+        assert_eq!(over, 5);
     }
 
     #[test]

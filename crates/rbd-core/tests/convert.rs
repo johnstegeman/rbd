@@ -37,7 +37,6 @@ fn real_fixture_path() -> PathBuf {
     fixture("bd-export-real.jsonl")
 }
 
-/// A fresh store directory with prefix `bd`: the config, the data directory and
 /// A temporary root a test helper created, removed when the value drops so a
 /// test leaves nothing in the system temp directory when it ends.
 struct TempRoot(PathBuf);
@@ -66,8 +65,8 @@ fn prefix_store(tag: &str, prefix: &str) -> (PathBuf, PathBuf, TempRoot) {
     (store, data, root)
 }
 
-/// A fresh store directory with prefix `bd`: the config, the data directory and
-/// the committed ontology, plus the cleanup guard for the test's temp root.
+/// A fresh store directory with prefix `bd`: the config and the data
+/// directory, plus the cleanup guard for the test's temp root.
 fn convert_store(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
     prefix_store(tag, "bd")
 }
@@ -1330,6 +1329,18 @@ fn converted_molecule_works_end_to_end() {
         "{:?}",
         outcome.report.minted
     );
+    // The `mol_type: swarm` molecule is skipped as infra, never converted.
+    assert_eq!(
+        outcome.report.skipped.infra.total, 1,
+        "{:?}",
+        outcome.report.skipped
+    );
+    assert_eq!(
+        outcome.report.skipped.infra.by_type,
+        BTreeMap::from([("molecule".to_string(), 1)]),
+        "{:?}",
+        outcome.report.skipped
+    );
 
     let lines = exported(&data);
     let root_line = issue_for_bd_id(&lines, "bd-mol-1a2b");
@@ -1574,6 +1585,26 @@ fn typed_gates_metadata_types_and_dashed_prefix_convert() {
         .collect();
     timeouts.sort();
     assert_eq!(timeouts, vec!["1d", "1h30m", "30m"], "{timeouts:?}");
+    // `bd-gt14` is a human gate on two issues and carries metadata: both
+    // created gates carry the record's converted metadata, and its key is
+    // copied, never counted as dropped.
+    let two_issue_gates: Vec<&Json> = lines_of_kind(&lines, "gate")
+        .into_iter()
+        .filter(|gate| gate["issue"] == "bd-gate14" || gate["issue"] == "bd-gate16")
+        .collect();
+    assert_eq!(two_issue_gates.len(), 2, "{two_issue_gates:?}");
+    for gate in &two_issue_gates {
+        assert_eq!(
+            gate["metadata"],
+            json!({"ci.run": "7"}),
+            "every gate the record creates carries its metadata: {gate}"
+        );
+    }
+    assert_eq!(
+        outcome.report.dropped.metadata_keys,
+        BTreeMap::new(),
+        "the copied record keys are not counted as dropped"
+    );
 
     // --- metadata (prefix `bd`) ---
     let (_store, data, _root) = convert_store("metadata-fixture");
@@ -1846,6 +1877,10 @@ fn a_blocked_run_zeroes_the_new_counts() {
 fn a_dry_run_reports_the_same_counts_as_a_real_run() {
     let (_store, dry_data, _root) = convert_store("molecules-dry-counts");
     let (_store, real_data, _root) = convert_store("molecules-real-counts");
+    // The first read of a never-opened store creates relate's `.relate`
+    // sidecar; warm it so the snapshot measures what the dry run writes: nothing.
+    with_store_read(&dry_data, |_conn| Ok(())).expect("warm the read sidecar");
+    let dry_before = read_tree(&dry_data);
     let dry = convert_from_bd(&request(
         &dry_data,
         ConvertInput::File(fixture("molecules.jsonl")),
@@ -1854,6 +1889,11 @@ fn a_dry_run_reports_the_same_counts_as_a_real_run() {
     ))
     .expect("dry run");
     assert_eq!(dry.report.mode, "dry_run");
+    assert_eq!(
+        read_tree(&dry_data),
+        dry_before,
+        "a dry run writes nothing to the store"
+    );
     let real = convert_from_bd(&request(
         &real_data,
         ConvertInput::File(fixture("molecules.jsonl")),

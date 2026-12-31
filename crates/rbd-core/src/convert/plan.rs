@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ids::{
-    domain_digest_suffix, hash_length, report_prefix, MAX_ID_LEN, PADDED_BASE36_LEN, SHORT_ID_LEN,
+    domain_digest_suffix, hash_length, report_prefix, PADDED_BASE36_LEN, SHORT_ID_LEN,
 };
 use crate::issues::DEFAULT_PRIORITY;
 use crate::memories::{derive_key, is_valid_key, truncate_key, MAX_MEMORY_BYTES, SUFFIX_BASE_LEN};
@@ -55,11 +55,10 @@ pub fn wisp_id(prefix: &str, bd_id: &str, length: usize) -> String {
 
 /// The longest hash a converted wisp id can use for `prefix`: the padded
 /// digest's width ([`PADDED_BASE36_LEN`], past which [`wisp_id`] repeats the
-/// same digest) and the room left inside [`MAX_ID_LEN`] beside `<prefix>-w-`,
+/// same digest) and the room left inside [`crate::ids::MAX_ID_LEN`] beside `<prefix>-w-`,
 /// whichever is smaller. A collision search beyond it cannot find a new id.
 fn max_wisp_hash_len(prefix: &str) -> usize {
-    let room = MAX_ID_LEN.saturating_sub(prefix.chars().count() + "-w-".len());
-    room.min(PADDED_BASE36_LEN)
+    crate::ids::max_hash_len(prefix, "w-").min(PADDED_BASE36_LEN)
 }
 
 /// Escape the body marker lines of one planned body text (contract section
@@ -71,6 +70,13 @@ fn escape_body(text: Option<String>) -> (Option<String>, bool) {
     let (escaped, count) = escape_marker_lines(&text);
     (Some(escaped), count > 0)
 }
+
+/// The note label a converted Issue writes as [`PlannedNote::label`]: the
+/// Cypher node label and the report's note kind.
+const ISSUE_LABEL: &str = "Issue";
+/// The note label a converted bd ephemeral record writes: a wisp, which
+/// carries no metadata (rbd has none on a wisp).
+const WISP_LABEL: &str = "Wisp";
 
 /// One Issue or Wisp note the conversion will create (contract sections 4 and
 /// 7): every property the note carries, with timestamps in rbd's stored form.
@@ -434,8 +440,10 @@ struct Planner<'a> {
     id_map: BTreeMap<String, String>,
     /// The bd ids minted in this run, with their mint reasons.
     id_minted: BTreeMap<String, &'static str>,
-    /// The `bad_id` problems the id rules raised, by bd id.
-    id_problems: BTreeMap<String, Problem>,
+    /// The `bad_id` problems the id rules raised, in plan order: an id can
+    /// carry more than one (a duplicated foreign-prefix record), so every
+    /// matching problem is pushed.
+    id_problems: Vec<Problem>,
     report: ConversionReport,
     notes: Vec<PlannedNote>,
     comments: Vec<PlannedComment>,
@@ -471,7 +479,7 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
     let IdOutcome {
         map: id_map,
         minted: id_minted,
-        problems: id_problem_list,
+        problems: id_problems,
     } = plan_ids(
         &inputs.records,
         &inputs.molecule_roots,
@@ -482,10 +490,6 @@ pub fn plan(records: &[Record], state: &StoreState, prefix: &str, skip_invalid: 
         &state.issue_ids,
         &inverse(&state.issue_bd_ids),
     );
-    let id_problems: BTreeMap<String, Problem> = id_problem_list
-        .into_iter()
-        .map(|problem| (problem.id.clone(), problem))
-        .collect();
     let mut planner = Planner {
         prefix,
         state,
@@ -532,6 +536,35 @@ struct IdInputs<'a> {
     needs: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// One bd record's dependencies as [`DependencyCandidate`]s, before the edge
+/// rules: every dependency with a `depends_on_id` and a `dep_type`, its
+/// `issue_id` falling back to the owning record's id and its `created_at` to
+/// the owning record's normalised `created_at`. The id pass and
+/// [`Planner::gather_candidates`] both read this, so the two cannot drift.
+fn dependency_candidates(issue: &BdIssue) -> Vec<DependencyCandidate> {
+    let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
+    issue
+        .dependencies()
+        .into_iter()
+        .filter_map(|dependency| {
+            let created_at = dependency
+                .created_at
+                .as_deref()
+                .and_then(normalise_ts)
+                .or_else(|| owner_created_at.clone())
+                .unwrap_or_default();
+            Some(DependencyCandidate {
+                issue_id: dependency.issue_id.unwrap_or_else(|| issue.id.clone()),
+                depends_on_id: dependency.depends_on_id?,
+                dep_type: dependency.dep_type?,
+                created_at,
+                created_by: dependency.created_by,
+                metadata: dependency.metadata,
+            })
+        })
+        .collect()
+}
+
 /// Gather the [`IdInputs`] of `records` for [`plan_ids`].
 fn id_inputs(records: &[Record]) -> IdInputs<'_> {
     let mut inputs = IdInputs {
@@ -558,41 +591,29 @@ fn id_inputs(records: &[Record]) -> IdInputs<'_> {
         }
     }
     // The parent-child candidates and the blocking needs of the records that
-    // convert, gathered the way `gather_candidates` gathers them (the owning
-    // record's `created_at` is the fallback).
+    // convert, read through the same `dependency_candidates` pass the edge
+    // planner uses, so the id map and the edge rules see the same edges.
     let mut parents: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for record in records {
         let Record::Issue(issue) = record else {
             continue;
         };
-        let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
-        for dependency in issue.dependencies() {
-            let (Some(depends_on_id), Some(dep_type)) =
-                (dependency.depends_on_id, dependency.dep_type)
-            else {
-                continue;
-            };
-            let dependent = dependency.issue_id.unwrap_or_else(|| issue.id.clone());
-            if !issue_ids.contains(&dependent) {
+        for candidate in dependency_candidates(issue) {
+            if !issue_ids.contains(&candidate.issue_id) {
                 continue;
             }
-            if dep_type == "parent-child" {
-                let created_at = dependency
-                    .created_at
-                    .as_deref()
-                    .and_then(normalise_ts)
-                    .or_else(|| owner_created_at.clone())
-                    .unwrap_or_default();
+            if candidate.dep_type == "parent-child" {
                 parents
-                    .entry(dependent)
+                    .entry(candidate.issue_id)
                     .or_default()
-                    .push((created_at, depends_on_id));
-            } else if dep_type == "blocks" && issue_ids.contains(&depends_on_id) {
+                    .push((candidate.created_at, candidate.depends_on_id));
+            } else if candidate.dep_type == "blocks" && issue_ids.contains(&candidate.depends_on_id)
+            {
                 inputs
                     .needs
-                    .entry(dependent)
+                    .entry(candidate.issue_id)
                     .or_default()
-                    .insert(depends_on_id);
+                    .insert(candidate.depends_on_id);
             }
         }
     }
@@ -629,6 +650,16 @@ fn inverse(issue_bd_ids: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         .collect()
 }
 
+/// Whether an Issue-classified record is a plain issue or a molecule root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueKind {
+    /// An ordinary Issue note.
+    Plain,
+    /// A molecule root: its note carries type `molecule` and counts under
+    /// `created.molecules`.
+    MoleculeRoot,
+}
+
 impl Planner<'_> {
     /// Walk one record, in export order.
     fn record(&mut self, record: &Record) {
@@ -657,35 +688,13 @@ impl Planner<'_> {
             .entry(kind.to_string())
             .or_insert(0) += 1;
         self.report.dropped.comments += issue.comments().len();
-        self.drop_metadata(issue);
+        self.drop_metadata(issue, issue.source_formula().as_deref());
         self.gather_candidates(issue);
     }
 
-    /// Gather the dependency candidates of one issue record. A dependency's
-    /// `created_at` falls back to the owning record's normalised `created_at`.
+    /// Gather the dependency candidates of one issue record.
     fn gather_candidates(&mut self, issue: &BdIssue) {
-        let owner_created_at = issue.str("created_at").as_deref().and_then(normalise_ts);
-        for dependency in issue.dependencies() {
-            let (Some(depends_on_id), Some(dep_type)) =
-                (dependency.depends_on_id, dependency.dep_type)
-            else {
-                continue;
-            };
-            let created_at = dependency
-                .created_at
-                .as_deref()
-                .and_then(normalise_ts)
-                .or_else(|| owner_created_at.clone())
-                .unwrap_or_default();
-            self.candidates.push(DependencyCandidate {
-                issue_id: dependency.issue_id.unwrap_or_else(|| issue.id.clone()),
-                depends_on_id,
-                dep_type,
-                created_at,
-                created_by: dependency.created_by,
-                metadata: dependency.metadata,
-            });
-        }
+        self.candidates.extend(dependency_candidates(issue));
     }
 
     /// Check and map a bd priority; an invalid one is a `bad_priority`
@@ -732,21 +741,26 @@ impl Planner<'_> {
     /// An Issue-classified record: preflight, then a planned note unless the
     /// store already holds the id. Its comments are planned either way.
     fn issue(&mut self, issue: &BdIssue) {
-        self.issue_record(issue, false);
+        self.issue_record(issue, IssueKind::Plain);
     }
 
     /// A molecule root: an Issue-classified record whose note has type
     /// `molecule`, counted under `created.molecules`.
     fn molecule(&mut self, issue: &BdIssue) {
-        self.issue_record(issue, true);
+        self.issue_record(issue, IssueKind::MoleculeRoot);
     }
 
-    fn issue_record(&mut self, issue: &BdIssue, molecule: bool) {
+    fn issue_record(&mut self, issue: &BdIssue, kind: IssueKind) {
         self.prefixes.insert(report_prefix(&issue.id).to_string());
         let mut problems = Vec::new();
-        if let Some(problem) = self.id_problems.get(&issue.id) {
-            problems.push(problem.clone());
-        }
+        // Every `bad_id` problem the id rules raised for this record: a
+        // duplicated foreign-prefix id carries one from each occurrence.
+        problems.extend(
+            self.id_problems
+                .iter()
+                .filter(|problem| problem.id == issue.id)
+                .cloned(),
+        );
         if !self.seen_issue_ids.insert(issue.id.clone()) {
             problems.push(Problem {
                 code: "duplicate_id",
@@ -762,7 +776,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
-            self.drop_metadata(issue);
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.gather_candidates(issue);
             return;
         }
@@ -801,14 +815,14 @@ impl Planner<'_> {
         let (note, mut escaped) = self.build_note(
             issue,
             mapped_id.clone(),
-            "Issue",
+            ISSUE_LABEL,
             extra_labels,
             priority,
             created_at.clone(),
         );
         self.notes.push(note);
         self.planned_issue_ids.insert(mapped_id.clone());
-        if molecule {
+        if kind == IssueKind::MoleculeRoot {
             self.molecule_root_ids.insert(mapped_id.clone());
             self.report.created.molecules += 1;
         }
@@ -830,7 +844,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
-            self.drop_metadata(issue);
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.gather_candidates(issue);
             return;
         }
@@ -860,6 +874,9 @@ impl Planner<'_> {
             }
         };
         let Some(id) = id else {
+            // No note is created, so the wisp's metadata keys are dropped and
+            // counted like any other record that writes nothing.
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             self.report.problems.push(Problem {
                 code: "bad_id",
                 id: issue.id.clone(),
@@ -874,7 +891,7 @@ impl Planner<'_> {
         let (note, escaped) = self.build_note(
             issue,
             id,
-            "Wisp",
+            WISP_LABEL,
             vec![bd_label],
             priority.unwrap_or(DEFAULT_PRIORITY),
             created_at.unwrap_or_default(),
@@ -895,7 +912,7 @@ impl Planner<'_> {
         if !problems.is_empty() {
             self.report.problems.extend(problems);
             self.report.dropped.comments += issue.comments().len();
-            self.drop_metadata(issue);
+            self.drop_metadata(issue, None);
             self.gather_candidates(issue);
             return;
         }
@@ -1050,8 +1067,8 @@ impl Planner<'_> {
         for field in dropped_fields(issue) {
             *self.report.dropped.fields.entry(field).or_insert(0) += 1;
         }
-        let metadata = if label == "Wisp" {
-            self.drop_metadata(issue);
+        let metadata = if label == WISP_LABEL {
+            self.drop_metadata(issue, issue.source_formula().as_deref());
             BTreeMap::new()
         } else {
             convert_metadata(
@@ -1096,12 +1113,16 @@ impl Planner<'_> {
         )
     }
 
-    /// A Wisp carries no metadata (rbd has none on a wisp), so its converted
-    /// metadata keys are dropped and counted under `dropped.metadata_keys`.
-    fn drop_metadata(&mut self, issue: &BdIssue) {
+    /// A Wisp carries no metadata (rbd has none on a wisp), and a record that
+    /// creates no note carries none either, so its converted metadata keys are
+    /// dropped and counted under `dropped.metadata_keys`. `source_formula` is
+    /// the formula the conversion would have applied (the record's own for an
+    /// Issue or wisp record) and `None` for a gate record, whose metadata
+    /// `plan_gates` converts without one.
+    fn drop_metadata(&mut self, issue: &BdIssue, source_formula: Option<&str>) {
         let converted = convert_metadata(
             issue.metadata(),
-            issue.source_formula().as_deref(),
+            source_formula,
             &mut self.report.dropped.metadata_keys,
         );
         for key in converted.keys() {
@@ -1275,14 +1296,14 @@ impl Planner<'_> {
             &wisp_endpoints,
         );
         self.report.created.edges = edge_counts;
-        let molecule_steps: BTreeSet<&String> = planned_edges
+        let molecule_steps: BTreeSet<&str> = planned_edges
             .iter()
             .filter(|edge| {
                 edge.type_ == "PARENT_OF"
                     && self.molecule_root_ids.contains(&edge.from)
                     && self.planned_issue_ids.contains(&edge.to)
             })
-            .map(|edge| &edge.to)
+            .map(|edge| edge.to.as_str())
             .collect();
         self.report.created.molecule_steps = molecule_steps.len();
         self.report.existing_skipped.edges = edges_existing_skipped;
@@ -1748,7 +1769,11 @@ mod tests {
         }
         let records = [record(
             "bd-wisp-ddt",
-            &[("title", s("eph")), ("ephemeral", json!(true))],
+            &[
+                ("title", s("eph")),
+                ("ephemeral", json!(true)),
+                ("metadata", json!({"k": "v"})),
+            ],
         )];
         let outcome = plan_of(&records, &state, false);
         assert!(outcome.notes.is_empty());
@@ -1756,6 +1781,13 @@ mod tests {
         assert_eq!(outcome.report.problems.len(), 1);
         assert_eq!(outcome.report.problems[0].code, "bad_id");
         assert_eq!(outcome.report.problems[0].id, "bd-wisp-ddt");
+        // No wisp note is written, so its metadata key is dropped and counted
+        // like any other record that writes nothing.
+        assert_eq!(
+            outcome.report.dropped.metadata_keys,
+            BTreeMap::from([("k".to_string(), 1)]),
+            "the exhausted wisp's metadata key is counted as dropped"
+        );
     }
 
     #[test]
@@ -2865,6 +2897,24 @@ mod tests {
                 ],
             ),
             record(
+                "bd-deep1",
+                &[
+                    ("title", s("Deep step")),
+                    ("issue_type", s("task")),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "bd-deep1",
+                            "depends_on_id": "bd-step1",
+                            "type": "parent-child",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+            record(
                 "bd-gate1",
                 &[
                     ("title", s("Gate")),
@@ -2891,6 +2941,15 @@ mod tests {
             "{:?}",
             root.labels
         );
+        // The grandchild is an ordinary issue (its id is kept, being valid):
+        // only the direct children of the root are steps.
+        let grandchild = outcome
+            .notes
+            .iter()
+            .find(|note| note.id == "bd-deep1")
+            .expect("the grandchild is planned");
+        assert_eq!(grandchild.type_, "task");
+        assert_eq!(outcome.report.created.issues, 3);
         assert_eq!(outcome.report.created.molecules, 1);
         assert_eq!(outcome.report.created.molecule_steps, 1);
         assert_eq!(outcome.report.created.gates, 1);
@@ -3020,6 +3079,10 @@ mod tests {
                 ("await_type", s("human")),
                 ("created_at", s("nope")),
                 ("metadata", json!({"gm.k": "v"})),
+                // A gate record's metadata is converted without its
+                // `source_formula` (as `plan_gates` converts a converted
+                // gate's), so no `mol.formula` is counted here either.
+                ("source_formula", s("superpowers-workflow")),
             ],
         )];
         let outcome = plan_of(&gate, &StoreState::default(), false);
@@ -3242,6 +3305,19 @@ mod tests {
         assert_eq!(rerun.notes.len(), 1);
         assert_eq!(rerun.notes[0].id, empty.notes[0].id);
         assert_ne!(rerun.notes[0].id, "pi-rex-mol-aa");
+
+        // The combined case: the grown store also holds the note the first
+        // run minted, found by its `bd-id:` label, so the re-run creates
+        // nothing and skips it as existing.
+        let minted = empty.notes[0].id.clone();
+        grown.issue_ids.insert(minted.clone());
+        grown
+            .issue_bd_ids
+            .insert("bd-id:pi-rex-mol-aa".to_string(), minted);
+        let again = plan(&records, &grown, "pi-rex", false);
+        assert!(again.notes.is_empty(), "{:?}", again.notes);
+        assert_eq!(again.report.existing_skipped.issues, 1);
+        assert_eq!(again.report.minted.count, 0);
     }
 
     #[test]

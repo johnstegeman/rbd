@@ -171,8 +171,8 @@ fn read_export_stream<R: Read>(mut reader: R) -> Result<String> {
     decode(&bytes)
 }
 
-/// Read the store state the plan needs: existing note names, the wisp
-/// `bd-id:` labels, each gate's issue and reason, the memories, the
+/// Read the store state the plan needs: existing note names, the wisp and
+/// Issue `bd-id:` labels, each gate's issue and reason, the memories, the
 /// Issue-to-Issue edges, the existing `PARENT_OF` parents and the blocking
 /// precedence pairs.
 fn read_state(conn: &mut Connection) -> Result<StoreState> {
@@ -188,7 +188,7 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
 
     let wisps = run(
         conn,
-        "MATCH (w:Wisp) RETURN w.name, w.labels",
+        "MATCH (w:Wisp) RETURN w.name, w.labels ORDER BY w.name",
         BTreeMap::new(),
     )?;
     for row in &wisps.rows {
@@ -197,7 +197,9 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
         };
         for label in row.get(1).map(list_of_strings).unwrap_or_default() {
             if label.starts_with("bd-id:") {
-                state.wisp_bd_ids.insert(label, name.clone());
+                // Ordered by note name and first-one-wins, so a label two
+                // wisps carry resolves to the same note every run.
+                state.wisp_bd_ids.entry(label).or_insert(name.clone());
             }
         }
         state.wisp_ids.insert(name);
@@ -205,7 +207,7 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
 
     let issues = run(
         conn,
-        "MATCH (i:Issue) RETURN i.name, i.labels",
+        "MATCH (i:Issue) RETURN i.name, i.labels ORDER BY i.name",
         BTreeMap::new(),
     )?;
     for row in &issues.rows {
@@ -214,7 +216,9 @@ fn read_state(conn: &mut Connection) -> Result<StoreState> {
         };
         for label in row.get(1).map(list_of_strings).unwrap_or_default() {
             if label.starts_with("bd-id:") {
-                state.issue_bd_ids.insert(label, name.clone());
+                // Ordered by note name and first-one-wins, as for wisps: a
+                // repeated `bd-id:` label always maps to the same note.
+                state.issue_bd_ids.entry(label).or_insert(name.clone());
             }
         }
     }
@@ -340,12 +344,33 @@ fn props_clause(props: &[(&str, relate::Value)]) -> (String, BTreeMap<String, re
     (assignments.join(", "), bound)
 }
 
-/// Write one new node of `label` with the given properties.
-fn create_node(conn: &mut Connection, label: &str, props: &[(&str, relate::Value)]) -> Result<()> {
-    let (assignments, bound) = props_clause(props);
+/// Write one new node of `label` with the given properties, and, when
+/// `metadata` is given, its converted flat metadata map as `meta.<key>`
+/// properties through `SET n += $props` (the one `CREATE` form both notes
+/// with metadata and without go through).
+fn create_node(
+    conn: &mut Connection,
+    label: &str,
+    props: &[(&str, relate::Value)],
+    metadata: Option<&BTreeMap<String, String>>,
+) -> Result<()> {
+    let (assignments, mut bound) = props_clause(props);
+    let metadata_clause = match metadata {
+        Some(metadata) => {
+            bound.insert(
+                "props".to_string(),
+                relate::Value::Map(Arc::new(crate::metadata::diff_props(
+                    &BTreeMap::new(),
+                    metadata,
+                ))),
+            );
+            " SET n += $props"
+        }
+        None => "",
+    };
     run(
         conn,
-        &format!("CREATE (n:{label} {{{assignments}}})"),
+        &format!("CREATE (n:{label} {{{assignments}}}){metadata_clause}"),
         bound,
     )?;
     Ok(())
@@ -376,27 +401,8 @@ fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
     push_opt(&mut props, "design", &note.design);
     push_opt(&mut props, "acceptance", &note.acceptance);
     push_opt(&mut props, "notes", &note.notes);
-    if note.metadata.is_empty() {
-        create_node(conn, note.label, &props)?;
-        return Ok(());
-    }
-    let (assignments, mut bound) = props_clause(&props);
-    bound.insert(
-        "props".to_string(),
-        relate::Value::Map(Arc::new(crate::metadata::diff_props(
-            &BTreeMap::new(),
-            &note.metadata,
-        ))),
-    );
-    run(
-        conn,
-        &format!(
-            "CREATE (n:{} {{{assignments}}}) SET n += $props",
-            note.label
-        ),
-        bound,
-    )?;
-    Ok(())
+    let metadata = (!note.metadata.is_empty()).then_some(&note.metadata);
+    create_node(conn, note.label, &props, metadata)
 }
 
 /// Write one Gate note and its `GATES` edge to the converted issue (no edge

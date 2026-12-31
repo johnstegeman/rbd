@@ -102,13 +102,15 @@ pub fn plan_ids(
     }
 
     let start_length = hash_length(record_count as u64);
-    let max_hash = MAX_ID_LEN
-        .saturating_sub(prefix.chars().count() + 1)
-        .min(PADDED_BASE36_LEN);
-
+    let max_hash = crate::ids::max_hash_len(prefix, "").min(PADDED_BASE36_LEN);
     // How a record's ancestry names a molecule root: walking `parent` reaches
     // an ancestor in `molecule_roots`. A root is never its own descendant.
     let inside_molecule_tree = |id: &str| -> bool {
+        // Every step walks to the parent, and the `parent` map `id_inputs`
+        // builds cannot hold a cycle, so the walk ends at a root or at an id
+        // with no parent well within `by_id.len()` steps. A cycle would run
+        // the loop out and answer `false` (the id is then treated as an
+        // ordinary issue) — that is the post-loop fallback.
         let mut cursor = id;
         for _ in 0..=by_id.len() {
             let Some(above) = parent.get(cursor) else {
@@ -159,6 +161,12 @@ pub fn plan_ids(
         }
     }
     let mut remaining = descendants;
+    // Each pass plans the children of one parent whose converted id is
+    // already decided and removes them from `remaining`, so the loop runs at
+    // most `remaining.len()` times. A descendant whose parent chain never
+    // reaches a decided parent (an ancestor that is a problem, or a `parent`
+    // cycle) stays in `remaining`; the loop breaks and the ordinary mint
+    // below handles it.
     while !remaining.is_empty() {
         // The lowest bd parent (sorted) whose converted id is already decided
         // and whose children are still unprocessed: top-down, deterministically.
@@ -222,8 +230,12 @@ fn mint_or_problem(
 ) {
     let namespace = format!("{prefix}-");
     if !id.starts_with(&namespace) {
+        // `kept` sends every id the shape check accepts to the map above, so
+        // a foreign-prefix id here failed validation; the check names its
+        // reason, and an id it had no reason to refuse is still not a valid id
+        // for this store.
         let shape_reason = label_shape_reason("Issue", id, prefix)
-            .unwrap_or("the prefix is not the store's prefix");
+            .unwrap_or("it is not a valid Issue id for this store");
         let export_prefix = report_prefix(id);
         outcome.problems.push(Problem {
             code: "bad_id",
@@ -774,5 +786,85 @@ mod tests {
         );
         assert!(outcome.map.is_empty());
         assert!(outcome.minted.is_empty());
+    }
+
+    #[test]
+    fn mint_reason_names_are_the_report_keys() {
+        // The constants are the report's `minted.by_reason` keys: pinned once
+        // as literals so a rename cannot slip past the report contract.
+        assert_eq!(REASON_ISSUE, "issue");
+        assert_eq!(REASON_MOLECULE_ROOT, "molecule_root");
+        assert_eq!(REASON_MOLECULE_STEP, "molecule_step");
+        assert_eq!(REASON_MOLECULE_DESCENDANT, "molecule_descendant");
+    }
+
+    #[test]
+    fn a_taken_numbered_suffix_falls_back_to_the_next_free_number() {
+        let root = rec("pi-rex-mol-root", Some(T1));
+        let two = rec("pi-rex-mol-root.2", Some(T1));
+        let records = vec![&root, &two];
+        let roots = set(&["pi-rex-mol-root"]);
+        let parent = edges(&[("pi-rex-mol-root.2", "pi-rex-mol-root")]);
+        let first = plan_ids(
+            &records,
+            &roots,
+            &parent,
+            &no_needs(),
+            "pi-rex",
+            2,
+            &no_taken(),
+            &no_existing(),
+        );
+        let root_id = &first.map["pi-rex-mol-root"];
+        assert_eq!(first.map["pi-rex-mol-root.2"], format!("{root_id}.2"));
+        // The numbered candidate already exists in the store, so the child is
+        // numbered like a suffix-less sibling instead of keeping its suffix.
+        let taken = set(&[format!("{root_id}.2").as_str()]);
+        let outcome = plan_ids(
+            &records,
+            &roots,
+            &parent,
+            &no_needs(),
+            "pi-rex",
+            2,
+            &taken,
+            &no_existing(),
+        );
+        assert_eq!(outcome.map["pi-rex-mol-root.2"], format!("{root_id}.1"));
+        assert_eq!(outcome.minted["pi-rex-mol-root.2"], REASON_MOLECULE_STEP);
+        assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    }
+
+    #[test]
+    fn a_child_number_past_max_id_len_is_a_bad_id_problem() {
+        // A kept root id of 63 characters leaves no room for a `.n` child.
+        let root_id = format!("pi-rex-{}", "a".repeat(56));
+        let root = rec(&root_id, Some(T1));
+        let kid = rec("pi-rex-mol-kid", Some(T1));
+        let records = vec![&root, &kid];
+        let roots = set(&[root_id.as_str()]);
+        let parent = edges(&[("pi-rex-mol-kid", root_id.as_str())]);
+        let outcome = plan_ids(
+            &records,
+            &roots,
+            &parent,
+            &no_needs(),
+            "pi-rex",
+            2,
+            &no_taken(),
+            &no_existing(),
+        );
+        assert_eq!(outcome.map[&root_id], root_id);
+        assert!(!outcome.map.contains_key("pi-rex-mol-kid"));
+        assert_eq!(outcome.problems.len(), 1, "{:?}", outcome.problems);
+        assert_eq!(outcome.problems[0].code, "bad_id");
+        assert_eq!(outcome.problems[0].id, "pi-rex-mol-kid");
+        assert!(
+            outcome.problems[0]
+                .detail
+                .contains("no unused child id is available under"),
+            "{}",
+            outcome.problems[0].detail
+        );
     }
 }

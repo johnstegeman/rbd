@@ -122,6 +122,15 @@ fn converts_the_fixture_and_exports_it_back() {
         "the report counts the records read: {:?}",
         run.stdout
     );
+    // The `gates:` text line: the await types, the rbd types written on the
+    // Gate notes and the count of gates whose type degraded (the mail gate).
+    assert_eq!(
+        report_line(&run, "gates: "),
+        "gates: await_type=gh:pr=2,gh:run=1,human=2,mail=1,timer=1 \
+         rbd_type=gh:pr=2,gh:run=1,human=3,timer=1 degraded=1",
+        "{:?}",
+        run.stdout
+    );
 
     // `rbd export --include-wisps` carries the fixture's issues, gates,
     // comments, memories and wisps.
@@ -278,9 +287,8 @@ fn json_output_is_the_report_object() {
     let envelope = run.json();
     assert_eq!(envelope["ok"], json!(true), "{envelope}");
     let data = envelope["data"].as_object().expect("data is an object");
-    let keys: Vec<&str> = data.keys().map(String::as_str).collect();
     assert_eq!(
-        keys,
+        json_keys(&envelope["data"]),
         vec![
             "mode",
             "source",
@@ -416,22 +424,7 @@ fn preflight_failure_exits_6_prints_the_report_and_writes_the_report_file() {
 
     assert_eq!(
         report["created"],
-        json!({
-            "issues": 0,
-            "wisps": 0,
-            "gates": 0,
-            "comments": 0,
-            "memories": 0,
-            "molecules": 0,
-            "molecule_steps": 0,
-            "edges": {
-                "BLOCKS": 0,
-                "WAITS_FOR": 0,
-                "PARENT_OF": 0,
-                "RELATED": 0,
-                "DISCOVERED_FROM": 0,
-            },
-        }),
+        zero_created(),
         "a blocked real conversion reports no created counts: {report}"
     );
 
@@ -1133,7 +1126,10 @@ fn report_line<'a>(run: &'a Run, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {prefix:?} line in the report: {:?}", run.stdout))
 }
 
-/// The keys of a JSON object in the order the report printed them.
+/// The keys of a JSON object in the order the report printed them:
+/// `serde_json`'s `preserve_order` feature is on in this build (relate enables
+/// it), so a parsed object keeps the order the binary printed rather than
+/// sorting the keys.
 fn json_keys(value: &Value) -> Vec<&str> {
     value
         .as_object()
@@ -1291,7 +1287,6 @@ fn report_json_carries_the_new_fields() {
         json!({"gh:pr": 1, "gh:run": 1, "human": 11, "timer": 3}),
         "{envelope}"
     );
-    assert_eq!(data["gates"]["by_rbd_type"]["human"], json!(11));
     assert_eq!(data["gates"]["degraded"], json!(6), "{envelope}");
     // The by-type maps print sorted by key.
     assert_eq!(
@@ -1310,9 +1305,10 @@ fn report_json_carries_the_new_fields() {
         vec!["edges", "fields", "labels", "comments", "metadata_keys"],
         "{envelope}"
     );
-    assert!(
-        data["dropped"]["metadata_keys"].is_object(),
-        "dropped.metadata_keys is an object: {envelope}"
+    assert_eq!(
+        data["dropped"]["metadata_keys"],
+        json!({}),
+        "a copied gate record key is never dropped: {envelope}"
     );
 
     assert_eq!(
@@ -1349,7 +1345,6 @@ fn report_json_carries_the_new_fields() {
         "{envelope}"
     );
     assert_eq!(data["dropped"]["metadata_keys"]["bad key"], json!(1));
-    assert_eq!(data["minted"]["by_reason"], json!({}), "{envelope}");
 }
 
 #[test]
@@ -1449,30 +1444,31 @@ fn dashed_prefix_conversion_reports_minted_ids() {
     assert_eq!(data["created"]["molecules"], json!(1), "{envelope}");
 }
 
+/// The problems of a report as `code:id`, one per problem, in report order.
+fn problem_class(report: &Value) -> Vec<String> {
+    report["problems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("problems is not an array: {report}"))
+        .iter()
+        .map(|problem| {
+            format!(
+                "{}:{}",
+                problem["code"].as_str().expect("a problem code"),
+                problem["id"].as_str().expect("a problem id")
+            )
+        })
+        .collect()
+}
+
+/// A blocked run of `foreign-prefix.jsonl` into a `pi-rex` store: nothing is
+/// planned, so both the dry run and the real run carry zero counts, exit 6,
+/// the `bad_id` problems and no store change.
 #[test]
-fn blocked_dry_run_keeps_counts_and_blocked_real_run_zeroes_them() {
-    // `foreign-prefix.jsonl` into a `pi-rex` store: nothing is planned, so both
-    // the dry run and the real run carry zero counts, exit 6, the `bad_id`
-    // problems and no store change.
+fn blocked_foreign_fixture_zeroes_both_runs() {
     let (f, cwd) = store_with_prefix("convert-blocked-foreign", "pi-rex");
     let data = data_dir(&f);
     let before = read_tree(&data);
     let foreign = fixture_arg("foreign-prefix.jsonl");
-    let problem_class = |report: &Value| -> Vec<String> {
-        report["problems"]
-            .as_array()
-            .unwrap_or_else(|| panic!("problems is not an array: {report}"))
-            .iter()
-            .map(|problem| {
-                format!(
-                    "{}:{}",
-                    problem["code"].as_str().expect("a problem code"),
-                    problem["id"].as_str().expect("a problem id")
-                )
-            })
-            .collect()
-    };
-
     let dry = run_as(
         &f,
         &cwd,
@@ -1536,10 +1532,13 @@ fn blocked_dry_run_keeps_counts_and_blocked_real_run_zeroes_them() {
         before,
         "a blocked real run writes nothing to the store"
     );
+}
 
-    // The molecules fixture plus one foreign-prefix record: the blocked dry run
-    // keeps every count it would have written, and the blocked real run zeroes
-    // them.
+/// A blocked conversion of the molecules fixture plus one foreign-prefix
+/// record: the blocked dry run keeps every count it would have written, and
+/// the blocked real run zeroes them.
+#[test]
+fn blocked_dry_run_keeps_counts_and_blocked_real_run_zeroes_them() {
     let (m, m_cwd) = store("convert-blocked-mixed");
     let m_data = data_dir(&m);
     let m_before = read_tree(&m_data);

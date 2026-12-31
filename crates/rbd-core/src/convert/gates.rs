@@ -65,6 +65,12 @@ pub fn gate_reason(issue: &BdIssue) -> String {
 /// whole number of seconds, strictly positive, and is rendered with units
 /// `d`, `h`, `m` and `s`, largest first, zero parts omitted (`1d` = 24h:
 /// `1800000000000` ns -> `30m`, `"24h0m0s"` -> `1d`, `"90m"` -> `1h30m`).
+///
+/// The Go duration reader behind this is deliberate duplication, not a second
+/// gate duration grammar: Go durations (`ns`, `us`, `µs`, `ms`, with compound
+/// strings like `24h0m0s`) and the `d`/`h`/`m`/`s` form `gates::parse_duration`
+/// reads are different languages. This converts only the export's text; the
+/// written `timeout` is still checked by `gates::validate_fields`.
 pub fn convert_timeout(value: Option<&serde_json::Value>) -> Option<String> {
     const NANOS_PER_SECOND: u128 = 1_000_000_000;
     let nanos: u128 = match value? {
@@ -106,7 +112,8 @@ pub fn convert_timeout(value: Option<&serde_json::Value>) -> Option<String> {
 /// Sum a Go duration string (`"24h0m0s"`, `"90m"`) into nanoseconds.
 ///
 /// One or more `<digits><unit>` segments back to back, no separators, with
-/// units `ns`, `us`, `µs`, `ms`, `s`, `m` and `h` (longest match first).
+/// units `ns`, `us`, `µs`, `μs`, `ms`, `s`, `m` and `h` (longest match first;
+/// Go accepts both micro signs, U+00B5 and U+03BC).
 /// `None` for anything else, including decimal or signed forms.
 fn parse_go_duration(text: &str) -> Option<u128> {
     if text.is_empty() {
@@ -131,6 +138,8 @@ fn parse_go_duration(text: &str) -> Option<u128> {
             (1_000u128, 2)
         } else if rest.starts_with("\u{b5}s") {
             (1_000u128, "\u{b5}s".len())
+        } else if rest.starts_with("\u{3bc}s") {
+            (1_000u128, "\u{3bc}s".len())
         } else if rest.starts_with("ms") {
             (1_000_000u128, 2)
         } else if rest.starts_with('s') {
@@ -305,8 +314,8 @@ pub fn plan_gates(
         // The reason is a body text the conversion writes, so its marker
         // lines are escaped before it is compared with an existing gate's
         // reason: a re-run finds the gate it wrote.
-        let (reason, reason_escaped) = escape_marker_lines(&gate_reason(gate));
-        let reason_escaped = reason_escaped > 0;
+        let (reason, escaped_lines) = escape_marker_lines(&gate_reason(gate));
+        let reason_escaped = escaped_lines > 0;
         let mut escaped_counted = false;
         let closed = gate.str("status").as_deref() == Some("closed");
         let gate_updated_at = gate.str("updated_at").as_deref().and_then(normalise_ts);
@@ -858,6 +867,16 @@ mod tests {
         assert_eq!(convert_timeout(Some(&s("0s"))), None);
         assert_eq!(convert_timeout(Some(&s("500ms"))), None);
         assert_eq!(convert_timeout(Some(&s("1us"))), None);
+        // A micro-second suffixed duration is parsed with either micro sign
+        // Go accepts, so a whole-second multiple of µs/μs converts.
+        assert_eq!(
+            convert_timeout(Some(&s("1000000\u{b5}s"))),
+            Some("1s".to_string())
+        );
+        assert_eq!(
+            convert_timeout(Some(&s("1000000\u{3bc}s"))),
+            Some("1s".to_string())
+        );
         assert_eq!(convert_timeout(Some(&s("1.5s"))), None);
         assert_eq!(convert_timeout(Some(&s("bogus"))), None);
         assert_eq!(convert_timeout(Some(&s(""))), None);
@@ -1050,17 +1069,24 @@ mod tests {
                 ("metadata", json!({"a": "1", "bad key": "2"})),
             ],
         );
+        // Two gated issues: the record creates two gates, each carrying the
+        // converted metadata, while its dropped keys are counted once for the
+        // record (plus the repeat record's copy below).
         let outcome = plan_gates(
             &[gate.clone(), gate],
-            &[blocks("bd-1", "bd-g")],
-            &id_set(&["bd-1"]),
+            &[blocks("bd-1", "bd-g"), blocks("bd-2", "bd-g")],
+            &id_set(&["bd-1", "bd-2"]),
             &StoreState::default(),
         );
-        assert_eq!(outcome.created, 1);
-        assert_eq!(
-            outcome.gates[0].metadata,
-            BTreeMap::from([("a".to_string(), "1".to_string())])
-        );
+        assert_eq!(outcome.created, 2);
+        for created in &outcome.gates {
+            assert_eq!(
+                created.metadata,
+                BTreeMap::from([("a".to_string(), "1".to_string())]),
+                "{}",
+                created.issue
+            );
+        }
         // The invalid key is counted for both records considered; the repeat
         // record's kept key goes nowhere and is counted as dropped too.
         assert_eq!(

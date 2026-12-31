@@ -9,8 +9,14 @@ use relate::{
 
 use crate::error::{Error, Result};
 
-/// The markdown vault's body properties: `description` is the bare note body,
-/// the rest render as `## <name>` sections (ADR 0001, decision 3).
+/// The names of the markdown vault's body properties, in the order the codec
+/// stores them: `description` is the bare note body, the rest render as
+/// `## <name>` sections (ADR 0001, decision 3). Anything that inspects body
+/// text for a section marker (`convert-from-bd` does) iterates this slice.
+pub const BODY_PROPERTY_NAMES: &[&str] = &["description", "design", "acceptance", "notes"];
+
+/// [`BODY_PROPERTY_NAMES`] joined the way `MarkdownBodyProperties::parse`
+/// reads them; `body_properties_match_the_name_list` pins the two together.
 pub const BODY_PROPERTIES: &str = "description,design,acceptance,notes";
 
 /// How a store is opened.
@@ -297,5 +303,19 @@ pub(crate) fn open_within(
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_properties_match_the_name_list() {
+        assert_eq!(BODY_PROPERTIES, BODY_PROPERTY_NAMES.join(","));
+        assert_eq!(
+            BODY_PROPERTY_NAMES[0], "description",
+            "the first property is the bare note body"
+        );
     }
 }

@@ -127,7 +127,6 @@ All notable changes to rbd are recorded in this file. The format is based on
   prefix refusal (grammar, over 32 characters, reserved) is exit 2 with a message naming the
   rule; previously any `[a-z0-9]+` prefix of any length was accepted, so a long explicit prefix
   is no longer accepted.
-
 - `rbd convert-from-bd` converts molecules, metadata, typed gates and dashed prefixes (ADR 0021).
   A non-template bd `molecule` issue with `mol_type` empty or `work` becomes an rbd molecule root
   with its parent-child descendants as steps (`step:` and `ws:` labels, statuses and closed state
@@ -149,6 +148,7 @@ All notable changes to rbd are recorded in this file. The format is based on
   relate's codec would read as a `## description`, `## design`, `## acceptance` or
   `## notes` section heading gets one leading space (so the codec reads it as prose),
   and the affected records count under `notes.heading_escaped`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

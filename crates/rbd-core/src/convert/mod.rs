@@ -33,22 +33,11 @@ pub use edges::{
     EdgeOutcome, ExistingGate, PlannedEdge, StoreState,
 };
 
-pub use ids::{
-    plan_ids, IdOutcome, REASON_ISSUE, REASON_MOLECULE_DESCENDANT, REASON_MOLECULE_ROOT,
-    REASON_MOLECULE_STEP,
-};
-
-pub use gates::{
-    convert_timeout, gate_id, gate_reason, plan_gates, translate_gate, GateOutcome, PlannedGate,
-};
-
-pub use markers::{escape_marker_lines, is_marker_line};
-
-pub use metadata::convert_metadata;
+pub use gates::{gate_id, gate_reason, plan_gates, GateOutcome, PlannedGate};
 
 pub use mapping::{
-    classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
-    normalise_ts, parse_priority, title_of, Class, StatusMapping,
+    classify, dropped_fields, map_status, map_type, normalise_labels, normalise_ts, parse_priority,
+    title_of, Class, StatusMapping,
 };
 
 pub use plan::{

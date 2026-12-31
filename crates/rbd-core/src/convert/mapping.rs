@@ -35,7 +35,7 @@ pub fn is_template_molecule(issue: &BdIssue) -> bool {
 }
 
 /// Classify a bd issue line in the contract's order: gate, then infra, then
-/// wisp, then molecule root, then issue.
+/// template molecule root, then wisp, then molecule root, then issue.
 pub fn classify(issue: &BdIssue) -> Class {
     if issue.str("issue_type").as_deref() == Some("gate") || issue.str("await_type").is_some() {
         return Class::Gate;
@@ -57,10 +57,15 @@ pub fn classify(issue: &BdIssue) -> Class {
     if issue.str("event_kind").is_some() {
         return Class::Infra("event".to_string());
     }
+    // A template molecule root is an Issue (type `epic`), never a molecule
+    // root, so it is classified before the wisp rule (contract rule 3).
+    if is_template_molecule(issue) {
+        return Class::Issue;
+    }
     if issue.bool("ephemeral") {
         return Class::Wisp;
     }
-    if issue.str("issue_type").as_deref() == Some("molecule") && !is_template_molecule(issue) {
+    if issue.str("issue_type").as_deref() == Some("molecule") {
         return Class::Molecule;
     }
     Class::Issue
@@ -340,6 +345,23 @@ mod tests {
             "issue_type",
             s("molecule")
         )])));
+        // Rule 3 is decided before rule 4: an ephemeral template molecule is
+        // an Issue, while an ephemeral non-template molecule is a wisp.
+        assert_eq!(
+            classify(&issue(&[
+                ("issue_type", s("molecule")),
+                ("is_template", serde_json::Value::Bool(true)),
+                ("ephemeral", serde_json::Value::Bool(true)),
+            ])),
+            Class::Issue
+        );
+        assert_eq!(
+            classify(&issue(&[
+                ("issue_type", s("molecule")),
+                ("ephemeral", serde_json::Value::Bool(true)),
+            ])),
+            Class::Wisp
+        );
         // The infra types keep their order before molecule.
         assert_eq!(
             classify(&issue(&[("issue_type", s("message"))])),
@@ -467,8 +489,14 @@ mod tests {
 
     #[test]
     fn map_type_keeps_the_rbd_types() {
-        for kept in crate::issues::TYPES {
-            assert_eq!(map_type(Some(kept)), ((*kept).to_string(), None), "{kept}");
+        // `molecule` is the one type this mapping never produces: it comes
+        // from the molecule-root rule (contract section 4), so the
+        // pass-through loop covers the rest of `TYPES`.
+        for kept in crate::issues::TYPES
+            .iter()
+            .filter(|kind| **kind != crate::issues::MOLECULE_TYPE)
+        {
+            assert_eq!(map_type(Some(*kept)), ((*kept).to_string(), None), "{kept}");
         }
     }
 

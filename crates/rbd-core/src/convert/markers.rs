@@ -3,7 +3,7 @@
 //! section 4).
 //!
 //! relate's markdown codec stores a note's body in its four body properties
-//! (`crate::store::BODY_PROPERTIES`): `description` renders bare and each later
+//! (`crate::store::BODY_PROPERTY_NAMES`): `description` renders bare and each later
 //! one under a `## <name>` heading. A value carrying such a heading line for
 //! any of the four names is refused when the note is written (another
 //! property's section would silently absorb the text; a duplicate section
@@ -11,7 +11,7 @@
 //! The conversion therefore prefixes every such line with one space, which the
 //! codec reads as prose; the text is otherwise kept byte for byte.
 
-use crate::store::BODY_PROPERTIES;
+use crate::store::BODY_PROPERTY_NAMES;
 
 /// True when `line` is a marker heading the markdown codec recognizes as a
 /// body-section boundary for one of the four body property names.
@@ -32,7 +32,7 @@ pub fn is_marker_line(line: &str) -> bool {
         None => heading,
     };
     let marker = marker.to_lowercase();
-    BODY_PROPERTIES.split(',').any(|name| name == marker)
+    BODY_PROPERTY_NAMES.iter().any(|name| *name == marker)
 }
 
 /// Prefix every marker line of `text` with one space, returning the new text
