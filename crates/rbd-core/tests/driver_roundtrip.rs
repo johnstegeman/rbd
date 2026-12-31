@@ -554,3 +554,53 @@ fn rendering_a_target_ref_that_is_not_label_qualified_is_a_validation_error() {
         err.message()
     );
 }
+
+/// ADR 0023: a hand-merged body property carrying a section-marker line that
+/// was never escaped renders instead of being refused by the checkpoint, and
+/// the rendered note reads back as the escaped text (the escape is idempotent,
+/// so the other properties are unchanged).
+#[test]
+fn an_unescaped_marker_line_in_a_body_property_renders_escaped() {
+    let fixture = Fixture::new("render-escape");
+    let note = Note {
+        label: "Issue".to_string(),
+        name: fixture.id.clone(),
+        props: [
+            (
+                "title".to_string(),
+                Prop::Text("Escaped on render".to_string()),
+            ),
+            ("priority".to_string(), Prop::Int(2)),
+            ("status".to_string(), Prop::Text("open".to_string())),
+            ("type".to_string(), Prop::Text("task".to_string())),
+            ("created_at".to_string(), Prop::Text(NOW.to_string())),
+            ("updated_at".to_string(), Prop::Text(NOW.to_string())),
+            (
+                "description".to_string(),
+                Prop::Text("## Acceptance criteria\nbody".to_string()),
+            ),
+            (
+                "notes".to_string(),
+                Prop::Text("## design\nnotes".to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        edges: BTreeMap::new(),
+    };
+    let bytes = render_note(&note).expect("the marker lines are escaped, not refused");
+    let path = fixture.write_variant("rendered", &bytes);
+    let read = read_note(&path, fixture.rel_path()).expect("read the rendered note back");
+    assert_eq!(
+        read.props.get("description"),
+        Some(&Prop::Text(" ## Acceptance criteria\nbody".to_string()))
+    );
+    assert_eq!(
+        read.props.get("notes"),
+        Some(&Prop::Text(" ## design\nnotes".to_string()))
+    );
+    assert_eq!(
+        read.props.get("title"),
+        Some(&Prop::Text("Escaped on render".to_string()))
+    );
+}

@@ -269,3 +269,76 @@ fn mol_pour_escapes_a_substituted_marker_heading() {
         "{shown}"
     );
 }
+
+/// A marker line that arrives through a `--var` value is escaped too: the pour
+/// substitutes the variables first and escapes the substituted description (in
+/// `create_note`), so the escape sees a heading the formula itself never had.
+#[test]
+fn mol_pour_escapes_a_marker_heading_from_a_variable_value() {
+    let (f, cwd) = store("mol-pour-var-marker");
+    const FORMULA: &str = concat!(
+        "formula = \"var-marker\"\n",
+        "version = 2\n",
+        "\n",
+        "[vars.who]\n",
+        "required = true\n",
+        "\n",
+        "[[steps]]\n",
+        "id = \"a\"\n",
+        "title = \"A\"\n",
+        "description = \"{{who}} says\"\n",
+    );
+    f.write("formulas/var-marker.formula.toml", FORMULA)
+        .expect("write the formula");
+    let file = f.path("formulas/var-marker.formula.toml");
+    let file = file.to_str().expect("the formula path is UTF-8");
+
+    let poured = ok_json(
+        &f,
+        &cwd,
+        &[
+            "mol",
+            "pour",
+            "var-marker",
+            "--file",
+            file,
+            "--var",
+            "who=## Acceptance criteria\nada",
+        ],
+    );
+    let step_id = poured["data"]["steps"]
+        .as_array()
+        .and_then(|steps| steps.first())
+        .and_then(|step| step["id"].as_str())
+        .expect("the first step's id")
+        .to_string();
+
+    let shown = common::show(&f, &cwd, &step_id);
+    assert_eq!(
+        shown["description"], " ## Acceptance criteria\nada says",
+        "{shown}"
+    );
+}
+
+#[test]
+fn update_escapes_design_and_acceptance_markers() {
+    let (f, cwd) = store("update-design-acceptance");
+    let issue = create_issue(&f, &cwd, "body sections", "ada");
+    let run = run_as(
+        &f,
+        &cwd,
+        &[
+            "update",
+            &issue,
+            "--design",
+            "## Design decisions\nd",
+            "--acceptance",
+            "## Acceptance criteria\na",
+        ],
+        "ada",
+    );
+    run.ok();
+    let shown = common::show(&f, &cwd, &issue);
+    assert_eq!(shown["design"], " ## Design decisions\nd", "{shown}");
+    assert_eq!(shown["acceptance"], " ## Acceptance criteria\na", "{shown}");
+}

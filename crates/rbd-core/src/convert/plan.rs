@@ -962,7 +962,7 @@ impl Planner<'_> {
                 .and_then(normalise_ts)
                 .unwrap_or_else(|| issue_created_at.to_string());
             let text = escape_body_text(&comment.text);
-            let changed = text != comment.text;
+            let changed = text.as_str() != comment.text.as_str();
             escaped |= changed;
             self.planned_comment_ids.insert(id.clone());
             self.comments.push(PlannedComment {

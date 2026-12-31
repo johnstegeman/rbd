@@ -50,6 +50,10 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("a\r\n## notes\r\nb", "a\r\n ## notes\r\nb"),
     ("## notes\r\n", " ## notes\r\n"),
+    // A marker as the last line with no trailing newline, and a marker after
+    // a blank first line: the walk is `split_inclusive('\n')` and keeps both.
+    ("body\n## notes", "body\n ## notes"),
+    ("\n## notes", "\n ## notes"),
     ("## notebook", "## notebook"),
     ("### Acceptance", "### Acceptance"),
     ("##  notes", "##  notes"),
@@ -112,24 +116,26 @@ fn marker_lines_are_escaped_into_the_store_and_read_back_with_the_space() {
 }
 
 /// Every row of the escape table, written as an issue description and read
-/// back through `show` and `export`: the stored text is the escaped text, and
-/// no reader undoes the space (ADR 0023, one-way).
+/// back through `show` and `export`: the stored text is the row's expected
+/// value, the literal the table pins (not recomputed through the function
+/// under test), and no reader undoes the space (ADR 0023, one-way).
 ///
-/// A row whose first line is a marker is escaped to start with a space, and
-/// relate cannot hold a value with outer whitespace in the body — it stores
-/// that property as frontmatter instead of the bare body — so the storage
-/// form differs while the text, `show` and `export` read back identically.
+/// A row whose first line is a marker is escaped to start with a space (and a
+/// row with a leading blank line starts with whitespace), and relate cannot
+/// hold a value with outer whitespace in the body — it stores that property as
+/// frontmatter instead of the bare body — so the storage form differs while
+/// the text, `show` and `export` read back identically.
 #[test]
 fn every_escape_table_variant_round_trips_as_a_description() {
     let data = temp_data("markers-table");
-    let inputs: Vec<&str> = TABLE
+    let rows: Vec<(&str, &str)> = TABLE
         .iter()
-        .map(|(input, _)| *input)
-        .filter(|input| !input.is_empty())
+        .copied()
+        .filter(|(input, _)| !input.is_empty())
         .collect();
     let ids = with_store_write(&data, |conn| {
-        let mut ids = Vec::with_capacity(inputs.len());
-        for input in &inputs {
+        let mut ids = Vec::with_capacity(rows.len());
+        for (input, _) in &rows {
             let digest = create_issue(
                 conn,
                 &NewIssue {
@@ -155,13 +161,10 @@ fn every_escape_table_variant_round_trips_as_a_description() {
         Ok((shown, exported))
     })
     .expect("reopen, show and export");
-    for (input, (id, issue)) in inputs.iter().zip(ids.iter().zip(shown.iter())) {
-        // The escape table's right-hand side, recomputed through the function
-        // under test; the first test pins it to the literal expectations.
-        let want = escape_body_text(input);
+    for ((input, want), (id, issue)) in rows.iter().zip(ids.iter().zip(shown.iter())) {
         assert_eq!(
             issue.description.as_deref(),
-            Some(want.as_str()),
+            Some(*want),
             "show {id} for {input:?}"
         );
         // The exported line reads the same stored text: no reader undoes the
@@ -175,7 +178,7 @@ fn every_escape_table_variant_round_trips_as_a_description() {
             .unwrap_or_else(|| panic!("no export line for {id}"));
         assert_eq!(
             line["description"].as_str(),
-            Some(want.as_str()),
+            Some(*want),
             "export {id} for {input:?}"
         );
     }

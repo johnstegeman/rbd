@@ -101,8 +101,18 @@ fn body_error(message: &str) -> Option<Error> {
 fn body_property_in(message: &str) -> Option<&'static str> {
     BODY_PROPERTY_NAMES
         .iter()
-        .find(|name| message.contains(&format!("'{name}'")))
         .copied()
+        .find(|name| quoted_in(message, name))
+}
+
+/// True when `message` carries `'<name>'`: the allocation-free check behind
+/// [`body_property_in`].
+fn quoted_in(message: &str, name: &str) -> bool {
+    message.match_indices('\'').any(|(open, _)| {
+        message[open + 1..]
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('\''))
+    })
 }
 
 /// Map a relate error from opening the store: a body refusal from the loader's
@@ -119,9 +129,9 @@ fn map_open_error(err: relate::Error) -> Error {
 /// the note carries; everything else goes to [`map_relate_error`].
 pub(crate) fn map_write_error(db: &Database, err: relate::Error) -> Error {
     let message = err.to_string();
-    if !message.contains("body: ") {
+    let Some(fallback) = body_error(&message) else {
         return map_relate_error(err);
-    }
+    };
     if let Some(name) = body_property_in(&message) {
         return Error::Validation(format!("body text refused: {message} (property {name})"));
     }
@@ -135,19 +145,24 @@ pub(crate) fn map_write_error(db: &Database, err: relate::Error) -> Error {
             }
         }
     }
-    body_error(&message).expect("the message carries a body error")
+    fallback
 }
 
 /// The note path relate's message names (`<Label>/<name>.md`), when it names
 /// one of the four labels that carry body text.
 fn note_path_in(message: &str) -> Option<String> {
-    const LABELS: [&str; 4] = ["Issue", "Wisp", "Comment", "Memory"];
+    const LABELS: [(&str, &str); 4] = [
+        ("Issue", "Issue/"),
+        ("Wisp", "Wisp/"),
+        ("Comment", "Comment/"),
+        ("Memory", "Memory/"),
+    ];
     for (index, _) in message.char_indices() {
         let rest = &message[index..];
-        let Some((label, after)) = LABELS.iter().find_map(|label| {
-            let prefix = format!("{label}/");
-            rest.strip_prefix(&prefix).map(|after| (*label, after))
-        }) else {
+        let Some((label, after)) = LABELS
+            .iter()
+            .find_map(|(label, prefix)| rest.strip_prefix(*prefix).map(|after| (*label, after)))
+        else {
             continue;
         };
         if let Some(previous) = message[..index].chars().next_back() {
@@ -173,6 +188,10 @@ fn note_path_in(message: &str) -> Option<String> {
 /// relate's own message alone).
 fn body_properties_of(db: &Database, note_path: &str) -> Option<Vec<&'static str>> {
     let (label, file) = note_path.split_once('/')?;
+    debug_assert!(
+        matches!(label, "Issue" | "Wisp" | "Comment" | "Memory"),
+        "the note label {label} carries no body property"
+    );
     let name = file.strip_suffix(".md")?;
     let mut conn = db.connect().ok()?;
     let mut params = std::collections::BTreeMap::new();

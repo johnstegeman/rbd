@@ -26,8 +26,8 @@ use crate::store::BODY_PROPERTY_NAMES;
 /// `split_inclusive('\n')`, so each line carries its own ending. Idempotent:
 /// an escaped line starts with a space and is no longer a marker.
 ///
-/// ADR 0023: the recognition is relate 1.7.0's `marker_heading`
-/// (`relate-markdown/src/body.rs`) exactly — see [`is_marker_line`].
+/// ADR 0023: the recognition is relate-markdown 1.7.0's
+/// `src/body.rs::marker_heading` exactly — see [`is_marker_line`].
 pub fn escape_body_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -93,6 +93,14 @@ mod tests {
             "##",
             "## ",
             "text ## notes",
+            // The four fold/prefix rows `tests/body_markers.rs` pins too: the
+            // identity fold is lowercase then NFC compose, so a combining
+            // acute, a dotted capital I and a long s never fold to a name, and
+            // the prefix must be exactly `## ` (a tab is not the space).
+            "## de\u{0301}sign",
+            "## DES\u{0130}GN",
+            "## note\u{017F}",
+            "##\tnotes",
         ] {
             assert!(
                 !is_marker_line(line),

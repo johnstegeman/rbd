@@ -398,27 +398,16 @@ fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
     push_opt(&mut props, "claimed_by", &note.claimed_by);
     push_opt(&mut props, "claimed_at", &note.claimed_at);
     push_opt(&mut props, "external_ref", &note.external_ref);
-    // ADR 0023: the four body properties escape their marker lines at the
-    // bind. The planner has already escaped them through the same function and
-    // the escape is idempotent, so the text written is the escaped text either
-    // way; these calls are what keeps this write path off the allowlist of
-    // `tests/body_escape_chokepoint.rs`.
-    if let Some(text) = &note.description {
-        let escaped = Some(escape_body_text(text));
-        push_opt(&mut props, "description", &escaped);
-    }
-    if let Some(text) = &note.design {
-        let escaped = Some(escape_body_text(text));
-        push_opt(&mut props, "design", &escaped);
-    }
-    if let Some(text) = &note.acceptance {
-        let escaped = Some(escape_body_text(text));
-        push_opt(&mut props, "acceptance", &escaped);
-    }
-    if let Some(text) = &note.notes {
-        let escaped = Some(escape_body_text(text));
-        push_opt(&mut props, "notes", &escaped);
-    }
+    // ADR 0023: the planner already escaped the four body properties through
+    // the same function and the escape is idempotent, so escaping them again
+    // at the bind (the literal call `tests/body_escape_chokepoint.rs` looks
+    // for) writes the same text.
+    let escaped =
+        |value: &Option<String>| value.as_ref().map(|body| escape_body_text(body.as_str()));
+    push_opt(&mut props, "description", &escaped(&note.description));
+    push_opt(&mut props, "design", &escaped(&note.design));
+    push_opt(&mut props, "acceptance", &escaped(&note.acceptance));
+    push_opt(&mut props, "notes", &escaped(&note.notes));
     let metadata = (!note.metadata.is_empty()).then_some(&note.metadata);
     create_node(conn, note.label, &props, metadata)
 }

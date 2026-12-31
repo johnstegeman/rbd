@@ -383,6 +383,31 @@ fn notes_reports_an_unparseable_note() {
     );
 }
 
+/// ADR 0023: a note whose body carries a duplicated section is a relate body
+/// refusal at open, which rbd maps to `Error::Validation`; doctor classifies
+/// that as a parse failure and names the note instead of reporting a generic
+/// open failure.
+#[test]
+fn notes_names_a_note_with_a_duplicated_body_section() {
+    let (f, cwd) = store("doctor-notes-dup-section");
+    let issue_dir = data_dir(&f).join("Issue");
+    std::fs::create_dir_all(&issue_dir).expect("create the Issue directory");
+    std::fs::write(
+        issue_dir.join("rbd-zzzz.md"),
+        "---\ntype: Issue\ntype_property: task\nname: rbd-zzzz\n\
+         title: \"Duplicated section\"\n---\n\n\
+         a\n## notes\nb\n\n## notes\n\nn\n",
+    )
+    .expect("write the duplicated-section note");
+
+    let run = doctor_json(&f, &cwd, &[]);
+    run.failed(6);
+    assert_eq!(status(&run, "notes"), "error");
+    let notes = message(&run, "notes");
+    assert!(notes.contains("rbd-zzzz.md"), "{notes:?}");
+    assert!(notes.contains("unparseable note"), "{notes:?}");
+}
+
 #[test]
 fn notes_names_a_note_that_makes_the_store_open_fail() {
     let (f, cwd) = store("doctor-notes-open-fail");

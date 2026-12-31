@@ -28,6 +28,20 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/rbd-core/src/mol.rs", "write_note"),
 ];
 
+/// The functions the scan must see: every write path that binds a body
+/// property. Pinning the whole set (not just its non-emptiness) fails when a
+/// write path is added or its scan hits change, so the allowlist and the
+/// escaping genuinely cover everything.
+const EXPECTED_HITS: &[(&str, &str)] = &[
+    ("crates/rbd-core/src/comments.rs", "add_comment"),
+    ("crates/rbd-core/src/convert/store.rs", "write_comment"),
+    ("crates/rbd-core/src/convert/store.rs", "write_note"),
+    ("crates/rbd-core/src/issues.rs", "create_note"),
+    ("crates/rbd-core/src/issues.rs", "update_issue"),
+    ("crates/rbd-core/src/memories.rs", "create_memory"),
+    ("crates/rbd-core/src/memories.rs", "update_memory"),
+    ("crates/rbd-core/src/mol.rs", "write_note"),
+];
 /// The source directories the scan reads, relative to the workspace root.
 const SOURCE_DIRS: [&str; 3] = [
     "crates/rbd-core/src",
@@ -39,12 +53,15 @@ const SOURCE_DIRS: [&str; 3] = [
 /// them. A write path that opens another way (`pub async fn`, a macro) is not
 /// split out: its lines stay with the function above it, which is still
 /// scanned.
-const OPENERS: [&str; 5] = [
+const OPENERS: [&str; 8] = [
     "fn ",
     "pub fn ",
     "pub(crate) fn ",
     "pub(super) fn ",
     "async fn ",
+    "pub async fn ",
+    "pub(crate) async fn ",
+    "pub unsafe fn ",
 ];
 
 /// One function the scan saw: the file it lives in (relative to the workspace
@@ -122,6 +139,22 @@ fn no_write_binds_a_body_property_without_escape_body_text() {
              any more, so the entry hides nothing; remove it"
         );
     }
+
+    let mut found: Vec<String> = hits
+        .iter()
+        .map(|hit| format!("{}::{}", hit.file, hit.name))
+        .collect();
+    found.sort();
+    let mut expected: Vec<String> = EXPECTED_HITS
+        .iter()
+        .map(|(file, name)| format!("{file}::{name}"))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        found, expected,
+        "the scan's hit set changed: add the new write path to EXPECTED_HITS (and escape its \
+         text, or allowlist it with a reason) and drop a path that is no longer a hit"
+    );
 }
 
 /// Every `.rs` file under `dir`, in a stable order.

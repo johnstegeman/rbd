@@ -174,8 +174,8 @@ pub fn remember(
     // ADR 0023: a Memory's body is its `description` property. The escape
     // runs before the checks and the comparisons, so the 2048-byte limit and
     // the no-op test both apply to the text that is stored.
-    let escaped = escape_body_text(text);
-    let text = escaped.as_str();
+    let text = escape_body_text(text);
+    let text = text.as_str();
     check_text(text)?;
     match key {
         Some(key) => {

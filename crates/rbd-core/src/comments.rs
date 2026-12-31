@@ -49,9 +49,8 @@ pub struct Comment {
 /// stored, after [`escape_body_text`] has escaped its marker lines (ADR 0023),
 /// and the returned `Comment` carries that escaped text. A closed issue
 /// accepts comments and nothing is set on the issue, so `updated_at` never
-/// moves and a comment
-/// never causes an issue merge. A colliding id retries with a fresh nonce up
-/// to [`ID_ATTEMPTS`] times, then exit 6.
+/// moves and a comment never causes an issue merge. A colliding id retries
+/// with a fresh nonce up to [`ID_ATTEMPTS`] times, then exit 6.
 pub fn add_comment(
     conn: &mut Connection,
     issue: &str,
@@ -65,7 +64,8 @@ pub fn add_comment(
     // marker lines are escaped before the length check (the limit applies to
     // the text that is stored) and the escaped text is what the write binds
     // and what this call returns.
-    let text = &escape_body_text(text);
+    let text = escape_body_text(text);
+    let text = text.as_str();
     check_text(text)?;
     for attempt in 0..ID_ATTEMPTS {
         let id = mint_short_id(
