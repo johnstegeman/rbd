@@ -296,6 +296,39 @@ when `mol.formula` is not already a key and the map already holds 256 keys **(bu
 skipped-infra or preflight-problem record's metadata is never converted; its keys are counted
 under `dropped.metadata_keys` once per record, so nothing is lost **(builder call)**.
 
+### Body-section marker lines
+
+relate's markdown codec stores a note's body in its four body properties (`store::BODY_PROPERTIES` =
+`description,design,acceptance,notes`): the first renders bare and each later one under a
+`## <name>` section heading, and the codec refuses any value that contains a marker heading for one
+of those properties (another property's section would silently absorb the text; a duplicate section
+fails the open). A bd body text containing such a line therefore cannot be written as it stands —
+the pi-rex export has two such records: `pi-rex-b9y` (description has `## Acceptance criteria`) and
+`pi-rex-ve8` (`## Acceptance`), both with `acceptance_criteria` set (owner ruling, 2026-12-30).
+
+- **Predicate**: the codec's own recognition (`relate-markdown` `marker_heading`), not a separate
+  heading regex: a line that, after `trim_end`, starts with the exact ATX prefix `## ` (no
+  leading indent), whose first whitespace-separated word case-folds to one of the four body
+  property names. `## Acceptance criteria` matches `acceptance` (the first word is the marker and
+  the trailing words stay); `## NOTES` matches `notes` (the fold is case-insensitive);
+  `### Acceptance` does not (the prefix is `## ` exactly, so a heading level of three or more is
+  prose); `## notebook` does not (the word is a boundary). The vault's fold is
+  `compose(to_lowercase)`; for these four ASCII property names equality after NFC composition is
+  equality of `str::to_lowercase` (composition cannot turn a non-ASCII sequence into these ASCII
+  names), so rbd mirrors the predicate without a new dependency.
+- **Neutralisation**: every line of a body-carrying text that matches the predicate gets one leading
+  space; the codec then reads it as prose and the text is otherwise kept. Applied to every
+  body-carrying text the conversion writes: an Issue's `description`, `design`, `acceptance` and
+  `notes` (plain issues, molecule roots, steps, descendants, template molecules), a wisp's body, a
+  comment's text (stored in its `description`), a memory's text (its `description`), and a gate's
+  `reason`. All four property names are covered whether or not the record also carries the matching
+  field (an unmatched marker moves text into another section silently).
+- **Report**: `notes.heading_escaped` counts the affected records — one bd issue line, gate record or
+  memory line from which at least one marker line was neutralised (pi-rex: 2). The dry run applies
+  the same rule, so it reports the same outcome as the real run for such records.
+- **Scope**: conversion only and interim; the general write-path fix is bead `rbd-d3xq`. The rule
+  is documented in `docs/design/convert-from-bd.md` section 4. No ADR text changes.
+
 ### Issue types
 
 `mapping::map_type` reads `issues::TYPES` instead of the frozen `BD_KEPT_TYPES`: a bd `issue_type`
@@ -334,7 +367,7 @@ figures on the existing lines:
   "skipped": {"infra": {"total": 0, "by_type": {}}, "orphan_gates": [], "unknown_type": 0},
   "gates": {"by_await_type": {}, "by_rbd_type": {}, "degraded": 0},
   "dropped": {"edges": {"dangling": 0, "wisp": 0, "identity": 0, "self": 0, "duplicate": 0}, "fields": {}, "labels": 0, "comments": 0, "metadata_keys": {}},
-  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": [], "empty_title": 0},
+  "notes": {"blocked_to_open": 0, "in_progress_unclaimed": 0, "extra_parent": 0, "cycle_downgraded": [], "unknown_status": {}, "unknown_dep_type": {}, "memory_key_changed": [], "empty_title": 0, "heading_escaped": 0},
   "minted": {"count": 0, "by_reason": {}},
   "templates": 0,
   "problems": [],
@@ -348,6 +381,8 @@ figures on the existing lines:
   children of molecule roots (deeper descendants count in `created.issues` alone).
 - `minted.count` is the sum of `by_reason`; the map is keyed by the four reasons above, sorted.
 - `dropped.metadata_keys` is a map keyed by metadata key name, sorted.
+- `notes.heading_escaped` counts the records whose body text had marker lines neutralised; the text
+  `notes:` line carries it after `empty_title=`.
 - The text report lines become: `created: ... molecules=<n> molecule_steps=<n> ...`,
   `gates: await_type=... rbd_type=... degraded=<n>`,
   `dropped: ... metadata_keys=<pairs or none>`, and a new `minted: count=<n> by_reason=<pairs or
@@ -386,7 +421,8 @@ fresh store created with `rbd init --prefix pi-rex`. Record on the bead: counts 
 by reason, gates created / degraded / orphans, the timeout form seen (none: the pi-rex export has
 no `timeout`, `await_id` or typed gate — the fixtures cover both forms), dropped metadata keys (none
 expected: the 45 metadata-carrying records are all flat `review.verdict=done`), template roots
-turned into epics (none), and the number of open molecule roots after conversion.
+turned into epics (none), the number of open molecule roots after conversion, and the records whose
+body text had marker lines neutralised (2).
 
 Recon figures from the copy taken on 2026-12-30 (the frozen export for the run is the same data):
 
@@ -398,8 +434,9 @@ Recon figures from the copy taken on 2026-12-30 (the frozen export for the run i
 | gates | 52, all `await_type=human`, no `timeout`, no `await_id`, no metadata; every gate attached to exactly 1 issue; 0 orphans |
 | gate ids | 10 standalone (`pi-rex-…`, kept); 42 gate records inside molecules are Gate notes with derived `gate-<8>` ids (neither kept nor minted) |
 | molecule roots | 14, all closed, `mol_type` empty, no templates, title `superpowers-workflow`, `ws:` label |
-| molecule trees | 210 direct `PARENT_OF` children (15 per root; 42 of them gate records) and 120 deeper dotted descendants (`…​.1`–`.10`) — 315 records inside molecules, of which 168 direct children and 120 deeper ones are Issue notes |
-| expected minted | 302 = 14 `molecule_root` + 168 `molecule_step` + 120 `molecule_descendant` |
+| molecule trees | 210 direct `PARENT_OF` children (15 per root; 42 of them gate records, so 168 Issue steps) and 105 deeper dotted descendants inside molecule trees (`…​.1`–`.10`); another 15 dotted ids (`pi-rex-2dzh.1`–`.10`, `pi-rex-40k0.1`–`.5`) are children of standalone non-molecule parents and keep their valid ids |
+| expected minted | 287 = 14 `molecule_root` + 168 `molecule_step` + 105 `molecule_descendant` (the 120 dotted ids count 105 in molecules and 15 kept outside) |
+| heading-escaped records | 2 (`pi-rex-b9y`, `pi-rex-ve8`) |
 | expected created | issues 330 (382 issue lines − 52 gate records), gates 52, molecules 14, molecule_steps 168 |
 | suffix-less step order | all 14 molecules: steps tie on `created_at` and their `created_at` order differs from the `blocks` order, so the topological order of `blocks` edges numbers them |
 | metadata | 45 records, all `review.verdict=done` (string) |
@@ -470,6 +507,12 @@ export, `created.gates` = 52, and `gates` counts add up to 52 (created + existin
 - **Types**: the four new rows end to end through `show`, `list --type` and `export`.
 - **Prefix**: the dashed-prefix fixture converts into a `pi-rex` store; minted ids pass
   `label_shape_reason` and `doctor`.
+- **Body-section marker lines**: the predicate (`## Acceptance criteria`, `## NOTES`, `## Notes title`,
+  `### Acceptance`, `## notebook`) proved against `pi-rex-b9y` and `pi-rex-ve8`-shaped records and
+  variants of case, trailing words and heading level; every body text (issue's four fields, wisp,
+  comment, memory, gate reason) is neutralised; `notes.heading_escaped` counts affected records
+  once; the escaped text round-trips through a real store and `show`/`export`; the dry run reports
+  it too.
 - **Atomicity, dry run, re-run**: the existing tests keep passing; a dry run reports the same
   counts as the real run; a second run into the same store creates nothing and leaves every file
   byte-identical; a blocked run zeroes the new created/minted/gates figures too.
