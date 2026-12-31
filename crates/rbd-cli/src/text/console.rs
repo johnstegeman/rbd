@@ -70,3 +70,21 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{probe_ansi, ConsoleGuard};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe answers with a bool and a guard that drops cleanly, on every
+    /// platform. Its value is never asserted: under test stdout may not be a
+    /// console.
+    #[test]
+    fn probe_returns_a_bool_and_a_droppable_guard() {
+        let (supported, guard) = probe_ansi();
+        let _: bool = supported;
+        // On Windows the guard's Drop restores the console mode; off Windows
+        // there is nothing to restore, which clippy flags.
+        #[allow(clippy::drop_non_drop)]
+        drop(guard);
+    }
+}
