@@ -2,13 +2,17 @@
 //! leading space on write. The escape table, and the store drift table that
 //! proves relate agrees with the predicate line by line.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 mod common;
 
-use common::temp_data;
+use common::{fresh, temp_data};
 use rbd_core::{
-    add_comment, create_issue, create_wisp, escape_body_text, export_lines, list_comments, recall,
-    remember, show_issue, show_wisp, update_issue, with_store_read, with_store_write, IssueUpdate,
-    NewIssue,
+    add_comment, convert_from_bd, create_issue, create_wisp, escape_body_text, export_lines,
+    list_comments, list_issues, recall, remember, show_issue, show_wisp, update_issue,
+    with_store_read, with_store_write, ConvertInput, ConvertRequest, Error, IssueUpdate,
+    ListFilter, NewIssue,
 };
 
 /// The timestamp every write in this file carries.
@@ -297,4 +301,209 @@ fn every_body_carrying_label_stores_an_escaped_marker_line() {
         Ok(())
     })
     .expect("read back escaped text");
+}
+
+/// Every file under `root` that is store content (the notes and the committed
+/// ontology), path to bytes. Relate's own cache and lease files (`.relate/`,
+/// `.relate.lock`, `.relate.writer`) are skipped: they are rebuilt state, not
+/// notes.
+fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).expect("read the directory") {
+            let path = entry.expect("a directory entry").path();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with(".relate") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).expect("read the file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, &mut out);
+    out
+}
+
+/// ADR 0023: a NUL byte in a body property is relate's body refusal, which
+/// rbd maps to `Error::Validation` (exit 6) naming the record and the body
+/// properties the note carries. The refusal happens at the checkpoint after
+/// the commit, so the store stays usable and the refused write is not left
+/// pending.
+#[test]
+fn a_nul_byte_in_a_body_property_is_validation_naming_the_properties() {
+    let data = temp_data("nul");
+    let err = with_store_write(&data, |conn| {
+        create_issue(
+            conn,
+            &NewIssue {
+                title: "nul".to_string(),
+                description: Some("a\0b".to_string()),
+                acceptance: Some("acc".to_string()),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            NOW,
+        )
+        .map(|_| ())
+    })
+    .expect_err("refused");
+    match &err {
+        Error::Validation(msg) => {
+            // relate 1.7.0 renders: "folder codec 'markdown': unsupported: Issue/<id>.md: body: NUL byte in body text"
+            assert!(msg.contains("body: NUL byte in body text"), "{msg}");
+            assert!(msg.contains("Issue/"), "the record is named: {msg}");
+            assert!(
+                msg.contains("description") && msg.contains("acceptance"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 6);
+
+    // The refusal happens at the checkpoint after the commit: the store stays
+    // usable and the refused write is not left pending.
+    let id = with_store_write(&data, |conn| {
+        create_issue(
+            conn,
+            &NewIssue {
+                title: "after".to_string(),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            NOW,
+        )
+    })
+    .expect("a later create succeeds")
+    .id;
+    with_store_read(&data, |conn| {
+        let all = list_issues(
+            conn,
+            &ListFilter {
+                all: true,
+                ..ListFilter::default()
+            },
+        )?;
+        assert_eq!(
+            all.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(),
+            vec!["after"]
+        );
+        assert_eq!(show_issue(conn, &id, false)?.title, "after");
+        Ok(())
+    })
+    .expect("list and show work after the refusal");
+}
+
+/// ADR 0023: a conversion with one NUL record is `Error::Validation` (exit 6),
+/// names the record and its body properties, writes no file, and leaves the
+/// store usable: a later clean export converts and the refused record is
+/// absent.
+#[test]
+fn convert_refuses_a_nul_record_with_validation_and_writes_no_notes() {
+    let data = fresh("nul-convert");
+    let root = data.parent().expect("the store root").to_path_buf();
+    let nul_export = root.join("nul.jsonl");
+    std::fs::write(
+        &nul_export,
+        concat!(
+            r#"{"id":"bd-nul1","title":"Nul record","status":"open","priority":2,"issue_type":"task","#,
+            r#""description":"a\u0000b","acceptance_criteria":"acc","created_at":"2026-12-22T17:52:01.123Z","#,
+            r#""updated_at":"2026-12-22T17:52:01.123Z","created_by":"tester"}"#,
+            "\n"
+        ),
+    )
+    .expect("write the nul export");
+    let before = tree_bytes(&data);
+    let err = convert_from_bd(&ConvertRequest {
+        data: data.clone(),
+        prefix: "bd".to_string(),
+        input: ConvertInput::File(nul_export),
+        dry_run: false,
+        skip_invalid: false,
+        actor: "tester".to_string(),
+    })
+    .expect_err("the nul record is refused");
+    match &err {
+        Error::Validation(msg) => {
+            assert!(msg.contains("body: NUL byte in body text"), "{msg}");
+            assert!(msg.contains("Issue/"), "the record is named: {msg}");
+            assert!(
+                msg.contains("description") && msg.contains("acceptance"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 6);
+    assert_eq!(
+        tree_bytes(&data),
+        before,
+        "no note or ontology file changed"
+    );
+    let listed = with_store_read(&data, |conn| {
+        list_issues(
+            conn,
+            &ListFilter {
+                all: true,
+                ..ListFilter::default()
+            },
+        )
+    })
+    .expect("list after the refusal");
+    assert!(listed.is_empty(), "{listed:?}");
+
+    // The store stays usable: a clean export converts and the refused record
+    // is absent.
+    let clean_export = root.join("clean.jsonl");
+    std::fs::write(
+        &clean_export,
+        concat!(
+            r#"{"id":"bd-ok1","title":"Clean record","status":"open","priority":2,"issue_type":"task","#,
+            r#""created_at":"2026-12-22T17:52:01.123Z","updated_at":"2026-12-22T17:52:01.123Z","#,
+            r#""created_by":"tester"}"#,
+            "\n"
+        ),
+    )
+    .expect("write the clean export");
+    let outcome = convert_from_bd(&ConvertRequest {
+        data: data.clone(),
+        prefix: "bd".to_string(),
+        input: ConvertInput::File(clean_export),
+        dry_run: false,
+        skip_invalid: false,
+        actor: "tester".to_string(),
+    })
+    .expect("a clean export converts");
+    assert_eq!(outcome.report.created.issues, 1);
+    let listed = with_store_read(&data, |conn| {
+        list_issues(
+            conn,
+            &ListFilter {
+                all: true,
+                ..ListFilter::default()
+            },
+        )
+    })
+    .expect("list after the clean convert");
+    assert_eq!(
+        listed.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        vec!["bd-ok1"]
+    );
+    let mut notes: Vec<String> = std::fs::read_dir(data.join("Issue"))
+        .expect("the Issue notes")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // Relate writes a directory index beside the notes; it is not a note.
+        .filter(|name| name != "index.md")
+        .collect();
+    notes.sort();
+    assert_eq!(notes, vec!["bd-ok1.md"]);
 }

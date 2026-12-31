@@ -1,6 +1,6 @@
 //! `open_store` is the only place relate is opened.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use relate::{
     Connection, Database, MarkdownBodyProperties, OpenMode as RelateOpenMode, OpenOptions,
@@ -31,9 +31,12 @@ pub enum OpenMode {
 }
 
 /// An open store. Closing it checkpoints the pending writes (writable opens
-/// only), which is when relate writes its notes.
+/// only), which is when relate writes its notes. A body refusal at the
+/// checkpoint discards relate's cache directory (`.relate/`) so the offline
+/// notes stay the source of truth and the refused commit is not replayed.
 pub struct Store {
-    db: Database,
+    db: Option<Database>,
+    path: PathBuf,
     mode: OpenMode,
     closed: bool,
 }
@@ -71,6 +74,108 @@ pub(crate) fn map_relate_error(err: relate::Error) -> Error {
     }
 }
 
+/// Map a relate error from a write-side checkpoint to rbd's vocabulary: a
+/// body refusal (relate's message carries `"body: "`) is [`Error::Validation`]
+/// (exit 6, ADR 0023); everything else goes to [`map_relate_error`].
+pub(crate) fn map_write_error(db: &Database, err: relate::Error) -> Error {
+    let message = err.to_string();
+    if !message.contains("body: ") {
+        return map_relate_error(err);
+    }
+    if let Some(name) = BODY_PROPERTY_NAMES
+        .iter()
+        .find(|name| message.contains(&format!("'{name}'")))
+    {
+        return Error::Validation(format!("body text refused: {message} (property {name})"));
+    }
+    let note = note_path_in(&message);
+    let properties = note
+        .as_deref()
+        .and_then(|node| body_properties_of(db, node));
+    match (note, properties) {
+        (Some(node), Some(names)) if !names.is_empty() => Error::Validation(format!(
+            "body text refused: {message} (body properties of {node}: {})",
+            names.join(", ")
+        )),
+        _ => Error::Validation(format!("body text refused: {message}")),
+    }
+}
+
+/// The note path relate's message names (`<Label>/<name>.md`), when it names
+/// one of the four labels that carry body text.
+fn note_path_in(message: &str) -> Option<String> {
+    const LABELS: [&str; 4] = ["Issue", "Wisp", "Comment", "Memory"];
+    for (index, _) in message.char_indices() {
+        let rest = &message[index..];
+        let Some((label, after)) = LABELS.iter().find_map(|label| {
+            let prefix = format!("{label}/");
+            rest.strip_prefix(&prefix).map(|after| (*label, after))
+        }) else {
+            continue;
+        };
+        if let Some(previous) = message[..index].chars().next_back() {
+            if previous.is_alphanumeric() || previous == '_' {
+                continue;
+            }
+        }
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | ')' | '"' | '\''))
+            .unwrap_or(after.len());
+        let Some(name) = after[..end].strip_suffix(".md") else {
+            continue;
+        };
+        if !name.is_empty() && !name.contains('/') {
+            return Some(format!("{label}/{name}.md"));
+        }
+    }
+    None
+}
+
+/// The body properties the named note carries, in [`BODY_PROPERTY_NAMES`]
+/// order. `None` when the note cannot be read (then the caller falls back to
+/// relate's own message alone).
+fn body_properties_of(db: &Database, note_path: &str) -> Option<Vec<&'static str>> {
+    let (label, file) = note_path.split_once('/')?;
+    let name = file.strip_suffix(".md")?;
+    let mut conn = db.connect().ok()?;
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("name".to_string(), relate::Value::String(name.into()));
+    let result = conn
+        .query_with_params(
+            &format!(
+                "MATCH (n:{label} {{name: $name}}) \
+                 RETURN n.description, n.design, n.acceptance, n.notes"
+            ),
+            params,
+        )
+        .ok()?;
+    let row = result.rows.first()?;
+    Some(
+        BODY_PROPERTY_NAMES
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                row.get(*index)
+                    .is_some_and(|value| matches!(value, relate::Value::String(_)))
+            })
+            .map(|(_, name)| *name)
+            .collect(),
+    )
+}
+
+/// After a body refusal at the checkpoint (ADR 0023), delete relate's cache
+/// directory (`.relate/`) so the next open rebuilds the graph from the notes.
+/// Relate has already appended the refused commit to its WAL and hands the
+/// dirty ids back to the next checkpoint, so without this the next open would
+/// replay the refused node and refuse every later checkpoint. The failed
+/// checkpoint wrote no note, so the notes are the last good state; no note
+/// file is touched (the same cache `rbd doctor --fix` discards).
+fn discard_after_body_refusal(err: &Error, data: &Path) {
+    if matches!(err, Error::Validation(_)) {
+        let _ = std::fs::remove_dir_all(data.join(".relate"));
+    }
+}
+
 /// Open the markdown store at `path`.
 pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     if mode == OpenMode::ReadOnly && !path.exists() {
@@ -83,7 +188,8 @@ pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     })?;
     let db = Database::open_with(uri, open_options(mode)).map_err(map_relate_error)?;
     Ok(Store {
-        db,
+        db: Some(db),
+        path: path.to_path_buf(),
         mode,
         closed: false,
     })
@@ -97,17 +203,33 @@ impl Store {
 
     /// A fresh connection to the graph.
     pub fn connect(&self) -> Result<Connection> {
-        self.db
+        self.database()?
             .connect()
             .map_err(|e| Error::Unexpected(e.to_string()))
+    }
+
+    /// The relate handle, while the store is open.
+    fn database(&self) -> Result<&Database> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| Error::Unexpected("the store is closed".to_string()))
     }
 
     /// Checkpoint so relate writes its notes, then release the store.
     pub fn close(mut self) -> Result<()> {
         if self.mode == OpenMode::Writable {
-            self.db
-                .checkpoint_if_pending()
-                .map_err(|e| Error::Unexpected(e.to_string()))?;
+            if let Some(db) = self.db.take() {
+                if let Err(err) = db.checkpoint_if_pending() {
+                    let mapped = map_write_error(&db, err);
+                    // Drop the relate handle before discarding its cache: the
+                    // refused commit is in the WAL and relate would replay it
+                    // into the next open (ADR 0023).
+                    drop(db);
+                    self.closed = true;
+                    discard_after_body_refusal(&mapped, &self.path);
+                    return Err(mapped);
+                }
+            }
         }
         self.closed = true;
         Ok(())
@@ -126,9 +248,21 @@ impl Store {
             }
             OpenMode::Writable => {}
         }
-        self.db
-            .checkpoint()
-            .map_err(|e| Error::Unexpected(e.to_string()))
+        let result = self.database()?.checkpoint();
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let mapped = map_write_error(self.database()?, err);
+                if matches!(mapped, Error::Validation(_)) {
+                    // Drop the relate handle before discarding its cache (see
+                    // [`Store::close`]).
+                    self.db = None;
+                    self.closed = true;
+                    discard_after_body_refusal(&mapped, &self.path);
+                }
+                Err(mapped)
+            }
+        }
     }
 }
 
@@ -138,7 +272,9 @@ impl Drop for Store {
         // A pending-less checkpoint writes nothing, so this is free after an
         // explicit close.
         if !self.closed && self.mode == OpenMode::Writable {
-            let _ = self.db.checkpoint_if_pending();
+            if let Some(db) = &self.db {
+                let _ = db.checkpoint_if_pending();
+            }
         }
     }
 }
