@@ -1,0 +1,8 @@
+issues: open=6 in_progress=0 blocked=0 deferred=0 closed=1 total=7
+ready: 3
+blocked_by_reasons: 2
+by_type: bug=1 molecule=1 task=5
+gates_pending: 1
+comments: 1
+memories: 2
+wisps: open=1 closed=0

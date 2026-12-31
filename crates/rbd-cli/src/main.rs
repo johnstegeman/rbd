@@ -1691,8 +1691,9 @@ fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&memories).to_json());
     } else {
-        for memory in &memories {
-            println!("{}: {}", memory.key, first_line(&memory.text, 80));
+        let style = Style::detect(cli.color);
+        for line in text::memories::render(&memories, &style.caps) {
+            println!("{line}");
         }
     }
     Ok(0)
@@ -1744,7 +1745,8 @@ fn cmd_stats(cli: &Cli) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&output).to_json());
     } else {
-        print_stats(&output);
+        let style = Style::detect(cli.color);
+        print_stats(&output, &style.caps);
     }
     Ok(0)
 }
@@ -1775,7 +1777,8 @@ fn cmd_doctor(cli: &Cli, fix: bool, stale_days: i64) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&report).to_json());
     } else {
-        print_doctor(&report);
+        let style = Style::detect(cli.color);
+        print_doctor(&report, &style.caps);
     }
     Ok(if report.summary.error == 0 { 0 } else { 6 })
 }
@@ -2372,56 +2375,19 @@ fn print_gc(outcome: &GcOutcome) {
     }
 }
 
-/// The text form of `stats`: one `key: value` line per top-level field, the
-/// nested counts as `name=count` pairs (`by_type`'s types in key order).
-fn print_stats(counts: &Stats) {
-    println!(
-        "issues: open={} in_progress={} blocked={} deferred={} closed={} total={}",
-        counts.issues.open,
-        counts.issues.in_progress,
-        counts.issues.blocked,
-        counts.issues.deferred,
-        counts.issues.closed,
-        counts.issues.total
-    );
-    println!("ready: {}", counts.ready);
-    println!("blocked_by_reasons: {}", counts.blocked_by_reasons);
-    let pairs: Vec<String> = counts
-        .by_type
-        .iter()
-        .map(|(type_, count)| format!("{type_}={count}"))
-        .collect();
-    if pairs.is_empty() {
-        println!("by_type:");
-    } else {
-        println!("by_type: {}", pairs.join(" "));
+/// The text form of `stats`: the headed terminal blocks on a terminal, today's
+/// `key: value` lines when piped (§4).
+fn print_stats(counts: &Stats, caps: &text::style::Capabilities) {
+    for line in text::stats::render(counts, caps) {
+        println!("{line}");
     }
-    println!("gates_pending: {}", counts.gates_pending);
-    println!("comments: {}", counts.comments);
-    println!("memories: {}", counts.memories);
-    println!(
-        "wisps: open={} closed={}",
-        counts.wisps.open, counts.wisps.closed
-    );
 }
-
-/// The text form of `doctor`: one `<status> <check>: <message>` line per
-/// check, in report order, then a summary line.
-fn print_doctor(report: &DoctorReport) {
-    for check in &report.checks {
-        let fixed = if check.fixed { " (fixed)" } else { "" };
-        println!(
-            "{} {}: {}{fixed}",
-            check.status.as_str(),
-            check.check,
-            check.message
-        );
+/// The text form of `doctor`: the marked check lines on a styled output, the
+/// plain `<status> <check>: <message>` lines when piped (§4).
+fn print_doctor(report: &DoctorReport, caps: &text::style::Capabilities) {
+    for line in text::doctor::render(report, caps) {
+        println!("{line}");
     }
-    let summary = &report.summary;
-    println!(
-        "summary: {} ok, {} warn, {} error, {} fixed",
-        summary.ok, summary.warn, summary.error, summary.fixed
-    );
 }
 
 /// The text form of the conversion report: one line per report key, in contract

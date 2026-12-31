@@ -191,6 +191,25 @@ impl Seeded {
             .expect("molecule root id")
             .to_string();
 
+        // Two memories with fixed timestamps, so `memories` order (newest
+        // `updated_at` first, then key) is the same on every run.
+        let memories = project.dir.join(".rbd").join("data");
+        rbd_core::with_store_write(&memories, |conn| {
+            rbd_core::remember(
+                conn,
+                "The store lives in .rbd.",
+                Some("alpha-fact"),
+                "2026-01-01T00:00:01.000Z",
+            )?;
+            rbd_core::remember(
+                conn,
+                "Keep tests fast.",
+                Some("zebra-notes"),
+                "2026-01-01T00:00:02.000Z",
+            )?;
+            Ok(())
+        })
+        .expect("seed the memories");
         let shown = project.json(&["show", &a, "--comments"]);
         let data = &shown["data"];
         // B has its own timestamps, printed by `show B`.
@@ -355,4 +374,30 @@ fn list_styled_snapshot() {
         .project
         .run(&["--color=always", "list", "--all", "--include-wisps"]);
     snapshot("list_styled.txt", &actual, &seeded.normalise());
+}
+
+/// The piped `memories` lines: one `key: first line` line per memory, newest
+/// `updated_at` first.
+#[test]
+fn memories_snapshot() {
+    let seeded = Seeded::new("memories");
+    let actual = seeded.project.run(&["memories"]);
+    snapshot("memories.txt", &actual, &seeded.normalise());
+}
+
+/// The piped `doctor` report on the seeded store: one plain check line per
+/// check, in report order, then the summary line.
+#[test]
+fn doctor_snapshot() {
+    let seeded = Seeded::new("doctor");
+    let actual = seeded.project.run(&["doctor"]);
+    snapshot("doctor.txt", &actual, &seeded.normalise());
+}
+
+/// The piped `stats` lines: today's one `key: value` line per top-level field.
+#[test]
+fn stats_snapshot() {
+    let seeded = Seeded::new("stats");
+    let actual = seeded.project.run(&["stats"]);
+    snapshot("stats.txt", &actual, &seeded.normalise());
 }
