@@ -1880,3 +1880,56 @@ async fn a_dashed_prefix_wisp_id_refuses_metadata_through_mcp() {
     );
     client.cancel().await.expect("cancel");
 }
+
+/// ADR 0023 through the server: a marker heading in a body property is
+/// escaped on write by `create` and `update`, and `show` returns the stored
+/// text with the added space.
+#[tokio::test]
+async fn create_and_update_escape_a_marker_heading() {
+    let f = Fixture::new("mcp-body-markers").expect("fixture");
+    let cwd = store(&f);
+    let client = connect(&f, &cwd, &[]).await;
+
+    let created = data(
+        &call(
+            &client,
+            "create",
+            json!({
+                "title": "marker heading",
+                "description": "## Acceptance criteria\nbody",
+                "acceptance": "acc",
+            }),
+        )
+        .await,
+    );
+    let id = created["id"].as_str().expect("id").to_string();
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["description"],
+        json!(" ## Acceptance criteria\nbody"),
+        "{shown}"
+    );
+    assert_eq!(shown["acceptance"], json!("acc"), "{shown}");
+
+    let updated = call(
+        &client,
+        "update",
+        json!({"id": id, "notes": "## notes\nrow"}),
+    )
+    .await;
+    assert_eq!(
+        updated.is_error,
+        Some(false),
+        "{:?}",
+        updated.structured_content
+    );
+
+    let shown = data(&call(&client, "show", json!({"id": id})).await);
+    assert_eq!(
+        shown["description"],
+        json!(" ## Acceptance criteria\nbody"),
+        "{shown}"
+    );
+    assert_eq!(shown["notes"], json!(" ## notes\nrow"), "{shown}");
+    client.cancel().await.expect("cancel");
+}

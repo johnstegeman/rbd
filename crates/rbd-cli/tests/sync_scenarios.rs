@@ -3237,3 +3237,44 @@ fn a_foreign_prefix_note_pulled_by_sync_is_a_bad_id() {
     );
     c.assert_converged(&f, "a foreign-prefix note pulled by sync");
 }
+
+/// ADR 0023 across sync: an escaped marker heading is stored text, so both
+/// clones read the same escaped value and the merge driver sees a plain field
+/// with no conflict record.
+#[test]
+fn an_escaped_marker_heading_syncs_without_a_conflict() {
+    let f = Fixture::new("sync-escaped-marker").expect("fixture");
+    let c = two_clones(&f, "escaped-marker");
+    let id = create_issue(&f, &c.a, "Marker heading", ACTOR_A);
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    run_as(
+        &f,
+        &c.a,
+        &["update", &id, "--description", "a\n## notes\nbody"],
+        ACTOR_A,
+    )
+    .ok();
+    sync_ok(&f, &c.a, ACTOR_A);
+    sync_ok(&f, &c.b, ACTOR_B);
+
+    for (name, cwd) in [("A", &c.a), ("B", &c.b)] {
+        let shown = show(&f, cwd, &id);
+        assert_eq!(
+            shown["description"], "a\n ## notes\nbody",
+            "{name}: the escaped stored text: {shown}"
+        );
+    }
+    assert!(
+        conflicts(&c.store_a).is_empty(),
+        "A wrote no conflict record: {:?}",
+        conflicts(&c.store_a)
+    );
+    assert!(
+        conflicts(&c.store_b).is_empty(),
+        "B pulled no conflict record: {:?}",
+        conflicts(&c.store_b)
+    );
+    c.assert_converged(&f, "an escaped marker heading across sync");
+}
