@@ -2,6 +2,7 @@ pub mod ansi;
 pub mod console;
 pub mod date;
 pub mod glyph;
+pub mod markdown;
 pub mod style;
 pub mod width;
 
