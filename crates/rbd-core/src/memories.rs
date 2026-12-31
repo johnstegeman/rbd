@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use relate::Connection;
 use serde::Serialize;
 
+use crate::body::escape_body_text;
 use crate::error::{Error, Result};
 use crate::ids::{structural_shape_reason, MAX_MEMORY_KEY_LEN};
 use crate::issues::{opt_str, params, run, text};
@@ -158,15 +159,23 @@ pub(crate) fn truncate_key(key: &str, max: usize) -> String {
 /// `changed: false`; different text under the derived key takes `-2`..`-9`
 /// on the base truncated to 58 characters, then exit 6.
 ///
-/// Empty text and text over [`MAX_MEMORY_BYTES`] bytes are exit 6. Relate's
-/// checkpoint writes the `Memory/<key>.md` note, so no filesystem call is
-/// needed here.
+/// The limits apply to the text as it is stored: `text` is escaped by
+/// [`escape_body_text`] first (ADR 0023), and the escaped text is what the
+/// no-op comparison and [`MAX_MEMORY_BYTES`] check see, so re-remembering the
+/// same text is a no-op. Empty text and text over [`MAX_MEMORY_BYTES`] bytes
+/// are exit 6. Relate's checkpoint writes the `Memory/<key>.md` note, so no
+/// filesystem call is needed here.
 pub fn remember(
     conn: &mut Connection,
     text: &str,
     key: Option<&str>,
     now: &str,
 ) -> Result<RememberOutcome> {
+    // ADR 0023: a Memory's body is its `description` property. The escape
+    // runs before the checks and the comparisons, so the 2048-byte limit and
+    // the no-op test both apply to the text that is stored.
+    let escaped = escape_body_text(text);
+    let text = escaped.as_str();
     check_text(text)?;
     match key {
         Some(key) => {
@@ -325,14 +334,16 @@ fn read_memory(conn: &mut Connection, key: &str) -> Result<Option<Memory>> {
 /// Write one new `Memory` note. `now` is the `updated_at` timestamp when
 /// `Some`; a conversion passes `None` so the converted note carries no
 /// `updated_at` at all (bd memory lines have no timestamp and no "now" is
-/// invented).
+/// invented). The body is escaped by [`escape_body_text`] here too (ADR 0023):
+/// `remember` already escaped it, and a conversion may not have — the escape
+/// is idempotent, so binding the escaped text covers both callers.
 pub(crate) fn create_memory(
     conn: &mut Connection,
     key: &str,
     body: &str,
     now: Option<&str>,
 ) -> Result<()> {
-    let mut bound = params(&[("key", text(key)), ("text", text(body))]);
+    let mut bound = params(&[("key", text(key)), ("text", text(&escape_body_text(body)))]);
     let cypher = match now {
         Some(now) => {
             bound.insert("updated_at".to_string(), text(now));
@@ -344,6 +355,8 @@ pub(crate) fn create_memory(
     Ok(())
 }
 
+/// Overwrite one memory's body. ADR 0023: the body is escaped at the bind, as
+/// in [`create_memory`]; the escape is idempotent.
 fn update_memory(conn: &mut Connection, key: &str, body: &str, now: &str) -> Result<()> {
     run(
         conn,
@@ -352,7 +365,7 @@ fn update_memory(conn: &mut Connection, key: &str, body: &str, now: &str) -> Res
         params(&[
             ("key", text(key)),
             ("updated_at", text(now)),
-            ("text", text(body)),
+            ("text", text(&escape_body_text(body))),
         ]),
     )?;
     Ok(())

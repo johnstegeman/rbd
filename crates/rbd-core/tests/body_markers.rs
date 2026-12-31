@@ -6,7 +6,8 @@ mod common;
 
 use common::temp_data;
 use rbd_core::{
-    create_issue, escape_body_text, export_lines, show_issue, with_store_read, with_store_write,
+    add_comment, create_issue, create_wisp, escape_body_text, export_lines, list_comments, recall,
+    remember, show_issue, show_wisp, update_issue, with_store_read, with_store_write, IssueUpdate,
     NewIssue,
 };
 
@@ -221,4 +222,79 @@ fn relate_stores_a_non_marker_line_unescaped() {
             "relate kept {input:?} unchanged"
         );
     }
+}
+
+/// Every label that carries a body property escapes its marker lines on the
+/// write: an Issue (`create_issue`, `update_issue`), a Wisp (`create_wisp`), a
+/// Comment (`add_comment`) and a Memory (`remember`). One property is set per
+/// write so a failure names the path that missed the escape.
+///
+/// `update_issue` sets only `description`: the escaped `notes` line written at
+/// create time stays as it was (an update touches only the properties it
+/// names). A second `remember` of the same text is a no-op, because `remember`
+/// compares the escaped text it would store with the stored text.
+#[test]
+fn every_body_carrying_label_stores_an_escaped_marker_line() {
+    let data = temp_data("labels");
+    let now = NOW;
+    let (issue_id, wisp_id, second_remember) = with_store_write(&data, |conn| {
+        let issue = create_issue(
+            conn,
+            &NewIssue {
+                title: "issue".to_string(),
+                notes: Some("## notes\nn".to_string()),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            now,
+        )?;
+        // update sets only description; the escaped notes line stays as it was
+        update_issue(
+            conn,
+            &IssueUpdate {
+                id: issue.id.clone(),
+                description: Some("## Acceptance criteria\nd".to_string()),
+                ..IssueUpdate::default()
+            },
+            now,
+        )?;
+        let wisp = create_wisp(
+            conn,
+            &NewIssue {
+                title: "wisp".to_string(),
+                description: Some("## Design\nw".to_string()),
+                ..NewIssue::default()
+            },
+            "rbd",
+            "tester",
+            now,
+        )?;
+        add_comment(conn, &issue.id, "## notes\nc", "tester", now)?;
+        let first = remember(conn, "## design\nm", Some("key"), now)?;
+        assert!(first.changed, "the first remember stores the memory");
+        let second = remember(conn, "## design\nm", Some("key"), now)?;
+        Ok((issue.id, wisp.id, second))
+    })
+    .expect("write with marker lines");
+    assert!(
+        !second_remember.changed,
+        "the escaped text of a second remember is the stored text"
+    );
+    with_store_read(&data, |conn| {
+        let issue = show_issue(conn, &issue_id, false)?;
+        assert_eq!(
+            issue.description.as_deref(),
+            Some(" ## Acceptance criteria\nd")
+        );
+        assert_eq!(issue.notes.as_deref(), Some(" ## notes\nn"));
+        assert_eq!(
+            show_wisp(conn, &wisp_id, "rbd")?.description.as_deref(),
+            Some(" ## Design\nw")
+        );
+        assert_eq!(list_comments(conn, &issue_id)?[0].text, " ## notes\nc");
+        assert_eq!(recall(conn, "key")?.text, " ## design\nm");
+        Ok(())
+    })
+    .expect("read back escaped text");
 }

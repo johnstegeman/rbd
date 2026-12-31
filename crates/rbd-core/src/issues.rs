@@ -1178,21 +1178,31 @@ pub fn update_issue(conn: &mut Connection, update: &IssueUpdate, now: &str) -> R
         clauses.push("i.title = $title");
         bound.insert("title".to_string(), text(title));
     }
+    // ADR 0023: each of the four body properties escapes its marker lines at
+    // bind time, the same call `create_note` makes, so an update cannot store
+    // a value the next open would re-split. The escape is idempotent: a value
+    // that already carries an escaped line is stored unchanged.
     if let Some(description) = &update.description {
         clauses.push("i.description = $description");
-        bound.insert("description".to_string(), text(description));
+        bound.insert(
+            "description".to_string(),
+            text(&escape_body_text(description)),
+        );
     }
     if let Some(design) = &update.design {
         clauses.push("i.design = $design");
-        bound.insert("design".to_string(), text(design));
+        bound.insert("design".to_string(), text(&escape_body_text(design)));
     }
     if let Some(acceptance) = &update.acceptance {
         clauses.push("i.acceptance = $acceptance");
-        bound.insert("acceptance".to_string(), text(acceptance));
+        bound.insert(
+            "acceptance".to_string(),
+            text(&escape_body_text(acceptance)),
+        );
     }
     if let Some(notes) = &update.notes {
         clauses.push("i.notes = $notes");
-        bound.insert("notes".to_string(), text(notes));
+        bound.insert("notes".to_string(), text(&escape_body_text(notes)));
     }
     if let Some(status) = &update.status {
         clauses.push("i.status = $status");

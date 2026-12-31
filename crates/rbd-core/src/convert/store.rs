@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use relate::Connection;
 
+use crate::body::escape_body_text;
 use crate::error::{Error, Result};
 use crate::issues::{list_of_strings, opt_str, run, text, texts};
 use crate::lock::{exclusive, sleep_short_random, LockDeadline};
@@ -397,10 +398,27 @@ fn write_note(conn: &mut Connection, note: &PlannedNote) -> Result<()> {
     push_opt(&mut props, "claimed_by", &note.claimed_by);
     push_opt(&mut props, "claimed_at", &note.claimed_at);
     push_opt(&mut props, "external_ref", &note.external_ref);
-    push_opt(&mut props, "description", &note.description);
-    push_opt(&mut props, "design", &note.design);
-    push_opt(&mut props, "acceptance", &note.acceptance);
-    push_opt(&mut props, "notes", &note.notes);
+    // ADR 0023: the four body properties escape their marker lines at the
+    // bind. The planner has already escaped them through the same function and
+    // the escape is idempotent, so the text written is the escaped text either
+    // way; these calls are what keeps this write path off the allowlist of
+    // `tests/body_escape_chokepoint.rs`.
+    if let Some(text) = &note.description {
+        let escaped = Some(escape_body_text(text));
+        push_opt(&mut props, "description", &escaped);
+    }
+    if let Some(text) = &note.design {
+        let escaped = Some(escape_body_text(text));
+        push_opt(&mut props, "design", &escaped);
+    }
+    if let Some(text) = &note.acceptance {
+        let escaped = Some(escape_body_text(text));
+        push_opt(&mut props, "acceptance", &escaped);
+    }
+    if let Some(text) = &note.notes {
+        let escaped = Some(escape_body_text(text));
+        push_opt(&mut props, "notes", &escaped);
+    }
     let metadata = (!note.metadata.is_empty()).then_some(&note.metadata);
     create_node(conn, note.label, &props, metadata)
 }
@@ -461,7 +479,10 @@ fn write_comment(conn: &mut Connection, comment: &PlannedComment) -> Result<()> 
         ("name", text(&comment.id)),
         ("author", text(&comment.author)),
         ("created_at", text(&comment.created_at)),
-        ("description", text(&comment.text)),
+        // ADR 0023: a comment's text is its `description` body property, so
+        // its marker lines are escaped at the bind (idempotent: the planner
+        // escaped it through the same function).
+        ("description", text(&escape_body_text(&comment.text))),
     ];
     let (assignments, mut bound) = props_clause(&props);
     bound.insert("issue".to_string(), text(&comment.issue));
