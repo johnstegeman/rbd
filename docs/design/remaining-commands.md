@@ -199,7 +199,7 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 
 ## 12. Spec changes that follow
 
-`implementation-spec.md` section 5 is updated: the `comment`, `gate`, `wisp`, memory, `prime`, `stats`, `doctor`, `export` rows point here and are corrected (no `gate check`, `memories` replaces `recall` without arguments); section 9 points here; section 12 drops the MCP SDK item. The three implementation beads and their order are in section 13.
+`implementation-spec.md` section 5 is updated: the `comment`, `gate`, `wisp`, memory, `prime`, `stats`, `doctor`, `export` rows point here and are corrected (no `gate check`, `memories` replaces `recall` without arguments); section 9 points here; section 12 drops the MCP SDK item. The three implementation beads and their order are in this document's section 13.
 
 ## 13. Implementation beads
 

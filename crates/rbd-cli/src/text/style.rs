@@ -116,7 +116,12 @@ impl Style {
             None
         };
         let caps = decide(&inputs, width);
-        if !caps.color {
+        // Probe only when the automatic decision turned styling on:
+        // `--color=never` and a plain `auto` need no console, and
+        // `--color=always` is the override — `decide` returns styled = true
+        // for it whatever the console supports, so the console is left as
+        // found.
+        if !caps.color || flag == ColorChoice::Always {
             return Style {
                 caps,
                 console: None,
@@ -234,6 +239,15 @@ mod tests {
             ..inputs()
         };
         assert_eq!(decide(&both, Some(120)), caps(true, Some(120)));
+    }
+    #[test]
+    fn always_overrides_an_unsupported_console() {
+        let no_console = StyleInputs {
+            flag: ColorChoice::Always,
+            ansi_supported: false,
+            ..inputs()
+        };
+        assert_eq!(decide(&no_console, Some(120)), caps(true, Some(120)));
     }
     #[test]
     fn no_color_beats_clicolor_force() {
