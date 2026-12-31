@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $RbdRepo = "johnstegeman/rbd"
-$RbdVersion = if ($env:RBD_VERSION) { $env:RBD_VERSION } else { '0.2.0' }
+$RbdVersion = if ($env:RBD_VERSION) { $env:RBD_VERSION } else { '0.3.0' }
 $RbdReleaseBase = if ($env:RBD_RELEASE_BASE) { $env:RBD_RELEASE_BASE } else { "https://github.com/$RbdRepo/releases/download" }
 
 function Show-Usage {

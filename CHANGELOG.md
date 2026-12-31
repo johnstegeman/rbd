@@ -6,6 +6,8 @@ All notable changes to rbd are recorded in this file. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - Gate types beyond human (ADR 0020): `rbd gate add` takes `--type human|timer|gh:run|gh:pr`

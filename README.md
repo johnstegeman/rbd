@@ -35,7 +35,7 @@ irm https://github.com/johnstegeman/rbd/releases/latest/download/install.ps1 | i
 `$HOME/.local/bin` on macOS and Linux (`%LOCALAPPDATA%\rbd\bin` on Windows), or into the
 directory named by `--dir <path>` (`-Dir <path>`), and print a PATH hint when that directory is
 not on `PATH`. `RBD_VERSION` picks another version and `RBD_RELEASE_BASE` another download base.
-Releases are published from `v*` tags; the latest is `v0.2.0`.
+Releases are published from `v*` tags; the latest is `v0.3.0`.
 
 ### Create a store
 

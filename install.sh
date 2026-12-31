@@ -5,7 +5,7 @@
 set -eu
 
 RBD_REPO="johnstegeman/rbd"
-RBD_VERSION="${RBD_VERSION:-0.2.0}"
+RBD_VERSION="${RBD_VERSION:-0.3.0}"
 
 usage() {
   cat <<EOF
