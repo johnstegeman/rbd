@@ -15,14 +15,14 @@ use super::width::{display_width, truncate};
 
 /// One `list` or `ready` row for a digest.
 pub fn render_row(digest: &Digest, caps: &Capabilities) -> String {
-    render_row_within(digest, caps, 0)
+    let state = state_of_digest(&digest.status, &digest.blocked_by);
+    render_row_within(digest, state, caps, 0)
 }
 
 /// A row that leaves `extra` display cells free on the right for a suffix
 /// appended by the caller (`blocked`'s reasons), so the finished line fits the
 /// terminal width.
-fn render_row_within(digest: &Digest, caps: &Capabilities, extra: usize) -> String {
-    let state = state_of_digest(&digest.status, &digest.blocked_by);
+fn render_row_within(digest: &Digest, state: State, caps: &Capabilities, extra: usize) -> String {
     let title = stored_for_output(&digest.title, caps);
     let type_ = stored_for_output(&digest.type_, caps);
     let assignee = digest
@@ -72,9 +72,19 @@ fn render_row_within(digest: &Digest, caps: &Capabilities, extra: usize) -> Stri
 /// One `blocked` row: the row plus its reasons, as today's datum set. The
 /// reasons are measured first and their width is reserved, so trimming the
 /// row still leaves the finished line within the terminal width.
+/// One `blocked` row: the row plus its reasons, as today's datum set. The
+/// reasons are measured first and their width is reserved, so trimming the
+/// row still leaves the finished line within the terminal width.
+///
+/// Unlike a digest, a `blocked` entry's state comes from the reasons
+/// `blocked_issues` returned: `blocked_by` holds only direct blockers, direct
+/// waits and pending gates, so an issue held by an `ancestor` (or
+/// `deferred_ancestor`) alone would otherwise render as `○ open` on the very
+/// list that says it is blocked.
 pub fn render_blocked_row(issue: &BlockedIssue, caps: &Capabilities) -> String {
+    let state = blocked_state(issue);
     if issue.reasons.is_empty() {
-        return render_row(&issue.digest, caps);
+        return render_row_within(&issue.digest, state, caps, 0);
     }
     let reasons: Vec<String> = issue
         .reasons
@@ -89,7 +99,22 @@ pub fn render_blocked_row(issue: &BlockedIssue, caps: &Capabilities) -> String {
         .collect();
     let suffix = format!(" ({})", reasons.join(", "));
     let extra = display_width(&suffix);
-    format!("{}{suffix}", render_row_within(&issue.digest, caps, extra))
+    format!(
+        "{}{suffix}",
+        render_row_within(&issue.digest, state, caps, extra)
+    )
+}
+
+/// The state of a `blocked` row: `gated` when any reason is a pending gate,
+/// `blocked` when there is any reason at all, else the digest's derived state.
+fn blocked_state(issue: &BlockedIssue) -> State {
+    if issue.reasons.iter().any(|reason| reason.kind == "gate") {
+        State::Gated
+    } else if !issue.reasons.is_empty() {
+        State::Blocked
+    } else {
+        state_of_digest(&issue.digest.status, &issue.digest.blocked_by)
+    }
 }
 
 /// The `[labels]` field, space-separated inside the brackets, or `None` when
@@ -302,5 +327,81 @@ mod tests {
         let narrow = render_blocked_row(&issue, &term(60));
         assert!(display_width(&narrow) <= 60, "{narrow}");
         assert!(narrow.ends_with(" (blocker: rbd-cc11)"), "{narrow}");
+        assert!(narrow.ends_with(" (blocker: rbd-cc11)"), "{narrow}");
+    }
+
+    #[test]
+    fn ancestor_blocked_row_shows_blocked_not_open() {
+        // `blocked_by` carries direct blockers only, so an issue held by an
+        // ancestor alone arrives with none and an `ancestor` reason; the row
+        // still has to show the blocked glyph, not `○ open`.
+        let issue = BlockedIssue {
+            digest: digest("open", &[]),
+            reasons: vec![Reason {
+                kind: "ancestor".into(),
+                id: "rbd-pp11".into(),
+            }],
+        };
+        assert_eq!(
+            render_blocked_row(&issue, &pipe()),
+            "rbd-a1b2 blocked p2 task @ada [alpha beta] Fix the thing (ancestor: rbd-pp11)"
+        );
+        let term_row = render_blocked_row(&issue, &term(100));
+        assert!(
+            term_row.starts_with("\x1b[38;2;240;113;120m●\x1b[0m "),
+            "{term_row}"
+        );
+        assert!(term_row.ends_with(" (ancestor: rbd-pp11)"), "{term_row}");
+    }
+
+    #[test]
+    fn gate_reason_row_shows_gated() {
+        let issue = BlockedIssue {
+            digest: digest("open", &[]),
+            reasons: vec![Reason {
+                kind: "gate".into(),
+                id: "gate-12345678".into(),
+            }],
+        };
+        assert_eq!(
+            render_blocked_row(&issue, &pipe()),
+            "rbd-a1b2 gated p2 task @ada [alpha beta] Fix the thing (gate: gate-12345678)"
+        );
+        let term_row = render_blocked_row(&issue, &term(100));
+        assert!(
+            term_row.starts_with("\x1b[38;2;89;194;255m⊘\x1b[0m "),
+            "{term_row}"
+        );
+
+        // A gate reason wins over the other reasons.
+        let mixed = BlockedIssue {
+            digest: digest("open", &[]),
+            reasons: vec![
+                Reason {
+                    kind: "ancestor".into(),
+                    id: "rbd-pp11".into(),
+                },
+                Reason {
+                    kind: "gate".into(),
+                    id: "gate-12345678".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            render_blocked_row(&mixed, &pipe()),
+            "rbd-a1b2 gated p2 task @ada [alpha beta] Fix the thing (ancestor: rbd-pp11, gate: gate-12345678)"
+        );
+    }
+
+    #[test]
+    fn reasonless_blocked_row_falls_back_to_the_digest_state() {
+        let issue = BlockedIssue {
+            digest: digest("open", &["rbd-cc11"]),
+            reasons: Vec::new(),
+        };
+        assert_eq!(
+            render_blocked_row(&issue, &pipe()),
+            "rbd-a1b2 blocked p2 task @ada [alpha beta] Fix the thing"
+        );
     }
 }

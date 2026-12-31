@@ -307,9 +307,10 @@ fn body(text: &str, caps: &Capabilities) -> Vec<String> {
 /// are on, the stored word when not), no title for a Gate, `?`/`missing` for
 /// an id nobody finds (§2.1).
 fn edge_row(id: &str, targets: &BTreeMap<String, TargetSummary>, caps: &Capabilities) -> String {
+    let shown = stored_for_output(id, caps);
     let Some(summary) = targets.get(id) else {
         let marker = if caps.glyphs { "?" } else { "missing" };
-        return format!("  {marker} {id}");
+        return format!("  {marker} {shown}");
     };
     let (marker, titled) = match summary.kind {
         TargetKind::Issue => {
@@ -337,11 +338,11 @@ fn edge_row(id: &str, targets: &BTreeMap<String, TargetSummary>, caps: &Capabili
     };
     if titled && !summary.title.is_empty() {
         format!(
-            "  {marker} {id} {}",
+            "  {marker} {shown} {}",
             stored_for_output(&summary.title, caps)
         )
     } else {
-        format!("  {marker} {id}")
+        format!("  {marker} {shown}")
     }
 }
 
@@ -780,6 +781,25 @@ mod tests {
                 "  ✓ gate-22222222",
             ]
         );
+    }
+
+    #[test]
+    fn edge_rows_strip_controls_from_the_id() {
+        let mut it = issue();
+        it.edges.blocks.inbound = vec![edge("rbd-b\u{0007}bb")];
+        it.edges.related.outbound = vec![edge("rbd-c\u{001b}cc")];
+        let targets = targets(&[("rbd-b\u{0007}bb", summary("closed", "Blocker"))]);
+        let caps = Capabilities {
+            width: Some(80),
+            ..plain()
+        };
+        let lines = render(&it, &targets, 0, &caps);
+        let rows: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("  ") && *line != "  (none)")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(rows, ["  closed rbd-bbb Blocker", "  missing rbd-ccc"]);
     }
 
     #[test]
