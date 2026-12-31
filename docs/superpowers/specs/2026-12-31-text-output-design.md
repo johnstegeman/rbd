@@ -212,6 +212,11 @@ Doctor uses the ruling's marks: `✓` ok, `!` warning, `✗` problem; plain word
   indentation of the wrapped block counts toward `w`; a word longer than the remaining width is
   placed on its own line and broken at `w`; cell widths are Unicode display width
   (`unicode-width`), so wide CJK and emoji count 2.
+- A source line's own leading spaces are kept, and its wrapped continuations align to them on
+  top of the block indent (all of which counts toward `w`). Lines inside a fenced block are
+  never re-flowed: their runs of spaces stay, and a fenced line wider than the width is broken
+  by whole characters, its continuations keeping the block indent and the line's own leading
+  spaces.
 - Stored paragraph breaks (blank lines) are kept; wrapping never joins paragraphs.
 - Truncation (list rows only) ends the trimmed text with a single `…`. **Builder call**:
   the ellipsis sits at the end of the title.
@@ -223,7 +228,9 @@ Light, built-in, applied to bodies and comment text when `Capabilities.markdown`
 - A line that starts at column 0 with `- ` or `* ` becomes a `• ` bullet. Column 0
   only: an escaped marker line (ADR 0023's leading space) is left as stored, and an indented
   line is not a bullet — no nested-list rendering.
-- A line that starts at column 0 with `#`…`######` + space drops the hashes and prints bold.
+- A line that starts at column 0 with `#`…`######` + space drops the hashes and prints bold;
+  the bold is reopened after an inner span's reset, so a heading containing inline code stays
+  bold and still ends with one reset.
 - Inline code `` `x` `` drops the backticks and prints `x` dimmed.
 - `**x**` prints `x` bold; `*x*` and `_x_` print `x` italic, the marker only at a word
   boundary (`*x*`, not `foo_bar_baz`).

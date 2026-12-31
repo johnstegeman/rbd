@@ -5,7 +5,7 @@
 //! at a word boundary, for the inline ones) are transformed; everything else
 //! prints as stored.
 
-use super::ansi::{paint, Role};
+use super::ansi::{code, paint, Role, RESET};
 use super::style::Capabilities;
 
 /// The logical lines of stored text. With `markdown: false` the stored text is
@@ -28,11 +28,24 @@ pub fn render(text: &str, markdown: bool, color: bool) -> Vec<String> {
         } else if fenced {
             lines.push(line.to_string());
         } else if let Some(rest) = heading(line) {
-            lines.push(paint(color, Role::Bold, &inline(rest, color)));
+            // The heading's bold is the ambient role: the inline spans inside
+            // it reset the style, and `inline` reopens the bold after them. A
+            // trailing span has already closed the style with its own reset,
+            // so the line keeps exactly one reset at its end.
+            let styled = inline(rest, color, Some(Role::Bold));
+            lines.push(if color {
+                format!(
+                    "{}{}{RESET}",
+                    code(Role::Bold),
+                    styled.trim_end_matches(RESET)
+                )
+            } else {
+                styled
+            });
         } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            lines.push(format!("• {}", inline(rest, color)));
+            lines.push(format!("• {}", inline(rest, color, None)));
         } else {
-            lines.push(inline(line, color));
+            lines.push(inline(line, color, None));
         }
     }
     lines
@@ -69,23 +82,40 @@ fn heading(line: &str) -> Option<&str> {
 
 /// Render the inline constructs of one line: `` `x` `` dimmed, `**x**` bold,
 /// `*x*` and `_x_` italic when their markers sit at a word boundary.
-fn inline(text: &str, color: bool) -> String {
+///
+/// `ambient` is the role the surrounding line already opened (a heading's
+/// bold). Every inner span ends with its own reset, which would end the
+/// ambient style too, so the ambient code is reopened before the next plain
+/// character — and only when one follows, so a line never ends with a reopen
+/// that is immediately reset.
+fn inline(text: &str, color: bool, ambient: Option<Role>) -> String {
     let chars: Vec<char> = text.chars().collect();
+    let reopen = match ambient {
+        Some(role) if color => code(role),
+        _ => "",
+    };
     let mut out = String::new();
     let mut i = 0;
+    let mut reopen_pending = false;
     while i < chars.len() {
         if chars[i] == '`' {
             if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
                 let inner: String = chars[i + 1..end].iter().collect();
                 out.push_str(&paint(color, Role::Dim, &inner));
                 i = end + 1;
+                reopen_pending = !reopen.is_empty();
                 continue;
             }
         }
         if let Some((inner, next, role)) = styled_span(&chars, i) {
             out.push_str(&paint(color, role, &inner));
             i = next;
+            reopen_pending = !reopen.is_empty();
             continue;
+        }
+        if reopen_pending {
+            out.push_str(reopen);
+            reopen_pending = false;
         }
         out.push(chars[i]);
         i += 1;
@@ -170,6 +200,28 @@ mod tests {
         assert_eq!(render("**b**", true, true), ["\x1b[1mb\x1b[0m"]);
         assert_eq!(render("*i*", true, true), ["\x1b[3mi\x1b[0m"]);
     }
+    #[test]
+    fn a_heading_stays_bold_after_an_inline_code_span() {
+        // The code span's dim/reset ends the heading's bold, so the bold is
+        // reopened right after that reset and the line ends with one reset.
+        assert_eq!(
+            render("## run `cargo` now", true, true),
+            ["\x1b[1mrun \x1b[2mcargo\x1b[0m\x1b[1m now\x1b[0m"]
+        );
+        // A trailing span has already closed the style, so the line ends with
+        // that one reset and no reopen is emitted.
+        assert_eq!(
+            render("## run `cargo`", true, true),
+            ["\x1b[1mrun \x1b[2mcargo\x1b[0m"]
+        );
+        // A bold span inside a heading stays bold, with one reset at the end.
+        assert_eq!(
+            render("## a **b** c", true, true),
+            ["\x1b[1ma \x1b[1mb\x1b[0m\x1b[1m c\x1b[0m"]
+        );
+        assert_eq!(render("## run `cargo` now", true, false), ["run cargo now"]);
+    }
+
     #[test]
     fn fenced_blocks_are_untouched() {
         let body = "```\n- not a bullet\n# not a heading\n```";

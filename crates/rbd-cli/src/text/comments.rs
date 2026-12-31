@@ -132,6 +132,23 @@ mod tests {
     }
 
     #[test]
+    fn terminal_keeps_a_fenced_block_as_stored_in_a_comment() {
+        let now = at("2026-12-31T09:15:00.000Z");
+        let text = "```\n    code  here\n```\n  - nested";
+        let lines = render(&comment(text), now, &terminal(30));
+        assert_eq!(
+            lines,
+            [
+                "ada · just now",
+                "  ```",
+                "      code  here",
+                "  ```",
+                "    - nested",
+            ]
+        );
+    }
+
+    #[test]
     fn piped_text_is_verbatim_and_terminal_text_drops_controls() {
         let noisy = "a\x1b[31mb";
         let piped = render(&comment(noisy), 0, &plain());

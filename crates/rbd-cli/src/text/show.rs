@@ -880,6 +880,54 @@ mod tests {
     }
 
     #[test]
+    fn a_fenced_block_in_a_body_keeps_its_indentation_and_spaces_on_a_terminal() {
+        // §1.6: the content of a fenced block is left as stored, so the code's
+        // own indentation and its runs of spaces survive the wrap; a fenced
+        // line wider than the block is broken by whole characters.
+        let caps = Capabilities {
+            color: true,
+            glyphs: true,
+            width: Some(40),
+            markdown: true,
+        };
+        let mut it = issue();
+        it.description = Some(
+            "```\n    let x  =  1;\n    abcdefghijklmnopqrstuvwxyz0123456789\n```".to_string(),
+        );
+        let lines = render(&it, &BTreeMap::new(), 0, &caps);
+        assert_eq!(lines[4], "\x1b[1mDESCRIPTION\x1b[0m");
+        assert_eq!(
+            lines[5..],
+            [
+                "  ```",
+                "      let x  =  1;",
+                "      abcdefghijklmnopqrstuvwxyz01234567",
+                "      89",
+                "  ```",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_bullet_keeps_its_indent_under_the_block_indent() {
+        // A terminal renders markdown (column-0 bullets only), then wraps: the
+        // indented `  - child` is not a bullet and keeps its two spaces, and
+        // its continuation aligns to them.
+        let caps = Capabilities {
+            width: Some(20),
+            markdown: true,
+            ..glyphs()
+        };
+        let mut it = issue();
+        it.description = Some("- parent\n  - child one two three four five".to_string());
+        let lines = render(&it, &BTreeMap::new(), 0, &caps);
+        assert_eq!(
+            lines[5..],
+            ["  • parent", "    - child one two", "    three four five",]
+        );
+    }
+
+    #[test]
     fn markdown_renders_in_bodies_on_a_terminal_only() {
         let mut it = issue();
         it.description = Some("- a\n# h\n`x`".to_string());

@@ -56,8 +56,17 @@ pub fn display_width(text: &str) -> usize {
 /// Wrap `text` to `width` display cells, indenting every non-empty line with
 /// `indent` spaces (the indent counts toward `width`).
 ///
-/// Lines break at spaces; a blank source line stays a blank line; a word wider
-/// than the block gets a line of its own and is broken by whole characters.
+/// A source line's own leading spaces are kept, and every continuation of that
+/// line is indented to them, so an indented line stays where it was put
+/// (`indent + lead` spaces, which count toward the width too). Lines inside a
+/// fenced block — the lines from one that starts with three backticks up to and
+/// including the closing one — are never re-flowed: their runs of spaces stay
+/// as stored, and a fenced line wider than the available width is broken by
+/// whole characters rather than by words, its continuations keeping the block
+/// indent and the line's own leading spaces. Elsewhere lines break at spaces,
+/// runs of spaces collapse to one, a blank source line stays a blank line, and
+/// a word wider than the block gets a line of its own and is broken by whole
+/// characters.
 /// ANSI SGR sequences count zero cells: a break inside a styled span closes it
 /// with `\x1b[0m` at the end of that line and reopens the active codes (in
 /// order, after the indent) at the start of the next one, so styling never
@@ -66,21 +75,54 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    let avail = width.saturating_sub(indent).max(1);
     let pad = " ".repeat(indent);
     let mut out: Vec<String> = Vec::new();
     // The SGR sequences open at the cursor, in the order they were opened.
     let mut active: Vec<String> = Vec::new();
+    // Whether the cursor is inside a fenced block (§1.6: left as stored).
+    let mut fenced = false;
     for line in text.split('\n') {
-        if line.is_empty() {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        }
+        let line_units = units(line);
+        // The line's own leading spaces: kept, counted, and the prefix of every
+        // line this source line produces.
+        let lead = line_units
+            .iter()
+            .take_while(|unit| unit.text == " ")
+            .count();
+        if lead == line_units.len() {
+            // A blank line, or a line of spaces only.
             out.push(String::new());
             continue;
         }
-        let line_units = units(line);
+        let content = &line_units[lead..];
+        let prefix = format!("{pad}{}", " ".repeat(lead));
+        let avail = width.saturating_sub(indent + lead).max(1);
+        if fenced {
+            // As stored: no re-flow, no collapsing runs of spaces; a line that
+            // does not fit is broken by whole characters.
+            let mut current = active.concat();
+            let mut current_width = 0usize;
+            let mut any = false;
+            for unit in content {
+                if any && current_width + unit.width > avail {
+                    finish_line(&mut out, &prefix, std::mem::take(&mut current), &active);
+                    current = active.concat();
+                    current_width = 0;
+                }
+                append_unit(&mut current, &mut active, unit);
+                current_width += unit.width;
+                any = true;
+            }
+            finish_line(&mut out, &prefix, current, &active);
+            continue;
+        }
         // Word boundaries: the runs of non-space units.
         let mut words: Vec<(usize, usize)> = Vec::new();
         let mut start: Option<usize> = None;
-        for (i, unit) in line_units.iter().enumerate() {
+        for (i, unit) in content.iter().enumerate() {
             if unit.text == " " {
                 if let Some(s) = start.take() {
                     words.push((s, i));
@@ -90,12 +132,7 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
             }
         }
         if let Some(s) = start {
-            words.push((s, line_units.len()));
-        }
-        if words.is_empty() {
-            // A line of spaces only is a blank line.
-            out.push(String::new());
-            continue;
+            words.push((s, content.len()));
         }
         // `current` is the line being built, and `has_word` says whether a
         // word has landed on it yet (`current` may hold reopened codes only).
@@ -103,7 +140,7 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
         let mut current_width = 0usize;
         let mut has_word = false;
         for &(s, e) in &words {
-            let word = &line_units[s..e];
+            let word = &content[s..e];
             let word_width: usize = word.iter().map(|unit| unit.width).sum();
             if has_word && current_width + 1 + word_width <= avail {
                 current.push(' ');
@@ -112,7 +149,7 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
                 continue;
             }
             if has_word {
-                finish_line(&mut out, &pad, std::mem::take(&mut current), &active);
+                finish_line(&mut out, &prefix, std::mem::take(&mut current), &active);
                 current = active.concat();
             }
             if word_width <= avail {
@@ -126,7 +163,7 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
                 let mut chunk_width = 0usize;
                 for unit in word {
                     if chunk_width + unit.width > avail && chunk_width > 0 {
-                        finish_line(&mut out, &pad, std::mem::take(&mut chunk), &active);
+                        finish_line(&mut out, &prefix, std::mem::take(&mut chunk), &active);
                         chunk = active.concat();
                         chunk_width = 0;
                     }
@@ -139,7 +176,7 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
             }
         }
         if has_word {
-            finish_line(&mut out, &pad, current, &active);
+            finish_line(&mut out, &prefix, current, &active);
         }
     }
     out
@@ -248,6 +285,52 @@ mod tests {
         assert_eq!(wrap("a\n\nb", 80, 2), ["  a", "", "  b"]);
         assert_eq!(wrap("abcdefghij", 4, 0), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("", 80, 2), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrap_keeps_a_lines_leading_indentation() {
+        // The leading spaces stay, and the continuation aligns to them.
+        assert_eq!(wrap("  - child one two", 12, 0), ["  - child", "  one two"]);
+        // On top of the block indent, which still counts toward the width.
+        assert_eq!(
+            wrap("  - child one two", 14, 2),
+            ["    - child", "    one two"]
+        );
+        // Runs of spaces in prose still collapse to one.
+        assert_eq!(wrap("one    two", 80, 0), ["one two"]);
+        // A line of spaces only is still a blank line.
+        assert_eq!(wrap("   ", 80, 2), [""]);
+    }
+
+    #[test]
+    fn wrap_leaves_a_fenced_block_as_stored() {
+        let body = "before\n```\n    let x  =  1;\n```\nafter";
+        assert_eq!(
+            wrap(body, 80, 2),
+            [
+                "  before",
+                "  ```",
+                "      let x  =  1;",
+                "  ```",
+                "  after",
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_hard_breaks_a_long_fenced_line_by_whole_characters() {
+        // Indent 2 + lead 4 leaves 2 cells of a width-8 block: the code line is
+        // broken by characters, and every continuation keeps both indents.
+        assert_eq!(
+            wrap("```\n    abcdefghij\n```", 8, 2),
+            ["  ```", "      ab", "      cd", "      ef", "      gh", "      ij", "  ```",]
+        );
+        // Wide characters are not split by the hard break either: at width 6
+        // the 4 remaining cells hold two of them.
+        assert_eq!(
+            wrap("```\n日本語\n```", 6, 2),
+            ["  ```", "  日本", "  語", "  ```"]
+        );
     }
 
     #[test]
