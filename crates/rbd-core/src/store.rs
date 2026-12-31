@@ -74,31 +74,68 @@ pub(crate) fn map_relate_error(err: relate::Error) -> Error {
     }
 }
 
+/// The body refusal in relate's message (relate spells every body error
+/// `"body: "`), as [`Error::Validation`] (exit 6, ADR 0023) naming the body
+/// property or the note path the message carries; `None` for any other
+/// message. It needs no open store, so the open path uses it too — relate's
+/// loader parses note bodies, so a hand-edited or unescaped note with a
+/// duplicated section is refused at open, not only at a checkpoint.
+/// [`map_write_error`] adds the note's body properties when a database is at
+/// hand.
+fn body_error(message: &str) -> Option<Error> {
+    if !message.contains("body: ") {
+        return None;
+    }
+    if let Some(name) = body_property_in(message) {
+        return Some(Error::Validation(format!(
+            "body text refused: {message} (property {name})"
+        )));
+    }
+    Some(match note_path_in(message) {
+        Some(node) => Error::Validation(format!("body text refused: {message} (note {node})")),
+        None => Error::Validation(format!("body text refused: {message}")),
+    })
+}
+
+/// The body property a relate message names (`'<name>'`), when it names one.
+fn body_property_in(message: &str) -> Option<&'static str> {
+    BODY_PROPERTY_NAMES
+        .iter()
+        .find(|name| message.contains(&format!("'{name}'")))
+        .copied()
+}
+
+/// Map a relate error from opening the store: a body refusal from the loader's
+/// body parse is [`Error::Validation`] like a write-side one; everything else
+/// goes to [`map_relate_error`].
+fn map_open_error(err: relate::Error) -> Error {
+    let message = err.to_string();
+    body_error(&message).unwrap_or_else(|| map_relate_error(err))
+}
+
 /// Map a relate error from a write-side checkpoint to rbd's vocabulary: a
-/// body refusal (relate's message carries `"body: "`) is [`Error::Validation`]
-/// (exit 6, ADR 0023); everything else goes to [`map_relate_error`].
+/// body refusal is [`Error::Validation`] (exit 6, ADR 0023) naming the
+/// property, or — when the message names only the note — the body properties
+/// the note carries; everything else goes to [`map_relate_error`].
 pub(crate) fn map_write_error(db: &Database, err: relate::Error) -> Error {
     let message = err.to_string();
     if !message.contains("body: ") {
         return map_relate_error(err);
     }
-    if let Some(name) = BODY_PROPERTY_NAMES
-        .iter()
-        .find(|name| message.contains(&format!("'{name}'")))
-    {
+    if let Some(name) = body_property_in(&message) {
         return Error::Validation(format!("body text refused: {message} (property {name})"));
     }
-    let note = note_path_in(&message);
-    let properties = note
-        .as_deref()
-        .and_then(|node| body_properties_of(db, node));
-    match (note, properties) {
-        (Some(node), Some(names)) if !names.is_empty() => Error::Validation(format!(
-            "body text refused: {message} (body properties of {node}: {})",
-            names.join(", ")
-        )),
-        _ => Error::Validation(format!("body text refused: {message}")),
+    if let Some(node) = note_path_in(&message) {
+        if let Some(names) = body_properties_of(db, &node) {
+            if !names.is_empty() {
+                return Error::Validation(format!(
+                    "body text refused: {message} (body properties of {node}: {})",
+                    names.join(", ")
+                ));
+            }
+        }
     }
+    body_error(&message).expect("the message carries a body error")
 }
 
 /// The note path relate's message names (`<Label>/<name>.md`), when it names
@@ -207,7 +244,7 @@ pub fn open_store(path: &Path, mode: OpenMode) -> Result<Store> {
     let uri = path.to_str().ok_or_else(|| {
         Error::Unexpected(format!("store path is not valid UTF-8: {}", path.display()))
     })?;
-    let db = Database::open_with(uri, open_options(mode)).map_err(map_relate_error)?;
+    let db = Database::open_with(uri, open_options(mode)).map_err(map_open_error)?;
     Ok(Store {
         db: Some(db),
         path: path.to_path_buf(),
@@ -236,7 +273,9 @@ impl Store {
             .ok_or_else(|| Error::Unexpected("the store is closed".to_string()))
     }
 
-    /// Checkpoint so relate writes its notes, then release the store.
+    /// Checkpoint so relate writes its notes, then release the store. On any
+    /// checkpoint failure `closed` is set first, so `Drop` does not retry the
+    /// checkpoint.
     pub fn close(mut self) -> Result<()> {
         if self.mode == OpenMode::Writable {
             if let Some(db) = self.db.take() {

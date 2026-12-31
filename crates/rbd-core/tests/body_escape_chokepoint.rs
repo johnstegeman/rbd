@@ -6,8 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// The four body property names of an Issue or Wisp note.
-const NAMES: [&str; 4] = ["description", "design", "acceptance", "notes"];
+use rbd_core::store::BODY_PROPERTY_NAMES;
 
 /// The words that mark a function as a write: a Cypher `CREATE` or `SET`
 /// clause, or a call that pushes a property into the assignment list or the
@@ -193,10 +192,10 @@ fn is_write(text: &str) -> bool {
     WRITE_WORDS.iter().any(|word| text.contains(word))
 }
 
-/// True when a function's text mentions one of [`NAMES`] as a quoted string,
-/// a field access or a property key.
+/// True when a function's text mentions one of [`BODY_PROPERTY_NAMES`] as a
+/// quoted string, a field access or a property key.
 fn mentions_a_body_name(text: &str) -> bool {
-    NAMES.iter().any(|name| {
+    BODY_PROPERTY_NAMES.iter().any(|name| {
         text.contains(&format!("\"{name}\""))
             || text.contains(&format!(".{name}"))
             || text.contains(&format!("{name}:"))

@@ -549,3 +549,65 @@ fn a_nul_byte_in_a_remembered_memory_is_validation_naming_the_memory_and_its_pro
     })
     .expect("a read works after the refusal");
 }
+
+/// ADR 0023: a note that already carries a duplicated body section (a
+/// hand-edited note, or one written by a tool that did not escape) is relate's
+/// body refusal when the loader parses the note at open, not only at a
+/// checkpoint. rbd maps it to `Error::Validation` (exit 6) through the one
+/// body-error mapping in `store.rs`, naming the note; both a read and a write
+/// open report it the same way.
+#[test]
+fn a_duplicated_body_section_in_a_note_is_validation_at_open() {
+    let data = fresh("open-dup-section");
+    let id = "rbd-a1b2";
+    // The bare body (description) carries a `## notes` marker heading while
+    // the note also carries a `## notes` section, so the loader sees the
+    // section twice.
+    let note = format!(
+        "---\ntype: Issue\ntype_property: task\ncreated_at: {NOW}\nname: {id}\npriority: 2\n\
+         status: open\ntitle: \"Duplicated section\"\nupdated_at: {NOW}\n---\n\n\
+         a\n## notes\nb\n\n## notes\n\nn\n"
+    );
+    std::fs::create_dir_all(data.join("Issue")).expect("create the Issue folder");
+    let path = data.join("Issue").join(format!("{id}.md"));
+    std::fs::write(&path, &note).expect("write the hand-edited note");
+
+    let err = with_store_read(&data, |conn| show_issue(conn, id, false).map(|_| ()))
+        .expect_err("the duplicated section refuses the read open");
+    match &err {
+        Error::Validation(msg) => {
+            assert!(
+                msg.contains("body:"),
+                "the refusal carries relate's text: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("Issue/{id}.md")),
+                "the note is named: {msg}"
+            );
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 6);
+
+    let err = with_store_write(&data, |conn| show_issue(conn, id, false).map(|_| ()))
+        .expect_err("the duplicated section refuses the write open");
+    match &err {
+        Error::Validation(msg) => {
+            assert!(
+                msg.contains("body:"),
+                "the refusal carries relate's text: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("Issue/{id}.md")),
+                "the note is named: {msg}"
+            );
+        }
+        other => panic!("expected Validation, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 6);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read the hand-edited note"),
+        note,
+        "the refused open wrote no note"
+    );
+}
