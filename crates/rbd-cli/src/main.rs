@@ -2528,7 +2528,7 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         pairs_or_none(&report.dropped.metadata_keys)
     );
     println!(
-        "notes: blocked_to_open={} in_progress_unclaimed={} extra_parent={} cycle_downgraded={} unknown_status={} unknown_dep_type={} memory_key_changed={} empty_title={}",
+        "notes: blocked_to_open={} in_progress_unclaimed={} extra_parent={} cycle_downgraded={} unknown_status={} unknown_dep_type={} memory_key_changed={} empty_title={} heading_escaped={}",
         report.notes.blocked_to_open,
         report.notes.in_progress_unclaimed,
         report.notes.extra_parent,
@@ -2536,7 +2536,8 @@ fn print_conversion_report(report: &ConversionReport, blocked: bool) {
         pairs_or_none(&report.notes.unknown_status),
         pairs_or_none(&report.notes.unknown_dep_type),
         report.notes.memory_key_changed.len(),
-        report.notes.empty_title
+        report.notes.empty_title,
+        report.notes.heading_escaped
     );
     println!(
         "minted: count={} by_reason={}",

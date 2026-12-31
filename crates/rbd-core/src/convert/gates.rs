@@ -7,6 +7,7 @@ use crate::ids::{domain_digest_suffix, SHORT_ID_LEN};
 
 use super::edges::{DependencyCandidate, StoreState};
 use super::mapping::{normalise_ts, title_of};
+use super::markers::escape_marker_lines;
 use super::metadata::convert_metadata;
 use super::reader::{string_items, BdIssue, CONVERSION_TAG};
 
@@ -236,6 +237,11 @@ pub struct GateOutcome {
     /// (`dropped.metadata_keys`): an invalid entry once per record, and every
     /// key of a record that creates no gate (a repeat or an orphan).
     pub dropped_metadata_keys: BTreeMap<String, usize>,
+    /// Gate records whose reason text had body marker lines escaped
+    /// (`notes.heading_escaped`, contract section 4): counted once per record
+    /// however many gates it creates, and never for a record that creates no
+    /// gate.
+    pub heading_escaped: usize,
 }
 
 /// Plan the rbd gates for one conversion (contract section 6).
@@ -296,7 +302,12 @@ pub fn plan_gates(
             outcome.orphans.push(gate.id.clone());
             continue;
         }
-        let reason = gate_reason(gate);
+        // The reason is a body text the conversion writes, so its marker
+        // lines are escaped before it is compared with an existing gate's
+        // reason: a re-run finds the gate it wrote.
+        let (reason, reason_escaped) = escape_marker_lines(&gate_reason(gate));
+        let reason_escaped = reason_escaped > 0;
+        let mut escaped_counted = false;
         let closed = gate.str("status").as_deref() == Some("closed");
         let gate_updated_at = gate.str("updated_at").as_deref().and_then(normalise_ts);
         let created_at = gate
@@ -345,6 +356,10 @@ pub fn plan_gates(
             *outcome.by_rbd_type.entry(fields.type_.clone()).or_insert(0) += 1;
             if degraded {
                 outcome.degraded += 1;
+            }
+            if reason_escaped && !escaped_counted {
+                escaped_counted = true;
+                outcome.heading_escaped += 1;
             }
             outcome.gates.push(PlannedGate {
                 id,

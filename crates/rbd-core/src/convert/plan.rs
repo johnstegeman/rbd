@@ -20,6 +20,7 @@ use super::mapping::{
     classify, dropped_fields, is_template_molecule, map_status, map_type, normalise_labels,
     normalise_ts, parse_priority, title_of, Class,
 };
+use super::markers::escape_marker_lines;
 use super::metadata::convert_metadata;
 use super::reader::{BdIssue, Record, CONVERSION_TAG};
 
@@ -59,6 +60,16 @@ pub fn wisp_id(prefix: &str, bd_id: &str, length: usize) -> String {
 fn max_wisp_hash_len(prefix: &str) -> usize {
     let room = MAX_ID_LEN.saturating_sub(prefix.chars().count() + "-w-".len());
     room.min(PADDED_BASE36_LEN)
+}
+
+/// Escape the body marker lines of one planned body text (contract section
+/// 4): `None` stays absent, and the flag says whether any line was changed.
+fn escape_body(text: Option<String>) -> (Option<String>, bool) {
+    let Some(text) = text else {
+        return (None, false);
+    };
+    let (escaped, count) = escape_marker_lines(&text);
+    (Some(escaped), count > 0)
 }
 
 /// One Issue or Wisp note the conversion will create (contract sections 4 and
@@ -307,6 +318,10 @@ pub struct NotesReport {
     pub memory_key_changed: Vec<MemoryKeyChange>,
     /// Empty or blank bd titles that became `(untitled)`.
     pub empty_title: usize,
+    /// Records whose body text had body-section marker lines neutralised
+    /// (section 4 of the contract): one bd issue line, gate record or memory
+    /// line counted once however many of its texts were changed.
+    pub heading_escaped: usize,
 }
 
 /// The `minted` block of the conversion report: the Issue ids minted in this
@@ -766,7 +781,9 @@ impl Planner<'_> {
                 .contains_key(&format!("bd-id:{}", issue.id))
         {
             self.report.existing_skipped.issues += 1;
-            self.comments_for(issue, &mapped_id, &created_at);
+            if self.comments_for(issue, &mapped_id, &created_at) {
+                self.report.notes.heading_escaped += 1;
+            }
             return;
         }
         let mut extra_labels = Vec::new();
@@ -781,7 +798,7 @@ impl Planner<'_> {
                     .or_insert(0) += 1;
             }
         }
-        let note = self.build_note(
+        let (note, mut escaped) = self.build_note(
             issue,
             mapped_id.clone(),
             "Issue",
@@ -796,7 +813,10 @@ impl Planner<'_> {
             self.report.created.molecules += 1;
         }
         self.report.created.issues += 1;
-        self.comments_for(issue, &mapped_id, &created_at);
+        escaped |= self.comments_for(issue, &mapped_id, &created_at);
+        if escaped {
+            self.report.notes.heading_escaped += 1;
+        }
     }
 
     /// An ephemeral record: a Wisp with a minted id, unless the store already
@@ -851,7 +871,7 @@ impl Planner<'_> {
             return;
         };
         self.planned_wisp_ids.insert(id.clone());
-        let note = self.build_note(
+        let (note, escaped) = self.build_note(
             issue,
             id,
             "Wisp",
@@ -861,6 +881,9 @@ impl Planner<'_> {
         );
         self.notes.push(note);
         self.report.created.wisps += 1;
+        if escaped {
+            self.report.notes.heading_escaped += 1;
+        }
     }
 
     /// A gate record: preflight, then handed to [`plan_gates`]. Its comments,
@@ -889,7 +912,10 @@ impl Planner<'_> {
     /// [`PlannedComment`]s. A bd comment with no id is hashed with its
     /// 0-based index on the issue (`#idx-<index>`, which no bd comment id
     /// can be) so two id-less comments on one issue get distinct ids.
-    fn comments_for(&mut self, issue: &BdIssue, issue_id: &str, issue_created_at: &str) {
+    /// Returns true when a planned comment's text had a body marker line
+    /// escaped (the caller counts the issue record once).
+    fn comments_for(&mut self, issue: &BdIssue, issue_id: &str, issue_created_at: &str) -> bool {
+        let mut escaped = false;
         for (index, comment) in issue.comments().into_iter().enumerate() {
             if comment.text.trim().is_empty() {
                 self.report.dropped.comments += 1;
@@ -913,16 +939,19 @@ impl Planner<'_> {
                 .as_deref()
                 .and_then(normalise_ts)
                 .unwrap_or_else(|| issue_created_at.to_string());
+            let (text, changed) = escape_marker_lines(&comment.text);
+            escaped |= changed > 0;
             self.planned_comment_ids.insert(id.clone());
             self.comments.push(PlannedComment {
                 id,
                 issue: issue_id.to_string(),
                 author,
                 created_at,
-                text: comment.text,
+                text,
             });
             self.report.created.comments += 1;
         }
+        escaped
     }
 
     /// Build one Issue or Wisp note from a validated bd record, applying the
@@ -938,7 +967,7 @@ impl Planner<'_> {
         extra_labels: Vec<String>,
         priority: i64,
         created_at: String,
-    ) -> PlannedNote {
+    ) -> (PlannedNote, bool) {
         let (title, untitled) = title_of(issue);
         if untitled {
             self.report.notes.empty_title += 1;
@@ -1031,29 +1060,40 @@ impl Planner<'_> {
                 &mut self.report.dropped.metadata_keys,
             )
         };
-        PlannedNote {
-            label,
-            id,
-            title,
-            status,
-            priority,
-            type_,
-            assignee,
-            labels,
-            created_at,
-            updated_at,
-            created_by: issue.str("created_by"),
-            closed_at,
-            close_reason,
-            claimed_by,
-            claimed_at,
-            external_ref: issue.str("external_ref"),
-            description: issue.str("description"),
-            design: issue.str("design"),
-            acceptance: issue.str("acceptance_criteria"),
-            notes: issue.str("notes"),
-            metadata,
-        }
+        // Every body text the note carries goes through the body-section
+        // marker rule (contract section 4): a line the markdown codec would
+        // read as a `## <property>` section heading gets one leading space.
+        let (description, description_changed) = escape_body(issue.str("description"));
+        let (design, design_changed) = escape_body(issue.str("design"));
+        let (acceptance, acceptance_changed) = escape_body(issue.str("acceptance_criteria"));
+        let (notes, notes_changed) = escape_body(issue.str("notes"));
+        let escaped = description_changed || design_changed || acceptance_changed || notes_changed;
+        (
+            PlannedNote {
+                label,
+                id,
+                title,
+                status,
+                priority,
+                type_,
+                assignee,
+                labels,
+                created_at,
+                updated_at,
+                created_by: issue.str("created_by"),
+                closed_at,
+                close_reason,
+                claimed_by,
+                claimed_at,
+                external_ref: issue.str("external_ref"),
+                description,
+                design,
+                acceptance,
+                notes,
+                metadata,
+            },
+            escaped,
+        )
     }
 
     /// A Wisp carries no metadata (rbd has none on a wisp), so its converted
@@ -1079,6 +1119,12 @@ impl Planner<'_> {
     /// report a different text as a conflict, and record a derived key under
     /// `notes.memory_key_changed`.
     fn memory(&mut self, key: &str, value: &str) {
+        // The text the memory is stored with is compared with the store's
+        // memory text and derived from, so a re-run finds the escaped memory
+        // it wrote; the escape is applied before the length limit, which the
+        // stored text must obey.
+        let (value, escaped) = escape_marker_lines(value);
+        let value = value.as_str();
         if value.len() > MAX_MEMORY_BYTES {
             self.report.problems.push(Problem {
                 code: "bad_text",
@@ -1133,6 +1179,9 @@ impl Planner<'_> {
                     text: value.to_string(),
                 });
                 self.report.created.memories += 1;
+                if escaped > 0 {
+                    self.report.notes.heading_escaped += 1;
+                }
             }
         }
     }
@@ -1259,6 +1308,7 @@ impl Planner<'_> {
             dropped_labels,
             dropped_comments,
             dropped_metadata_keys,
+            heading_escaped: gates_heading_escaped,
         } = plan_gates(
             &self.gate_records,
             &candidates,
@@ -1278,6 +1328,7 @@ impl Planner<'_> {
         for (key, count) in dropped_metadata_keys {
             *self.report.dropped.metadata_keys.entry(key).or_insert(0) += count;
         }
+        self.report.notes.heading_escaped += gates_heading_escaped;
 
         self.report
             .problems
@@ -2331,7 +2382,7 @@ mod tests {
                 r#""fields":{},"labels":0,"comments":0,"metadata_keys":{}},"#,
                 r#""notes":{"blocked_to_open":0,"in_progress_unclaimed":0,"extra_parent":0,"#,
                 r#""cycle_downgraded":[],"unknown_status":{},"unknown_dep_type":{},"#,
-                r#""memory_key_changed":[],"empty_title":0},"#,
+                r#""memory_key_changed":[],"empty_title":0,"heading_escaped":0},"#,
                 r#""minted":{"count":0,"by_reason":{}},"#,
                 r#""templates":0,"problems":[],"conflicts":[]}"#
             )
@@ -3244,5 +3295,203 @@ mod tests {
         assert_eq!(report.minted.count, 0);
         assert!(report.minted.by_reason.is_empty());
         assert_eq!(report.templates, 0);
+    }
+
+    #[test]
+    fn body_marker_lines_are_escaped_in_every_written_body_text_and_counted_per_record() {
+        let records = [
+            record(
+                "pi-rex-b9y",
+                &[
+                    ("title", s("Review the flow")),
+                    ("description", s("## Acceptance criteria\nbody")),
+                    ("acceptance_criteria", s("acc")),
+                    (
+                        "comments",
+                        json!([{
+                            "id": "c0",
+                            "author": "ada",
+                            "text": "## notes\nc",
+                            "created_at": "2026-12-28T18:56:06Z"
+                        }]),
+                    ),
+                    (
+                        "dependencies",
+                        json!([{
+                            "issue_id": "pi-rex-b9y",
+                            "depends_on_id": "pi-rex-gt1",
+                            "type": "blocks",
+                            "created_at": RAW_T1,
+                            "created_by": "ada",
+                            "metadata": "{}"
+                        }]),
+                    ),
+                ],
+            ),
+            record(
+                "pi-rex-ve8",
+                &[
+                    ("title", s("Second")),
+                    ("description", s("## Acceptance\nbody")),
+                    ("acceptance_criteria", s("acc")),
+                ],
+            ),
+            record(
+                "pi-rex-gt1",
+                &[
+                    ("title", s("A gate")),
+                    ("issue_type", s("gate")),
+                    ("await_type", s("human")),
+                    ("description", s("Intro\n## notes\ngate notes")),
+                ],
+            ),
+            memory("pi-rex-mem", "## design\nmem"),
+        ];
+        let outcome = plan(&records, &StoreState::default(), "pi-rex", false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let note = |id: &str| -> &PlannedNote {
+            outcome
+                .notes
+                .iter()
+                .find(|note| note.id == id)
+                .unwrap_or_else(|| panic!("note {id} planned: {:?}", outcome.notes))
+        };
+        let b9y = note("pi-rex-b9y");
+        assert_eq!(
+            b9y.description.as_deref(),
+            Some(" ## Acceptance criteria\nbody")
+        );
+        assert_eq!(b9y.acceptance.as_deref(), Some("acc"));
+        assert_eq!(outcome.comments.len(), 1);
+        assert_eq!(outcome.comments[0].text, " ## notes\nc");
+        assert_eq!(
+            note("pi-rex-ve8").description.as_deref(),
+            Some(" ## Acceptance\nbody")
+        );
+        assert_eq!(outcome.gates.len(), 1);
+        assert_eq!(
+            outcome.gates[0].reason,
+            "A gate\n\nIntro\n ## notes\ngate notes\n\nbd gate pi-rex-gt1: await_type=human"
+        );
+        assert_eq!(outcome.memories.len(), 1);
+        assert_eq!(outcome.memories[0].text, " ## design\nmem");
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 4,
+            "two issues, the gate record and the memory line: {:?}",
+            outcome.report.notes
+        );
+    }
+
+    #[test]
+    fn every_body_field_of_a_note_and_a_wisp_is_escaped() {
+        let records = [
+            record(
+                "bd-flds",
+                &[
+                    ("title", s("All four")),
+                    ("description", s("## description\nd")),
+                    ("design", s("## design\ng")),
+                    ("acceptance_criteria", s("## acceptance\na")),
+                    ("notes", s("## NOTES\nn")),
+                ],
+            ),
+            record(
+                "bd-wisp-m",
+                &[
+                    ("title", s("Wisp body")),
+                    ("ephemeral", json!(true)),
+                    ("description", s("# heading\n## notes\nw")),
+                    ("design", s("### Acceptance\nkept")),
+                ],
+            ),
+        ];
+        let outcome = plan_of(&records, &StoreState::default(), false);
+        assert!(
+            outcome.report.problems.is_empty(),
+            "{:?}",
+            outcome.report.problems
+        );
+        let issue = &outcome.notes[0];
+        assert_eq!(issue.description.as_deref(), Some(" ## description\nd"));
+        assert_eq!(issue.design.as_deref(), Some(" ## design\ng"));
+        assert_eq!(issue.acceptance.as_deref(), Some(" ## acceptance\na"));
+        assert_eq!(issue.notes.as_deref(), Some(" ## NOTES\nn"));
+        let wisp = outcome
+            .notes
+            .iter()
+            .find(|note| note.label == "Wisp")
+            .expect("the wisp note");
+        assert_eq!(wisp.description.as_deref(), Some("# heading\n ## notes\nw"));
+        assert_eq!(wisp.design.as_deref(), Some("### Acceptance\nkept"));
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 2,
+            "{:?}",
+            outcome.report.notes
+        );
+    }
+
+    #[test]
+    fn records_that_write_nothing_new_count_no_escaped_heading() {
+        let state = StoreState {
+            issue_ids: id_set(&["bd-old"]),
+            wisp_bd_ids: BTreeMap::from([("bd-id:bd-w-old".to_string(), "bd-w-abc".to_string())]),
+            memory_texts: BTreeMap::from([("bd-known".to_string(), " ## design\nmem".to_string())]),
+            ..StoreState::default()
+        };
+        let records = [
+            // Skipped as existing with no new text to write.
+            record(
+                "bd-old",
+                &[("title", s("Old")), ("description", s("## notes\nbody"))],
+            ),
+            // A repeated wisp, skipped as existing.
+            record(
+                "bd-w-old",
+                &[
+                    ("title", s("Old wisp")),
+                    ("ephemeral", json!(true)),
+                    ("description", s("## notes\nwisp")),
+                ],
+            ),
+            // An orphan gate: no converted issue depends on it.
+            record(
+                "bd-orphan-gate",
+                &[
+                    ("title", s("Orphan")),
+                    ("issue_type", s("gate")),
+                    ("description", s("Intro\n## notes\nbody")),
+                ],
+            ),
+            // A preflight problem record (bad priority).
+            record(
+                "bd-badpri",
+                &[
+                    ("title", s("Bad priority")),
+                    ("priority", json!(9)),
+                    ("description", s("## notes\nbody")),
+                ],
+            ),
+            // A memory whose escaped text is already in the store.
+            memory("bd-known", "## design\nmem"),
+        ];
+        let outcome = plan_of(&records, &state, false);
+        assert_eq!(
+            outcome.report.problems.len(),
+            1,
+            "{:?}",
+            outcome.report.problems
+        );
+        assert!(outcome.notes.is_empty());
+        assert!(outcome.gates.is_empty());
+        assert!(outcome.memories.is_empty());
+        assert_eq!(
+            outcome.report.notes.heading_escaped, 0,
+            "{:?}",
+            outcome.report.notes
+        );
     }
 }

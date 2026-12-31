@@ -1841,3 +1841,146 @@ fn a_dry_run_reports_the_same_counts_as_a_real_run() {
     assert_eq!(dry.report.gates, real.report.gates);
     assert_eq!(dry.report.skipped, real.report.skipped);
 }
+
+#[test]
+fn body_section_marker_lines_are_neutralised_and_round_trip_through_the_store() {
+    // The markers fixture: a `pi-rex-b9y`- and `pi-rex-ve8`-shaped description
+    // with its acceptance_criteria set, a comment, a wisp body, a gate reason
+    // and a memory text carrying body-section marker lines, plus a record whose
+    // headings are prose.
+    let (store, data, _root) = initialised_store("markers");
+    let input = ConvertInput::File(fixture("markers.jsonl"));
+
+    let dry = convert_from_bd(&request(&data, input, true, false)).expect("dry run");
+    assert_eq!(dry.report.mode, "dry_run");
+    assert_eq!(
+        dry.report.notes.heading_escaped, 5,
+        "the dry run counts the escaped records: {:?}",
+        dry.report.notes
+    );
+
+    let outcome = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("markers.jsonl")),
+        false,
+        false,
+    ))
+    .expect("convert the markers fixture");
+    assert!(
+        outcome.report.problems.is_empty(),
+        "{:?}",
+        outcome.report.problems
+    );
+    assert!(
+        outcome.report.conflicts.is_empty(),
+        "{:?}",
+        outcome.report.conflicts
+    );
+    assert_eq!(outcome.report.created.issues, 3);
+    assert_eq!(outcome.report.created.wisps, 1);
+    assert_eq!(outcome.report.created.comments, 1);
+    assert_eq!(outcome.report.created.gates, 1);
+    assert_eq!(outcome.report.created.memories, 1);
+    assert_eq!(
+        edge_total(&outcome.report.created.edges),
+        0,
+        "the dependency on the bd gate is the gate attachment, not an edge: {:?}",
+        outcome.report.created.edges
+    );
+    assert_eq!(
+        outcome.report.notes.heading_escaped, 5,
+        "bd-mark1, bd-mark2, the wisp, the gate record and the memory line: {:?}",
+        outcome.report.notes
+    );
+    assert_eq!(
+        dry.report.notes.heading_escaped, outcome.report.notes.heading_escaped,
+        "the dry run reports the same escaped count as the real run"
+    );
+
+    // The store opens and the escaped text is what it carries.
+    let lines = exported(&data);
+    let map = by_key(&lines);
+    let issue = |id: &str| -> &Json {
+        map.get(&("issue".to_string(), id.to_string()))
+            .unwrap_or_else(|| panic!("issue {id} in the export"))
+    };
+    assert_eq!(
+        issue("bd-mark1")["description"],
+        " ## Acceptance criteria\nbody"
+    );
+    assert_eq!(issue("bd-mark1")["acceptance_criteria"], "acc");
+    assert_eq!(issue("bd-mark2")["description"], " ## Acceptance\nbody");
+    assert_eq!(
+        issue("bd-mark3")["description"],
+        "### Acceptance\nbody\n## notebook\nnot a marker"
+    );
+    let wisp = lines_of_kind(&lines, "wisp");
+    assert_eq!(wisp.len(), 1);
+    assert_eq!(wisp[0]["description"], " ## notes\nwisp body");
+    let comment = lines_of_kind(&lines, "comment");
+    assert_eq!(comment.len(), 1);
+    assert_eq!(comment[0]["text"], " ## notes\nc");
+    let gate = lines_of_kind(&lines, "gate");
+    assert_eq!(gate.len(), 1);
+    assert_eq!(
+        gate[0]["reason"],
+        "Gate with a marker line\n\nReview\n ## notes\ngate notes\n\nbd gate bd-gmark: await_type=human"
+    );
+    let memory = map
+        .get(&("memory".to_string(), "bd-design-note".to_string()))
+        .unwrap_or_else(|| panic!("the memory line in the export"));
+    assert_eq!(memory["text"], " ## design\nmem");
+
+    let shown = with_store_read(&data, |conn| show_issue(conn, "bd-mark1", false))
+        .expect("show the converted issue");
+    assert_eq!(
+        shown.description.as_deref(),
+        Some(" ## Acceptance criteria\nbody")
+    );
+
+    // The store validates clean and doctor reports no error.
+    let records = with_store_write(&data, |conn| {
+        validate_store(conn, &data, "bd", ACTOR, NOW, &BTreeSet::new())
+    })
+    .expect("validate the converted store");
+    assert!(
+        records.is_empty(),
+        "a converted store validates clean: {records:?}"
+    );
+    let report = doctor(&store, &DoctorOptions::default(), ACTOR, NOW).expect("doctor runs");
+    assert_eq!(report.summary.error, 0, "{report:?}");
+    let notes = report
+        .checks
+        .iter()
+        .find(|check| check.check == "notes")
+        .expect("the notes check");
+    assert_eq!(notes.status, CheckStatus::Ok, "{notes:?}");
+
+    // A second run creates nothing, leaves every file as it was and counts no
+    // escaped record: the escaped memory text and gate reason are the ones a
+    // re-run compares against.
+    let before = read_tree(&data);
+    let again = convert_from_bd(&request(
+        &data,
+        ConvertInput::File(fixture("markers.jsonl")),
+        false,
+        false,
+    ))
+    .expect("the second run");
+    assert_eq!(again.report.created, CreatedReport::default());
+    assert_eq!(
+        again.report.notes.heading_escaped, 0,
+        "{:?}",
+        again.report.notes
+    );
+    assert!(
+        again.report.conflicts.is_empty(),
+        "{:?}",
+        again.report.conflicts
+    );
+    assert_eq!(
+        read_tree(&data),
+        before,
+        "a re-run leaves every file byte-identical"
+    );
+}

@@ -14,14 +14,15 @@
 //! The implementation is split by layer: `reader` reads and parses the export,
 //! `mapping` holds the issue tables, `edges` the dependency mapping and the six
 //! edge rules, `gates` the derived gates, `metadata` the bd metadata
-//! flattening, `ids` the keep-or-mint id map, `plan` the report
-//! types and the planner, and `store` the store reader and writer and the `bd
-//! export` subprocess.
+//! flattening, `ids` the keep-or-mint id map, `markers` the body-section
+//! marker-line rule, `plan` the report types and the planner, and `store` the
+//! store reader and writer and the `bd export` subprocess.
 
 mod edges;
 mod gates;
 mod ids;
 mod mapping;
+mod markers;
 mod metadata;
 mod plan;
 mod reader;
@@ -40,6 +41,8 @@ pub use ids::{
 pub use gates::{
     convert_timeout, gate_id, gate_reason, plan_gates, translate_gate, GateOutcome, PlannedGate,
 };
+
+pub use markers::{escape_marker_lines, is_marker_line};
 
 pub use metadata::convert_metadata;
 

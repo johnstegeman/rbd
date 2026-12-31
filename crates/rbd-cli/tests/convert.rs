@@ -308,6 +308,60 @@ fn json_output_is_the_report_object() {
 }
 
 #[test]
+fn the_report_counts_neutralised_body_marker_lines() {
+    // The markers fixture: bd-mark1 (description and comment), bd-mark2, the
+    // wisp, the gate record and the memory line carry body-section marker
+    // lines, so the text `notes:` line ends in `heading_escaped=5` and the
+    // JSON report carries the same figure.
+    let fixture = fixture_arg("markers.jsonl");
+    let (f, cwd) = store("convert-markers-text");
+    let run = run_as(&f, &cwd, &["convert-from-bd", "--from", &fixture], ACTOR_A);
+    run.ok();
+    let notes = run
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("notes: "))
+        .unwrap_or_else(|| panic!("no notes line: {:?}", run.stdout));
+    assert_eq!(
+        notes,
+        "notes: blocked_to_open=0 in_progress_unclaimed=0 extra_parent=0 cycle_downgraded=0 unknown_status=none unknown_dep_type=none memory_key_changed=0 empty_title=0 heading_escaped=5",
+        "{:?}",
+        run.stdout
+    );
+
+    // A dry run reports the same figure on the same line.
+    let (dry_f, dry_cwd) = store("convert-markers-dry");
+    let dry = run_as(
+        &dry_f,
+        &dry_cwd,
+        &["convert-from-bd", "--dry-run", "--from", &fixture],
+        ACTOR_A,
+    );
+    dry.ok();
+    let dry_notes = dry
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("notes: "))
+        .unwrap_or_else(|| panic!("no notes line: {:?}", dry.stdout));
+    assert_eq!(dry_notes, notes, "{:?}", dry.stdout);
+
+    let (json_f, json_cwd) = store("convert-markers-json");
+    let json_run = run_as(
+        &json_f,
+        &json_cwd,
+        &["--json", "convert-from-bd", "--from", &fixture],
+        ACTOR_A,
+    );
+    json_run.ok();
+    let envelope = json_run.json();
+    assert_eq!(
+        envelope["data"]["notes"]["heading_escaped"],
+        json!(5),
+        "{envelope}"
+    );
+}
+
+#[test]
 fn preflight_failure_exits_6_prints_the_report_and_writes_the_report_file() {
     let (f, cwd) = store_with_prefix("convert-blocked", "rbd");
     let data = data_dir(&f);
