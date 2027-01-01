@@ -1,0 +1,12 @@
+<B> · Depends on the fix   [P2 · OPEN · GATED]
+Created by: grace · Type: task
+Created: @b_created_at@ · Updated: @b_created_at@
+
+DESCRIPTION
+  (none)
+
+BLOCKED BY
+  open <A> Fix the thing
+
+GATED BY
+  pending <GATE>

@@ -1,0 +1,3 @@
+<A> open p2 bug [alpha beta] Fix the thing
+<C> open p2 task Child task
+<MOL>.1 open p2 task [step:a] First step

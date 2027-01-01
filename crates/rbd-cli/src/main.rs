@@ -16,16 +16,19 @@ use rbd_core::{
     list_wisps, mol_current, mol_pour, mol_ready, mol_show, now_rfc3339_millis, now_unix_millis,
     parse_wisp_age, prime, promote_wisp, ready_issues, recall, release_issue, remember,
     reopen_issues, resolve_actor, resolve_gate, resolve_store, run_merge_driver, show_issue,
-    show_wisp, stale_issues, stats, sync_dry_run, sync_store, update_routed, wisp_gc,
-    with_store_read, with_store_write, CloseWarning, Comment, Config, ConflictRecord,
+    show_wisp, stale_issues, stats, sync_dry_run, sync_store, target_summaries, update_routed,
+    wisp_gc, with_store_read, with_store_write, CloseWarning, Config, ConflictRecord,
     ConversionReport, ConvertInput, ConvertRequest, CurrentFrame, Digest, DoctorOptions,
-    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, FullIssue, Gate, GateFields,
-    GcOutcome, InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
+    DoctorReport, DryRunOutcome, EdgeRef, Edges, Envelope, Error, Gate, GateFields, GcOutcome,
+    InitOptions, InitOutcome, IssueRow, IssueUpdate, LintFilter, LintRules, ListFilter,
     MoleculeShow, NewIssue, PourOutcome, PourRequest, PrimeOptions, PrimeWorkspace, PromoteOutcome,
     ResolveRequest, StaleFilter, StaleRow, Stats, SyncOptions, SyncOutcome, UpdateOutcome,
     WhereOutput, Wisp, DEFAULT_PRIME_BUDGET, DEFAULT_STALE_DAYS, DEFAULT_WISP_GC_AGE,
     STALE_DEFAULT_DAYS, STALE_DEFAULT_LIMIT,
 };
+use text::{ColorChoice, Style};
+
+mod text;
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +53,10 @@ struct Cli {
     /// The actor recorded on changes (default RBD_ACTOR, then git user name).
     #[arg(long, global = true, value_name = "NAME")]
     actor: Option<String>,
+
+    /// When to colourise and glyph text output (default auto: only on a terminal that supports it).
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -1006,11 +1013,26 @@ fn cmd_create(cli: &Cli, mut new: NewIssue) -> Result<u8, Error> {
 /// `rbd show`: the full issue; `--comments` embeds its comments.
 fn cmd_show(cli: &Cli, id: &str, comments: bool) -> Result<u8, Error> {
     let where_out = resolved(cli)?;
-    let issue = with_store_read(&where_out.data, |conn| show_issue(conn, id, comments))?;
+    // One read: `show_issue` and, for the text form only, the titles and stored
+    // states of the ids the printed edge sections read (`target_summaries`,
+    // one batch query; `--json` makes no extra read).
+    let (issue, targets) = with_store_read(&where_out.data, |conn| {
+        let issue = show_issue(conn, id, comments)?;
+        let targets = if cli.json {
+            BTreeMap::new()
+        } else {
+            let ids = text::show::referenced_ids(&issue);
+            target_summaries(conn, &ids)?
+        };
+        Ok((issue, targets))
+    })?;
     if cli.json {
         println!("{}", Envelope::success(&issue).to_json());
     } else {
-        print_full(&issue);
+        let style = Style::detect(cli.color);
+        for line in text::show::render(&issue, &targets, now_unix_millis(), &style.caps) {
+            println!("{line}");
+        }
     }
     Ok(0)
 }
@@ -1040,11 +1062,15 @@ fn cmd_comment_list(cli: &Cli, issue: &str) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&comments).to_json());
     } else {
+        let style = Style::detect(cli.color);
+        let now = now_unix_millis();
         for (index, comment) in comments.iter().enumerate() {
             if index > 0 {
                 println!();
             }
-            print_comment(comment);
+            for line in text::comments::render(comment, now, &style.caps) {
+                println!("{line}");
+            }
         }
     }
     Ok(0)
@@ -1141,8 +1167,9 @@ fn cmd_list(cli: &Cli, filter: ListFilter) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for digest in &digests {
-            print_digest_line(digest);
+            println!("{}", text::list::render_row(digest, &style.caps));
         }
     }
     Ok(0)
@@ -1585,13 +1612,17 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
             println!("{}", Envelope::success(&ready).to_json());
         } else {
             // The text header: the molecule, then its `ready/total` counts,
-            // above the one digest line per ready step.
+            // above the one row per ready step.
+            let style = Style::detect(cli.color);
             println!(
                 "molecule: {} — {} · {}/{} ready",
-                ready.molecule_id, ready.molecule_title, ready.ready_steps, ready.total_steps
+                ready.molecule_id,
+                text::markdown::stored_for_output(&ready.molecule_title, &style.caps),
+                ready.ready_steps,
+                ready.total_steps
             );
             for digest in &ready.steps {
-                print_digest_line(digest);
+                println!("{}", text::list::render_row(digest, &style.caps));
             }
         }
         return Ok(0);
@@ -1600,8 +1631,9 @@ fn cmd_ready(cli: &Cli, filter: ListFilter, mol: Option<&str>) -> Result<u8, Err
     if cli.json {
         println!("{}", Envelope::success(&digests).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for digest in &digests {
-            print_digest_line(digest);
+            println!("{}", text::list::render_row(digest, &style.caps));
         }
     }
     Ok(0)
@@ -1614,14 +1646,9 @@ fn cmd_blocked(cli: &Cli) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&blocked).to_json());
     } else {
+        let style = Style::detect(cli.color);
         for issue in &blocked {
-            // `blocked_issues` only returns issues with at least one reason.
-            let reasons: Vec<String> = issue
-                .reasons
-                .iter()
-                .map(|reason| format!("{}: {}", reason.kind, reason.id))
-                .collect();
-            println!("{} ({})", digest_line(&issue.digest), reasons.join(", "));
+            println!("{}", text::list::render_blocked_row(issue, &style.caps));
         }
     }
     Ok(0)
@@ -1664,8 +1691,9 @@ fn cmd_memories(cli: &Cli, query: Option<&str>) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&memories).to_json());
     } else {
-        for memory in &memories {
-            println!("{}: {}", memory.key, first_line(&memory.text, 80));
+        let style = Style::detect(cli.color);
+        for line in text::memories::render(&memories, &style.caps) {
+            println!("{line}");
         }
     }
     Ok(0)
@@ -1717,7 +1745,8 @@ fn cmd_stats(cli: &Cli) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&output).to_json());
     } else {
-        print_stats(&output);
+        let style = Style::detect(cli.color);
+        print_stats(&output, &style.caps);
     }
     Ok(0)
 }
@@ -1748,7 +1777,8 @@ fn cmd_doctor(cli: &Cli, fix: bool, stale_days: i64) -> Result<u8, Error> {
     if cli.json {
         println!("{}", Envelope::success(&report).to_json());
     } else {
-        print_doctor(&report);
+        let style = Style::detect(cli.color);
+        print_doctor(&report, &style.caps);
     }
     Ok(if report.summary.error == 0 { 0 } else { 6 })
 }
@@ -2004,16 +2034,6 @@ fn read_text(arg: &str) -> Result<String, Error> {
     Ok(text)
 }
 
-/// The first line of `text`, at most `limit` characters.
-fn first_line(text: &str, limit: usize) -> String {
-    text.lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(limit)
-        .collect()
-}
-
 /// `rbd merge-driver`: git calls it as `rbd merge-driver %O %A %B %P`. It
 /// prints nothing on success; any failure exits 6 naming the note and leaves
 /// `%A` untouched (design 2.6), so git leaves the path unmerged.
@@ -2161,7 +2181,8 @@ fn cmd_mcp(cli: &Cli) -> Result<u8, Error> {
     })
 }
 
-/// The `list` digest line: `{id} {status} p{priority} {type} {title}`.
+/// The plain digest line `{id} {status} p{priority} {type} {title}`: today's
+/// text for `wisp list` and `stale`, which keep their own layout this pass.
 fn digest_line(digest: &Digest) -> String {
     format!(
         "{} {} p{} {} {}",
@@ -2169,7 +2190,7 @@ fn digest_line(digest: &Digest) -> String {
     )
 }
 
-/// Print one `list` digest line.
+/// Print one plain digest line (`wisp list`).
 fn print_digest_line(digest: &Digest) {
     println!("{}", digest_line(digest));
 }
@@ -2268,61 +2289,6 @@ fn print_where(output: &WhereOutput) {
     println!("cwd: {}", output.cwd.display());
 }
 
-/// The text form of `show`: one `label: value` line per set property, then
-/// the body sections.
-fn print_full(issue: &FullIssue) {
-    println!("id: {}", issue.id);
-    println!("title: {}", issue.title);
-    println!("status: {}", issue.status);
-    println!("priority: {}", issue.priority);
-    println!("type: {}", issue.type_);
-    if let Some(value) = &issue.assignee {
-        println!("assignee: {value}");
-    }
-    if !issue.labels.is_empty() {
-        println!("labels: {}", issue.labels.join(", "));
-    }
-    if let Some(value) = &issue.parent {
-        println!("parent: {value}");
-    }
-    println!("created_by: {}", issue.created_by);
-    println!("created_at: {}", issue.created_at);
-    println!("updated_at: {}", issue.updated_at);
-    if let Some(value) = &issue.closed_at {
-        println!("closed_at: {value}");
-    }
-    if let Some(value) = &issue.close_reason {
-        println!("close_reason: {value}");
-    }
-    if let Some(value) = &issue.external_ref {
-        println!("external_ref: {value}");
-    }
-    if let Some(value) = &issue.claimed_by {
-        println!("claimed_by: {value}");
-    }
-    if let Some(value) = &issue.claimed_at {
-        println!("claimed_at: {value}");
-    }
-    if let Some(text) = &issue.description {
-        println!("\n{text}");
-    }
-    for (name, value) in [
-        ("design", &issue.design),
-        ("acceptance", &issue.acceptance),
-        ("notes", &issue.notes),
-    ] {
-        if let Some(text) = value {
-            println!("\n## {name}\n\n{text}");
-        }
-    }
-    if let Some(comments) = &issue.comments {
-        for comment in comments {
-            println!();
-            print_comment(comment);
-        }
-    }
-}
-
 /// The text form of one gate: `<id> <state> <type> <issue>`, then
 /// ` timeout=<duration>` and ` await_id=<json-quoted>` when the gate carries
 /// them (`await_id` last), then `: <first line of the reason>` when the gate
@@ -2337,24 +2303,11 @@ fn print_gate(gate: &Gate) {
         line.push_str(&format!(" await_id={quoted}"));
     }
     if let Some(reason) = &gate.reason {
-        line.push_str(&format!(": {}", first_line(reason, 80)));
+        line.push_str(&format!(": {}", text::memories::first_line(reason, 80)));
     }
     println!("{line}");
 }
 
-/// The text form of one comment: `<created_at> <author>: <first line>`, then
-/// the full text indented by two spaces (section 2).
-fn print_comment(comment: &Comment) {
-    let first = comment.text.lines().next().unwrap_or("");
-    println!("{} {}: {}", comment.created_at, comment.author, first);
-    for line in comment.text.lines() {
-        if line.is_empty() {
-            println!();
-        } else {
-            println!("  {line}");
-        }
-    }
-}
 /// The text form of `wisp show`: one `label: value` line per set property,
 /// then the body sections.
 fn print_wisp(wisp: &Wisp) {
@@ -2412,56 +2365,19 @@ fn print_gc(outcome: &GcOutcome) {
     }
 }
 
-/// The text form of `stats`: one `key: value` line per top-level field, the
-/// nested counts as `name=count` pairs (`by_type`'s types in key order).
-fn print_stats(counts: &Stats) {
-    println!(
-        "issues: open={} in_progress={} blocked={} deferred={} closed={} total={}",
-        counts.issues.open,
-        counts.issues.in_progress,
-        counts.issues.blocked,
-        counts.issues.deferred,
-        counts.issues.closed,
-        counts.issues.total
-    );
-    println!("ready: {}", counts.ready);
-    println!("blocked_by_reasons: {}", counts.blocked_by_reasons);
-    let pairs: Vec<String> = counts
-        .by_type
-        .iter()
-        .map(|(type_, count)| format!("{type_}={count}"))
-        .collect();
-    if pairs.is_empty() {
-        println!("by_type:");
-    } else {
-        println!("by_type: {}", pairs.join(" "));
+/// The text form of `stats`: the headed terminal blocks on a terminal, today's
+/// `key: value` lines when piped (§4).
+fn print_stats(counts: &Stats, caps: &text::style::Capabilities) {
+    for line in text::stats::render(counts, caps) {
+        println!("{line}");
     }
-    println!("gates_pending: {}", counts.gates_pending);
-    println!("comments: {}", counts.comments);
-    println!("memories: {}", counts.memories);
-    println!(
-        "wisps: open={} closed={}",
-        counts.wisps.open, counts.wisps.closed
-    );
 }
-
-/// The text form of `doctor`: one `<status> <check>: <message>` line per
-/// check, in report order, then a summary line.
-fn print_doctor(report: &DoctorReport) {
-    for check in &report.checks {
-        let fixed = if check.fixed { " (fixed)" } else { "" };
-        println!(
-            "{} {}: {}{fixed}",
-            check.status.as_str(),
-            check.check,
-            check.message
-        );
+/// The text form of `doctor`: the marked check lines on a styled output, the
+/// plain `<status> <check>: <message>` lines when piped (§4).
+fn print_doctor(report: &DoctorReport, caps: &text::style::Capabilities) {
+    for line in text::doctor::render(report, caps) {
+        println!("{line}");
     }
-    let summary = &report.summary;
-    println!(
-        "summary: {} ok, {} warn, {} error, {} fixed",
-        summary.ok, summary.warn, summary.error, summary.fixed
-    );
 }
 
 /// The text form of the conversion report: one line per report key, in contract
@@ -2660,5 +2576,20 @@ fn main() -> ExitCode {
             report(&err, json);
             ExitCode::from(err.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn color_flag_parses_the_three_choices() {
+        let cli = Cli::try_parse_from(["rbd", "--color", "never", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Never);
+        let cli = Cli::try_parse_from(["rbd", "--color", "always", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Always);
+        let cli = Cli::try_parse_from(["rbd", "stats"]).expect("parse");
+        assert_eq!(cli.color, text::ColorChoice::Auto);
     }
 }

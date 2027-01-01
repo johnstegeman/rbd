@@ -1,0 +1,16 @@
+ok layout: config.yaml, the lock file and data/ on branch rbd-data are in place
+ok ontology: ontology.yaml is version 1
+ok git_config: the merge driver, .gitattributes, .gitignore and core.autocrlf are canonical
+ok merge_state: no merge is in progress
+ok symlinks: no tracked note path is a symbolic link
+ok sidecar: the .relate sidecar is present and the store opens read-only
+ok notes: 12 of 12 note(s) parse; ids and case are clean
+ok links: no stubs, dangling targets or durable-to-wisp edges
+ok graph: no cycle over BLOCKS, WAITS_FOR and PARENT_OF and no issue has two parents
+ok claims: claim fields and status agree
+ok stale_claims: no in-progress claim is older than 14 day(s)
+ok orphans: no orphan comment or gate
+ok metadata: no node is over the metadata key limit
+ok locks: no leftover relate lock files
+ok conflicts: no unreviewed conflict records
+summary: 15 ok, 0 warn, 0 error, 0 fixed

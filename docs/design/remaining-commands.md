@@ -18,7 +18,7 @@ Status: design for bead rbd-93c. Authoritative for comments, gates, wisps, memor
 
 ## 1. Common rules
 
-- Every command in this document follows spec section 5: `--json` envelope, exit codes 0, 2, 3, 4, 5, 6, 7, global flags, actor resolution. Reads take the shared lock and writes the exclusive lock (ADR 0009). Every write refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists.
+- Every command in this document follows spec section 5: `--json` envelope, exit codes 0, 2, 3, 4, 5, 6, 7, global flags (including `--color <auto|always|never>`), actor resolution. Reads take the shared lock and writes the exclusive lock (ADR 0009). Every write refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists. The text output of `comments`, `memories`, `stats` and `doctor` follows spec section 13 (ADR 0024): styled, glyph-marked and wrapped on a terminal that supports it, plain piped lines as written below.
 - Ids and shapes by label (the validation `bad_id` check becomes per label):
 
 | Label | Id shape | Notes |
@@ -44,7 +44,7 @@ Storage: a `Comment` note `Comment/cmt-<8>.md`, properties `name`, `author`, `cr
 | Command | Behavior |
 |---|---|
 | `comment add <issue> <text>` | Issue id resolves with the write rules (full id or exact bare hash). Text is `-` for stdin. Empty or whitespace-only text is exit 6; text over 65,536 bytes is exit 6. A closed issue accepts comments. A Wisp id is exit 6 (`comments are for issues`). Sets nothing on the issue (`updated_at` unchanged, so a comment never causes an issue merge). `author` = actor (`unknown` is allowed). Text output: the comment id. |
-| `comment list <issue>` | Read rules (abbreviations allowed). Ordered by `created_at`, then id. Text output: `<created_at> <author>: <first line>` blocks, then the full text indented by two spaces. |
+| `comment list <issue>` | Read rules (abbreviations allowed). Ordered by `created_at`, then id. Text output: piped, `<created_at> <author>: <first line>` blocks, then the full text indented by two spaces; on a terminal, `<author> · <relative age>` above the indented, wrapped text, one blank line between comments (spec section 13). |
 
 `--json` data: add returns the comment object `{id, issue, author, created_at, text}` (the shape list returns; step 7a task 4). List returns `[{id, issue, author, created_at, text}]`.
 
@@ -92,7 +92,7 @@ Durable project facts. Note `Memory/<key>.md`: `name` = key, `updated_at`, body 
 |---|---|
 | `remember <text> [--key k]` | Text is `-` for stdin. Empty text or over 2,048 bytes is exit 6. With `--key`: the key is validated (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 60 characters, else exit 6); identical text under that key is a no-op (`changed: false`, `updated_at` untouched), and only differing text overwrites it (`updated_at` set, `changed: true`). Without `--key`: a single token that already looks like a key (matches the key pattern, no spaces) is exit 2 with `give an explicit --key to store a single word`. Otherwise the key is derived (below); if that key exists with different text the base is truncated to 58 characters with the same boundary rule and `-2`, `-3`, ... up to `-9` is appended (the key stays at most 60 characters; no suffix left is exit 6). Identical text under the derived key is a no-op success (`changed:false`). No author is recorded. Text output: the key. |
 | `recall <key>` | Prints the text. A missing key is exit 3. Exact key only. |
-| `memories [query]` | Lists `key: first line (truncated to 80 characters)`, newest `updated_at` first, then key. With `query`: case-insensitive substring match over key and text. `--json` data: `[{key, text, updated_at}]` (full text). |
+| `memories [query]` | Newest `updated_at` first, then key. With `query`: case-insensitive substring match over key and text. Text output: piped, `key: first line (truncated to 80 characters)`; on a terminal, the key bold on its own line above the wrapped, two-space indented text, one blank line between memories (spec section 13). `--json` data: `[{key, text, updated_at}]` (full text). |
 | `forget <key>` | Deletes the node and the note. Missing key is exit 3. Text output: `forgot <key>`. `--json` data: `null`. |
 
 Derived key: lowercase the text (folding Latin letters with diacritics to their ASCII base letter, so `Ünïcode — ok` derives `unicode-ok`), replace each run of characters outside `[a-z0-9]` with one `-`, take the first 8 words, trim leading and trailing `-`, truncate to 60 characters (cut at a `-` boundary when one exists after character 20), reject an empty result (exit 6).
@@ -117,7 +117,7 @@ Lean mode (`--lean`, target 150 tokens, hard cap 700 characters): the workspace 
 
 `--json` data: `{mode, workspace: {store, prefix, kind}, counts: {open, ready, blocked, in_progress, gates_pending}, claimed: [digest], ready: [digest], memories: {shown: [{key, text}], omitted}, omitted: {ready}, text}`. `text` is the exact text output.
 
-`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. `gates_pending` counts only pending gates whose issue is not closed (the `gate list` rule). All counts come from one read transaction. Text form: one `key: value` line per top-level field, with the nested counts as `name=count` pairs (for example `issues: open=5 in_progress=1 blocked=1 deferred=1 closed=1 total=9` and `by_type: bug=2 chore=1`). `by_type` covers every issue including closed ones and skips a row whose `type` is missing.
+`rbd stats [--json]`: `{issues: {open, in_progress, blocked, deferred, closed, total}, ready, blocked_by_reasons, by_type: {...}, gates_pending, comments, memories, wisps: {open, closed}}`. `gates_pending` counts only pending gates whose issue is not closed (the `gate list` rule). All counts come from one read transaction. Piped text form: one `key: value` line per top-level field, with the nested counts as `name=count` pairs (for example `issues: open=5 in_progress=1 blocked=1 deferred=1 closed=1 total=9` and `by_type: bug=2 chore=1`). On a terminal the counts print as headed blocks (`ISSUES`, `FRONTIER`, `BY TYPE`, `GATES`, `COMMENTS`, `MEMORIES`, `WISPS`) with the labels of each block spaced to the widest label plus two; an empty `by_type` prints `(none)` under `BY TYPE`, and the terminal `BY TYPE` block is ordered count-descending then by name (spec section 13). `by_type` covers every issue including closed ones and skips a row whose `type` is missing.
 
 ## 7. `doctor`
 
@@ -145,7 +145,7 @@ Checks, each `{check, status: ok|warn|error, message, fixable, fixed}` in this o
 
 
 Severity (owner decision): `status` is `error` for `layout`, `ontology`, `git_config`, `merge_state`, `symlinks`, `sidecar`, `notes`, `links`, `graph` and `claims`, and `warn` for `stale_claims`, `orphans`, `metadata`, `locks` and `conflicts` (a readable `conflicts.jsonl` with entries; an unreadable or damaged one is an `error`).
-`doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
+`doctor` is offline: it never contacts the remote. Exit code: 0 when no `error` remains, 6 otherwise (warnings do not change it). Text form: piped, one `<status> <check>: <message>` line per check then the summary line; on a terminal, each check is marked `✓` (ok), `!` (warn) or `✗` (error) in colour, a blank line follows the checks, and the summary line is unchanged (spec section 13). `--json` data: `{checks: [...], summary: {ok, warn, error, fixed}}`. Fixes made by validation append to `conflicts.jsonl` like sync does; `doctor --fix` does not commit (the next `sync` does).
 
 Corrected in the step 7a build: relate leaves `.relate.lock` and `.relate.writer` beside every healthy sidecar (it never unlinks the writer lease on close, and the read-only open requires `.relate.lock`), so `locks` is `ok` in a healthy store and warns only when one of those files is present beside a missing `.relate/` sidecar, where the `sidecar` check reports the `error`. A directory without `config.yaml` is not a store to resolution, so `rbd doctor` exits 3 there before the `layout` check runs; from the CLI the check reports `data/` that is not a git work tree or not on the configured branch, and its `config.yaml` arm is reached by a direct `rbd-core` call. `doctor --fix` is a write into the data work tree, so it refuses with exit 6 while `<data>/.git/MERGE_HEAD` exists, before any check runs (an error envelope, not a report); `doctor` without `--fix` still reports `merge_state` as an `error`.
 
@@ -199,7 +199,7 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 
 ## 12. Spec changes that follow
 
-`implementation-spec.md` section 5 is updated: the `comment`, `gate`, `wisp`, memory, `prime`, `stats`, `doctor`, `export` rows point here and are corrected (no `gate check`, `memories` replaces `recall` without arguments); section 9 points here; section 12 drops the MCP SDK item. The three implementation beads and their order are in section 13.
+`implementation-spec.md` section 5 is updated: the `comment`, `gate`, `wisp`, memory, `prime`, `stats`, `doctor`, `export` rows point here and are corrected (no `gate check`, `memories` replaces `recall` without arguments); section 9 points here; section 12 drops the MCP SDK item. The three implementation beads and their order are in this document's section 13.
 
 ## 13. Implementation beads
 
@@ -220,4 +220,5 @@ Version 0.1.0 (SemVer; `rbd --version` prints `rbd 0.1.0 (<short git commit>)`).
 - Formulas and molecules (ADR 0018): `mol pour`, `mol show`, `mol current`, `ready --mol` and `formula list` (built: rbd-h5g0). Formulas are the strict TOML subset found through `--file`, `RBD_FORMULA_PATH`, `<store>/formulas/` and `~/.rbd/formulas/`; a name no directory holds is exit 3 (`not_found`) naming every directory searched, and `--unique-label` refuses with exit 4 (`molecule_exists`). A molecule root is an Issue of type `molecule`; `mol show` returns `{root, steps, progress}`, which differs from bd's `{root, issues, dependencies, ...}` subgraph.
 - Molecule steps in listings (ADR 0022, bead rbd-xs6p): `--exclude-molecule-steps` on `list` and `ready` (MCP `exclude_molecule_steps`) drops an issue with any `PARENT_OF` parent of type `molecule` before `--limit`; the root and wisps stay, the flag is display-only (an excluded step still blocks), `ready --mol` with it is exit 2, and `blocked` and `stats` have no such flag.
 - Section 3 (gates): human gates only is superseded by ADR 0020 (types `timer`, `gh:run`, `gh:pr` with `--timeout` and `--await-id`, stored and resolved by callers; no `gate check`).
+- Text output (ADR 0024, bead rbd-r79c; built): the text forms of `comments`, `memories`, `stats` and `doctor` follow `implementation-spec.md` section 13 — on a terminal colour, glyphs, light markdown and wrapping; piped, the lines written in this document. The `--color <auto|always|never>` global flag selects the mode over the automatic decision, and `--json` is never styled.
 - The full list of amendments is in `implementation-spec.md`, "Amendments from the pi-rex adoption epic".

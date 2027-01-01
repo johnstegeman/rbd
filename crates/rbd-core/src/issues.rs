@@ -1941,6 +1941,66 @@ pub(crate) fn read_digests(
     Ok(digests)
 }
 
+/// What kind of node an edge target is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Issue,
+    Gate,
+}
+
+/// One edge target as `show`'s text mode prints it: its kind, its stored
+/// state (`status` for an Issue, `state` for a Gate) and, for an Issue, its
+/// title (empty for a Gate, which has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSummary {
+    pub kind: TargetKind,
+    pub state: String,
+    pub title: String,
+}
+
+/// The summaries of a batch of edge-target ids — Issues and Gates together —
+/// in one query for the whole set (`docs/superpowers/specs/2026-12-31-text-output-design.md`
+/// §2.1, builder call).
+///
+/// An id no Issue and no Gate carries is absent from the map, so a caller sees
+/// a dangling reference as a missing entry rather than an error; empty `ids`
+/// returns an empty map without querying. `show_issue`'s JSON shape is
+/// unchanged: only `show`'s text mode calls this.
+pub fn target_summaries(
+    conn: &mut Connection,
+    ids: &[String],
+) -> Result<BTreeMap<String, TargetSummary>> {
+    let mut summaries = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(summaries);
+    }
+    let rows = run(
+        conn,
+        "MATCH (i:Issue) WHERE i.name IN $ids \
+         RETURN i.name AS id, 'issue' AS kind, i.status AS state, i.title AS title \
+         UNION ALL \
+         MATCH (g:Gate) WHERE g.name IN $ids \
+         RETURN g.name AS id, 'gate' AS kind, g.state AS state, '' AS title",
+        params(&[("ids", Value::List(Arc::new(texts(ids))))]),
+    )?;
+    for row in &rows.rows {
+        let kind = match row.get(1).and_then(opt_str).as_deref() {
+            Some("issue") => TargetKind::Issue,
+            Some("gate") => TargetKind::Gate,
+            _ => continue,
+        };
+        summaries.insert(
+            row.first().and_then(opt_str).unwrap_or_default(),
+            TargetSummary {
+                kind,
+                state: row.get(2).and_then(opt_str).unwrap_or_default(),
+                title: row.get(3).and_then(opt_str).unwrap_or_default(),
+            },
+        );
+    }
+    Ok(summaries)
+}
+
 pub(crate) fn texts(values: &[String]) -> Vec<Value> {
     values.iter().map(|value| text(value)).collect()
 }

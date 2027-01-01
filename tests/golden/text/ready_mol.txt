@@ -1,0 +1,2 @@
+molecule: <MOL> — demo · 1/2 ready
+<MOL>.1 open p2 task [step:a] First step

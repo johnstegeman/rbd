@@ -1,0 +1,2 @@
+zebra-notes: Keep tests fast.
+alpha-fact: The store lives in .rbd.
